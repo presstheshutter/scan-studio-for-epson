@@ -34,7 +34,7 @@ IOCTL_RESET_PIPE = _ctl_code(FILE_DEVICE_USB_SCAN, IOCTL_INDEX + 7)
 IOCTL_GET_PIPE_CONFIGURATION = _ctl_code(FILE_DEVICE_USB_SCAN, IOCTL_INDEX + 10)
 IOCTL_SET_TIMEOUT = _ctl_code(FILE_DEVICE_USB_SCAN, IOCTL_INDEX + 11)
 
-PIPE_RESET_ALL = 0
+PIPE_RESET_ALL = 3  # usbscan.h: EVENT=0, READ=1, WRITE=2, ALL=3
 ERROR_FILE_NOT_FOUND = 2
 ERROR_INVALID_HANDLE = 6
 ERROR_OPERATION_ABORTED = 995
@@ -133,6 +133,9 @@ class EpsonTransport:
 
     def cancel_io(self) -> None:
         return
+
+    def reset_pipe(self) -> bool:
+        return False
 
     def write(self, data: bytes) -> int:
         raise NotImplementedError
@@ -330,6 +333,24 @@ class EpsonUsbScanTransport(EpsonTransport):
             return
         ret = wintypes.DWORD(0)
         self._k32.DeviceIoControl(h, IOCTL_CANCEL_IO, None, 0, None, 0, ctypes.byref(ret), None)
+
+    def reset_pipe(self) -> bool:
+        with self._io_lock:
+            if self._handle is None:
+                return False
+            pt = wintypes.DWORD(PIPE_RESET_ALL)
+            ret = wintypes.DWORD(0)
+            ok = self._k32.DeviceIoControl(
+                self._handle,
+                IOCTL_RESET_PIPE,
+                ctypes.byref(pt),
+                ctypes.sizeof(pt),
+                None,
+                0,
+                ctypes.byref(ret),
+                None,
+            )
+            return bool(ok)
 
     def write(self, data: bytes) -> int:
         with self._io_lock:

@@ -10,17 +10,20 @@ from typing import Callable, Optional
 import numpy as np
 
 from .esci2 import (
+    ACK,
     CAN,
     CMD_FS_IDENTITY,
     CMD_FS_SCAN,
     CMD_FS_SET_PARAMS,
     CMD_FS_STATUS,
+    FS_G_HEADER_LEN,
     NAK,
     EpsonIdentity,
     EpsonStatus,
     build_fs_scan_params,
     mm_to_epson_px,
     parse_fs_identity,
+    parse_fs_scan_header,
     parse_fs_status,
     unpack_epson_16bit_ir,
     unpack_epson_16bit_rgb,
@@ -197,6 +200,33 @@ class EpsonScanner(EpsonScannerBase):
         self._status = st
         return st
 
+    def wait_until_warm(
+        self,
+        cancel_event: Optional[threading.Event] = None,
+        progress_cb: Optional[Callable[[float, str], None]] = None,
+        timeout_s: float = 90.0,
+        poll_interval_s: float = 0.5,
+    ) -> EpsonStatus:
+        """Poll FS F until the scanner's lamp warm-up finishes or raises on fatal error/timeout."""
+        t0 = time.monotonic()
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                raise InterruptedError("사용자 요청으로 Epson 예열 대기가 중단되었습니다.")
+            st = self.query_status()
+            if st.fatal_error:
+                raise EpsonTransportError(f"Epson 예열 중 하드웨어 오류(FS F={st.raw.hex(' ')})")
+            if not st.warming_up:
+                return st
+            elapsed = time.monotonic() - t0
+            if elapsed > timeout_s:
+                raise EpsonTransportError(f"Epson 램프 예열 시간 초과({timeout_s:.0f}s)")
+            if progress_cb is not None:
+                progress_cb(0.0, f"Epson 램프 예열 중... ({int(elapsed)}s)")
+            if cancel_event is not None:
+                cancel_event.wait(poll_interval_s)
+            else:
+                time.sleep(poll_interval_s)
+
     def collect_diagnostics(self) -> EpsonDiagnostic:
         try:
             dev_summary = self._ensure_open()
@@ -256,6 +286,7 @@ class EpsonScanner(EpsonScannerBase):
         cancel_event: Optional[threading.Event],
         progress_cb: Optional[Callable[[float, str], None]],
         label: str,
+        option_unit: str = "tpu",
     ) -> bytes:
         params = build_fs_scan_params(
             x_px=x_px,
@@ -265,37 +296,123 @@ class EpsonScanner(EpsonScannerBase):
             dpi=dpi,
             bit_depth=16,
             color_mode=color_mode,
-            option_unit="tpu",
+            option_unit=option_unit,
             film_type=film_type,
             linear_gamma=True,
+            block_lines=16,
         )
-        self.transport.write(CMD_FS_SET_PARAMS)
-        ack = self.transport.read(1, exact=False)
-        if ack and ack[0] == NAK:
-            raise EpsonTransportError(f"ESC/I-2 FS W 명령 거부(NAK): {label}")
-
-        self.transport.write(params)
-        ack2 = self.transport.read(1, exact=False)
-        if ack2 and ack2[0] == NAK:
-            raise EpsonTransportError(f"ESC/I-2 스캔 파라미터 거부(NAK): {label}")
-
         channels = 3 if color_mode == "rgb" else 1
         expected_bytes = int(w_px) * int(h_px) * channels * 2
-        self.transport.write(CMD_FS_SCAN)
 
-        chunks: list[bytes] = []
-        received = 0
-        while received < expected_bytes:
+        hdr: Optional[object] = None
+        hdr_raw = b""
+        for attempt in range(4):
             if cancel_event is not None and cancel_event.is_set():
-                self.cancel_pending_io()
                 raise InterruptedError("사용자 요청으로 Epson 스캔이 중단되었습니다.")
-            block = self.transport.read(min(65536, expected_bytes - received), exact=False)
-            if not block:
-                break
-            chunks.append(block)
-            received += len(block)
-            if progress_cb is not None and expected_bytes > 0:
-                progress_cb(min(1.0, received / expected_bytes), f"{label} ({received * 100 // expected_bytes}%)")
+
+            self.transport.write(CMD_FS_SET_PARAMS)
+            ack = self.transport.read(1, exact=True)
+            if len(ack) != 1 or ack[0] != ACK:
+                raise EpsonTransportError(f"ESC/I-2 FS W 명령 거부(reply={ack.hex()}): {label}")
+
+            self.transport.write(params)
+            ack2 = self.transport.read(1, exact=True)
+            if len(ack2) != 1 or ack2[0] != ACK:
+                raise EpsonTransportError(f"ESC/I-2 스캔 파라미터 거부(reply={ack2.hex()}): {label}")
+
+            self.transport.write(CMD_FS_SCAN)
+
+            first = self.transport.read(1, exact=True)
+            if not first:
+                raise EpsonTransportError(f"ESC/I-2 FS G 응답 없음: {label}")
+            if first[0] == NAK:
+                raise EpsonTransportError(f"ESC/I-2 FS G 명령 거부(NAK): {label}")
+
+            rest = self.transport.read(FS_G_HEADER_LEN - 1, exact=True)
+            hdr_raw = first + rest
+            hdr = parse_fs_scan_header(hdr_raw)
+            append_scan_debug_log(
+                "epson_fsg_first_header",
+                {
+                    "label": label,
+                    "attempt": attempt,
+                    "hex": hdr_raw.hex(" "),
+                    "stx": hdr.stx,
+                    "status": hdr.status,
+                    "block_size": hdr.block_size,
+                    "block_count": hdr.block_count,
+                    "last_block_size": hdr.last_block_size,
+                    "total_bytes": hdr.total_bytes,
+                    "expected_bytes": expected_bytes,
+                },
+            )
+            if not hdr.is_valid_stx:
+                raise EpsonTransportError(
+                    f"ESC/I-2 FS G 잘못된 블록 헤더(STX=0x{hdr.stx:02x}, hex={hdr_raw.hex(' ')}): {label}"
+                )
+            if hdr.is_empty_error:
+                st = self.query_status()
+                if st.warming_up:
+                    append_scan_debug_log(
+                        "epson_fsg_warmup_wait",
+                        {"label": label, "attempt": attempt, "status": hdr.status, "hex": hdr_raw.hex(" ")},
+                    )
+                    if attempt >= 3:
+                        raise EpsonTransportError(f"Epson 램프 예열 재시도 초과(status=0x{hdr.status:02x}): {label}")
+                    self.wait_until_warm(cancel_event=cancel_event, progress_cb=progress_cb)
+                    continue
+                raise EpsonTransportError(
+                    f"ESC/I-2 스캔 시작 오류(FS G status=0x{hdr.status:02x}, FS F={st.raw.hex(' ')}): {label}"
+                )
+            if hdr.fatal_error:
+                raise EpsonTransportError(
+                    f"ESC/I-2 스캔 중 하드웨어 오류(status=0x{hdr.status:02x}, hex={hdr_raw.hex(' ')}): {label}"
+                )
+            break
+
+        assert hdr is not None
+        chunks: list[bytes] = []
+        total_blocks = hdr.total_blocks
+        total_bytes = max(1, hdr.total_bytes)
+        bytes_received = 0
+        for bi in range(total_blocks):
+            cur_data_len = hdr.block_size if bi < hdr.block_count else hdr.last_block_size
+            to_read = cur_data_len + 1
+            block_parts: list[bytes] = []
+            remaining = to_read
+            while remaining > 0:
+                if cancel_event is not None and cancel_event.is_set():
+                    self.cancel_pending_io()
+                    raise InterruptedError("사용자 요청으로 Epson 스캔이 중단되었습니다.")
+                part = self.transport.read(min(65536, remaining), exact=True)
+                if not part:
+                    raise EpsonTransportError(f"ESC/I-2 블록 데이터 수신 중단(남은 바이트={remaining}): {label}")
+                block_parts.append(part)
+                remaining -= len(part)
+            block_raw = b"".join(block_parts)
+            block_data = block_raw[:cur_data_len]
+            block_err = block_raw[-1]
+            if block_err != 0:
+                raise EpsonTransportError(f"ESC/I-2 블록 {bi} 오류 코드(0x{block_err:02x}): {label}")
+
+            chunks.append(block_data)
+            bytes_received += cur_data_len
+
+            if progress_cb is not None:
+                frac = min(1.0, bytes_received / total_bytes)
+                pct = min(100, bytes_received * 100 // total_bytes)
+                progress_cb(frac, f"{label} ({pct}%)")
+
+            if bi < total_blocks - 1:
+                if cancel_event is not None and cancel_event.is_set():
+                    try:
+                        self.transport.write(bytes([CAN]))
+                        self.transport.read(65536, exact=False)
+                    except Exception:
+                        pass
+                    raise InterruptedError("사용자 요청으로 Epson 스캔이 중단되었습니다.")
+                self.transport.write(bytes([ACK]))
+
         return b"".join(chunks)
 
     def scan_overview(
@@ -370,6 +487,7 @@ class EpsonScanner(EpsonScannerBase):
         w_px = mm_to_epson_px(bw, use_dpi)
         h_px = mm_to_epson_px(bh, use_dpi)
 
+        option_unit = str(kwargs.get("option_unit", "tpu"))
         rgb_weight = 0.65 if include_ir else 1.0
         rgb_bytes = self._run_esci2_pass(
             x_px=x_px,
@@ -384,6 +502,7 @@ class EpsonScanner(EpsonScannerBase):
                 (lambda f, m: progress_cb(f * rgb_weight, m)) if progress_cb is not None else None
             ),
             label=f"Epson 16-bit 선형 RGB 스캔 ({use_dpi} DPI)",
+            option_unit=option_unit,
         )
         rgb = unpack_epson_16bit_rgb(rgb_bytes, w_px, h_px)
 
@@ -404,6 +523,7 @@ class EpsonScanner(EpsonScannerBase):
                     else None
                 ),
                 label=f"Epson 적외선(IR) 먼지 채널 스캔 ({use_dpi} DPI)",
+                option_unit=option_unit,
             )
             ir = unpack_epson_16bit_ir(ir_bytes, w_px, h_px)
 
