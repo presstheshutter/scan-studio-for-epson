@@ -17,6 +17,7 @@ from PyQt5.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QMessageBox,
+    QProgressBar,
     QPushButton,
     QTableWidget,
     QTableWidgetItem,
@@ -112,7 +113,9 @@ class SharpnessChartWidget(QWidget):
 
 
 class _FocusScanWorker(QThread):
+    progressChanged = pyqtSignal(int, str)
     finishedCrop = pyqtSignal(object, float, float, float, int)
+    cancelledCrop = pyqtSignal(str)
     failedCrop = pyqtSignal(str)
 
     def __init__(
@@ -134,6 +137,18 @@ class _FocusScanWorker(QThread):
         self.dpi = dpi
         self.holder_height_mm = holder_height_mm
         self.film_type = film_type
+        self.cancel_event = threading.Event()
+
+    def cancel(self, force_abort_io: bool = False) -> None:
+        self.cancel_event.set()
+        if force_abort_io:
+            try:
+                self.scanner.cancel_pending_io()
+            except Exception:
+                pass
+
+    def _emit_prog(self, frac: float, msg: str) -> None:
+        self.progressChanged.emit(max(0, min(100, int(round(frac * 100)))), msg)
 
     def run(self) -> None:
         try:
@@ -145,10 +160,14 @@ class _FocusScanWorker(QThread):
                     dpi=self.dpi,
                     film_type=self.film_type,
                     holder_height_mm=self.holder_height_mm,
+                    cancel_event=self.cancel_event,
+                    progress_cb=self._emit_prog,
                 )
             lap = compute_laplacian_variance(res.rgb)
             ten = compute_tenengrad_score(res.rgb)
             self.finishedCrop.emit(res.rgb, lap, ten, self.holder_height_mm, self.dpi)
+        except InterruptedError as exc:
+            self.cancelledCrop.emit(str(exc))
         except Exception as exc:
             self.failedCrop.emit(str(exc))
 
@@ -191,27 +210,43 @@ class FocusCalibrationDialog(QDialog):
 
         ctrl_row.addWidget(QLabel("중심 X(mm):"))
         self._spin_cx = QDoubleSpinBox()
-        self._spin_cx.setRange(5.0, 144.0)
-        self._spin_cx.setValue(float(initial_center_mm[0]))
+        max_x = max(10.0, float(getattr(scanner, "bed_width_mm", 149.0)) - 5.0)
+        self._spin_cx.setRange(5.0, max_x)
+        self._spin_cx.setValue(min(max_x, max(5.0, float(initial_center_mm[0]))))
         ctrl_row.addWidget(self._spin_cx)
 
         ctrl_row.addWidget(QLabel("중심 Y(mm):"))
         self._spin_cy = QDoubleSpinBox()
-        self._spin_cy.setRange(5.0, 242.0)
-        self._spin_cy.setValue(float(initial_center_mm[1]))
+        max_y = max(10.0, float(getattr(scanner, "bed_height_mm", 246.0)) - 5.0)
+        self._spin_cy.setRange(5.0, max_y)
+        self._spin_cy.setValue(min(max_y, max(5.0, float(initial_center_mm[1]))))
         ctrl_row.addWidget(self._spin_cy)
 
         ctrl_row.addWidget(QLabel("DPI:"))
         self._combo_dpi = QComboBox()
         for d in (2400, 3200, 4800):
             self._combo_dpi.addItem(f"{d} DPI", d)
-        self._combo_dpi.setCurrentIndex(1)
+        self._combo_dpi.setCurrentIndex(0)
         ctrl_row.addWidget(self._combo_dpi)
 
         self._btn_scan = QPushButton("100% 크롭 스캔 & 선예도 측정")
         self._btn_scan.clicked.connect(self._on_scan_clicked)
         ctrl_row.addWidget(self._btn_scan)
+
+        self._btn_cancel = QPushButton("중단")
+        self._btn_cancel.setEnabled(False)
+        self._btn_cancel.clicked.connect(self._on_cancel_clicked)
+        ctrl_row.addWidget(self._btn_cancel)
         root.addLayout(ctrl_row)
+
+        prog_row = QHBoxLayout()
+        self._progress = QProgressBar()
+        self._progress.setMaximumHeight(14)
+        self._progress.setValue(0)
+        self._lbl_status = QLabel("대기 중")
+        prog_row.addWidget(self._progress, stretch=1)
+        prog_row.addWidget(self._lbl_status, stretch=2)
+        root.addLayout(prog_row)
 
         mid_row = QHBoxLayout()
         crop_grp = QGroupBox("100% 등배 크롭 미리보기")
@@ -246,11 +281,18 @@ class FocusCalibrationDialog(QDialog):
         btn_row.addWidget(btn_close)
         root.addLayout(btn_row)
 
+    def _set_scanning_ui(self, busy: bool, status_text: Optional[str] = None) -> None:
+        self._btn_scan.setEnabled(not busy)
+        self._btn_scan.setText("측정 스캔 중..." if busy else "100% 크롭 스캔 & 선예도 측정")
+        self._btn_cancel.setEnabled(busy)
+        if status_text is not None:
+            self._lbl_status.setText(status_text)
+
     def _on_scan_clicked(self) -> None:
         if self._worker and self._worker.isRunning():
             return
-        self._btn_scan.setEnabled(False)
-        self._btn_scan.setText("측정 스캔 중...")
+        self._progress.setValue(0)
+        self._set_scanning_ui(True, "포커스 캘리브레이션 크롭 스캔 시작...")
         self._worker = _FocusScanWorker(
             scanner=self._scanner,
             usb_lock=self._usb_lock,
@@ -261,13 +303,24 @@ class FocusCalibrationDialog(QDialog):
             film_type=self._film_type,
             parent=self,
         )
+        self._worker.progressChanged.connect(self._on_crop_progress)
         self._worker.finishedCrop.connect(self._on_crop_finished)
+        self._worker.cancelledCrop.connect(self._on_crop_cancelled)
         self._worker.failedCrop.connect(self._on_crop_failed)
         self._worker.start()
 
+    def _on_cancel_clicked(self) -> None:
+        if self._worker and self._worker.isRunning():
+            self._lbl_status.setText("스캔 중단 요청 중...")
+            self._worker.cancel()
+
+    def _on_crop_progress(self, pct: int, msg: str) -> None:
+        self._progress.setValue(pct)
+        self._lbl_status.setText(msg)
+
     def _on_crop_finished(self, rgb: np.ndarray, lap: float, ten: float, height_mm: float, dpi: int) -> None:
-        self._btn_scan.setEnabled(True)
-        self._btn_scan.setText("100% 크롭 스캔 & 선예도 측정")
+        self._progress.setValue(100)
+        self._set_scanning_ui(False, f"측정 완료 ({height_mm:.2f}mm, 선예도 {lap:.1f})")
         u8 = (rgb >> 8).astype(np.uint8) if rgb.dtype == np.uint16 else rgb.astype(np.uint8)
         u8 = np.ascontiguousarray(u8)
         h, w, c = u8.shape
@@ -284,10 +337,36 @@ class FocusCalibrationDialog(QDialog):
         )
         self.record_measurement(m)
 
+    def _on_crop_cancelled(self, msg: str) -> None:
+        self._set_scanning_ui(False, msg or "측정 스캔 중단됨")
+
     def _on_crop_failed(self, err: str) -> None:
-        self._btn_scan.setEnabled(True)
-        self._btn_scan.setText("100% 크롭 스캔 & 선예도 측정")
+        self._set_scanning_ui(False, f"오류: {err}")
         QMessageBox.warning(self, "포커스 캘리브레이션 오류", f"크롭 스캔 실패:\n{err}")
+
+    def _stop_worker_safely(self) -> None:
+        w = self._worker
+        if w is not None and w.isRunning():
+            w.cancel(force_abort_io=False)
+            if not w.wait(3000):
+                w.cancel(force_abort_io=True)
+                if not w.wait(2000):
+                    # Detach from dialog so Qt never aborts with 'QThread: Destroyed while thread is still running'
+                    w.setParent(None)
+                    w.finished.connect(w.deleteLater)
+            self._worker = None
+
+    def accept(self) -> None:
+        self._stop_worker_safely()
+        super().accept()
+
+    def reject(self) -> None:
+        self._stop_worker_safely()
+        super().reject()
+
+    def closeEvent(self, event) -> None:
+        self._stop_worker_safely()
+        super().closeEvent(event)
 
     def record_measurement(self, m: FocusMeasurement) -> None:
         self.measurements.append(m)

@@ -34,16 +34,27 @@ IOCTL_RESET_PIPE = _ctl_code(FILE_DEVICE_USB_SCAN, IOCTL_INDEX + 7)
 IOCTL_GET_PIPE_CONFIGURATION = _ctl_code(FILE_DEVICE_USB_SCAN, IOCTL_INDEX + 10)
 IOCTL_SET_TIMEOUT = _ctl_code(FILE_DEVICE_USB_SCAN, IOCTL_INDEX + 11)
 
-PIPE_RESET_ALL = 0
+PIPE_RESET_ALL = 3  # usbscan.h: EVENT=0, READ=1, WRITE=2, ALL=3
 ERROR_FILE_NOT_FOUND = 2
 ERROR_INVALID_HANDLE = 6
+ERROR_BAD_COMMAND = 22
+ERROR_GEN_FAILURE = 31
+ERROR_SEM_TIMEOUT = 121
 ERROR_OPERATION_ABORTED = 995
+ERROR_IO_DEVICE = 1117
 ERROR_DEVICE_NOT_CONNECTED = 1167
 _DISCONNECT_WIN_ERRORS = {
     ERROR_FILE_NOT_FOUND,
     ERROR_INVALID_HANDLE,
+    ERROR_BAD_COMMAND,
+    ERROR_GEN_FAILURE,
+    ERROR_IO_DEVICE,
     ERROR_DEVICE_NOT_CONNECTED,
 }
+_TIMEOUT_WIN_ERRORS = {
+    ERROR_SEM_TIMEOUT,
+}
+_RECOVERABLE_STALE_HANDLE_ERRORS = _DISCONNECT_WIN_ERRORS | _TIMEOUT_WIN_ERRORS | {ERROR_OPERATION_ABORTED}
 
 if sys.platform == "win32":
     class _DEVICE_DESCRIPTOR(ctypes.Structure):
@@ -86,11 +97,22 @@ class EpsonTransportError(RuntimeError):
         winerror: Optional[int] = None,
         disconnected: bool = False,
         aborted: bool = False,
+        timeout: bool = False,
     ) -> None:
         super().__init__(message)
         self.winerror = winerror
         self.is_disconnected = bool(disconnected) or (winerror in _DISCONNECT_WIN_ERRORS)
         self.is_aborted = bool(aborted) or (winerror == ERROR_OPERATION_ABORTED)
+        self.is_timeout = bool(timeout) or (winerror in _TIMEOUT_WIN_ERRORS)
+
+    @property
+    def needs_reopen(self) -> bool:
+        return (
+            self.is_disconnected
+            or self.is_aborted
+            or self.is_timeout
+            or (self.winerror in _RECOVERABLE_STALE_HANDLE_ERRORS)
+        )
 
 
 @dataclass
@@ -134,6 +156,13 @@ class EpsonTransport:
     def cancel_io(self) -> None:
         return
 
+    def reset_pipe(self) -> bool:
+        return False
+
+    def probe(self) -> bool:
+        """Return True if the open transport handle is still alive."""
+        return self.is_open
+
     def write(self, data: bytes) -> int:
         raise NotImplementedError
 
@@ -157,7 +186,7 @@ class EpsonTransport:
 class EpsonUsbScanTransport(EpsonTransport):
     """Windows usbscan.sys transport for Epson Perfection V700/V750/V800/V850."""
 
-    def __init__(self, device_path: Optional[str] = None, read_timeout_s: int = 30, write_timeout_s: int = 15):
+    def __init__(self, device_path: Optional[str] = None, read_timeout_s: int = 120, write_timeout_s: int = 15):
         super().__init__()
         if sys.platform != "win32":
             raise EpsonTransportError(
@@ -167,6 +196,7 @@ class EpsonUsbScanTransport(EpsonTransport):
         self._k32.CreateFileW.restype = wintypes.HANDLE
         self._handle: Optional[int] = None
         self._device_path = device_path
+        self._last_product_id: Optional[int] = None
         self._read_timeout_s = int(read_timeout_s)
         self._write_timeout_s = int(write_timeout_s)
         self._io_lock = threading.RLock()
@@ -251,24 +281,58 @@ class EpsonUsbScanTransport(EpsonTransport):
                 k32.CloseHandle(h)
         return found
 
+    def probe(self) -> bool:
+        """Verify the open usbscan.sys handle is still valid; auto-close if stale."""
+        with self._io_lock:
+            if self._handle is None:
+                return False
+            desc = _DEVICE_DESCRIPTOR()
+            ret = wintypes.DWORD(0)
+            ok = self._k32.DeviceIoControl(
+                self._handle,
+                IOCTL_GET_DEVICE_DESCRIPTOR,
+                None,
+                0,
+                ctypes.byref(desc),
+                ctypes.sizeof(desc),
+                ctypes.byref(ret),
+                None,
+            )
+            if not ok or int(desc.usVendorId) != EPSON_USB_VID:
+                self.close()
+                return False
+            return True
+
     def open(self) -> EpsonDeviceSummary:
         with self._io_lock:
             if self._handle is not None and self.summary is not None:
-                return self.summary
+                if self.probe():
+                    return self.summary
             devices = self.discover(include_all_epson=True)
             if self._device_path:
                 matched = [d for d in devices if d.device_path.lower() == self._device_path.lower()]
-                if not matched:
+                if matched:
+                    target = matched[0]
+                elif devices:
+                    # Windows usbscan.sys often renumbers \\.\usbscanN after power-cycle/replug.
+                    pid_matched = [
+                        d for d in devices if self._last_product_id is not None and d.product_id == self._last_product_id
+                    ]
+                    preferred = [d for d in devices if d.product_id in SUPPORTED_EPSON_PIDS]
+                    target = pid_matched[0] if pid_matched else (preferred[0] if preferred else devices[0])
+                    self._device_path = target.device_path
+                else:
                     raise EpsonTransportError(
-                        f"지정한 Epson USB 경로를 찾을 수 없습니다: {self._device_path}"
+                        f"지정한 Epson USB 경로를 찾을 수 없습니다: {self._device_path}",
+                        disconnected=True,
                     )
-                target = matched[0]
             else:
                 preferred = [d for d in devices if d.product_id in SUPPORTED_EPSON_PIDS]
                 if not preferred and not devices:
                     raise EpsonTransportError(
                         "Epson Perfection V700/V750/V800/V850 USB 스캐너를 찾을 수 없습니다. "
-                        "전원, USB 케이블 및 Windows Epson 스캐너 드라이버(usbscan.sys)를 확인하세요."
+                        "전원, USB 케이블 및 Windows Epson 스캐너 드라이버(usbscan.sys)를 확인하세요.",
+                        disconnected=True,
                     )
                 target = preferred[0] if preferred else devices[0]
 
@@ -290,6 +354,7 @@ class EpsonUsbScanTransport(EpsonTransport):
                 )
             self._handle = h
             self.summary = target
+            self._last_product_id = int(target.product_id)
             self.set_timeouts(self._read_timeout_s, self._write_timeout_s)
             return target
 
@@ -300,6 +365,9 @@ class EpsonUsbScanTransport(EpsonTransport):
                     self._k32.CloseHandle(self._handle)
                 finally:
                     self._handle = None
+                    self.summary = None
+            else:
+                self.summary = None
 
     def set_timeouts(self, read_s: int, write_s: int, event_s: int = 5) -> None:
         with self._io_lock:
@@ -313,7 +381,7 @@ class EpsonUsbScanTransport(EpsonTransport):
                 TimeoutEvent=max(1, int(event_s)),
             )
             ret = wintypes.DWORD(0)
-            self._k32.DeviceIoControl(
+            ok = self._k32.DeviceIoControl(
                 self._handle,
                 IOCTL_SET_TIMEOUT,
                 ctypes.byref(tmo),
@@ -323,18 +391,79 @@ class EpsonUsbScanTransport(EpsonTransport):
                 ctypes.byref(ret),
                 None,
             )
+            if not ok:
+                err = ctypes.get_last_error()
+                if err in _DISCONNECT_WIN_ERRORS:
+                    self.close()
+                    raise EpsonTransportError(
+                        f"Epson USB 타임아웃 설정 실패 (WinError={err})",
+                        winerror=err,
+                    )
 
     def cancel_io(self) -> None:
         h = self._handle
         if h is None:
             return
+        try:
+            ret = wintypes.DWORD(0)
+            self._k32.DeviceIoControl(h, IOCTL_CANCEL_IO, None, 0, None, 0, ctypes.byref(ret), None)
+        except Exception:
+            pass
+        try:
+            cancel_ex = getattr(self._k32, "CancelIoEx", None)
+            if cancel_ex is not None:
+                cancel_ex(h, None)
+        except Exception:
+            pass
+
+    def _reset_pipe_unlocked(self) -> bool:
+        if self._handle is None:
+            return False
+        pt = wintypes.DWORD(PIPE_RESET_ALL)
         ret = wintypes.DWORD(0)
-        self._k32.DeviceIoControl(h, IOCTL_CANCEL_IO, None, 0, None, 0, ctypes.byref(ret), None)
+        ok = self._k32.DeviceIoControl(
+            self._handle,
+            IOCTL_RESET_PIPE,
+            ctypes.byref(pt),
+            ctypes.sizeof(pt),
+            None,
+            0,
+            ctypes.byref(ret),
+            None,
+        )
+        return bool(ok)
+
+    def reset_pipe(self) -> bool:
+        with self._io_lock:
+            if self._handle is None:
+                return False
+            ok = self._reset_pipe_unlocked()
+            if not ok:
+                err = ctypes.get_last_error()
+                if err in _DISCONNECT_WIN_ERRORS:
+                    self.close()
+            return ok
+
+    def _invalidate_on_io_error(self, winerror: int) -> None:
+        """Cancel pending IRP (if still attached) and release stale usbscan.sys handle.
+
+        Avoids blind IOCTL_RESET_PIPE on normal read/write timeouts because CLEAR_FEATURE(HALT)
+        mid-transfer can desync DATA0/DATA1 toggles on Epson V700 USB firmware; pipe reset is
+        performed explicitly as a last resort during session recovery.
+        """
+        if self._handle is None:
+            return
+        if winerror not in _DISCONNECT_WIN_ERRORS:
+            try:
+                self.cancel_io()
+            except Exception:
+                pass
+        self.close()
 
     def write(self, data: bytes) -> int:
         with self._io_lock:
             if self._handle is None:
-                raise EpsonTransportError("Epson USB 장치가 열려 있지 않습니다.")
+                raise EpsonTransportError("Epson USB 장치가 열려 있지 않습니다.", disconnected=True)
             buf = ctypes.create_string_buffer(data, len(data))
             written = wintypes.DWORD(0)
             ok = self._k32.WriteFile(
@@ -346,13 +475,14 @@ class EpsonUsbScanTransport(EpsonTransport):
             )
             if not ok:
                 err = ctypes.get_last_error()
+                self._invalidate_on_io_error(err)
                 raise EpsonTransportError(f"Epson USB 쓰기 실패 (WinError={err})", winerror=err)
             return int(written.value)
 
     def read(self, size: int, exact: bool = False) -> bytes:
         with self._io_lock:
             if self._handle is None:
-                raise EpsonTransportError("Epson USB 장치가 열려 있지 않습니다.")
+                raise EpsonTransportError("Epson USB 장치가 열려 있지 않습니다.", disconnected=True)
             if size <= 0:
                 return b""
             chunks: list[bytes] = []
@@ -364,6 +494,7 @@ class EpsonUsbScanTransport(EpsonTransport):
                 ok = self._k32.ReadFile(self._handle, buf, req, ctypes.byref(got), None)
                 if not ok:
                     err = ctypes.get_last_error()
+                    self._invalidate_on_io_error(err)
                     raise EpsonTransportError(f"Epson USB 읽기 실패 (WinError={err})", winerror=err)
                 n = int(got.value)
                 if n == 0:
@@ -378,7 +509,7 @@ class EpsonUsbScanTransport(EpsonTransport):
 class EpsonLibUsbTransport(EpsonTransport):
     """macOS/Linux libusb bulk transport for Epson Perfection V700/V850."""
 
-    def __init__(self, device_path: Optional[str] = None, read_timeout_s: int = 30, write_timeout_s: int = 15):
+    def __init__(self, device_path: Optional[str] = None, read_timeout_s: int = 120, write_timeout_s: int = 15):
         super().__init__()
         self._device_path = device_path
         self._read_timeout_s = int(read_timeout_s)
@@ -427,6 +558,8 @@ class EpsonLibUsbTransport(EpsonTransport):
         return found
 
     def open(self) -> EpsonDeviceSummary:
+        if self._dev is not None and self.summary is not None:
+            return self.summary
         try:
             import usb.core
             import usb.util
@@ -495,6 +628,9 @@ class EpsonLibUsbTransport(EpsonTransport):
                 self._dev = None
                 self._ep_in = None
                 self._ep_out = None
+                self.summary = None
+        else:
+            self.summary = None
 
     def set_timeouts(self, read_s: int, write_s: int, event_s: int = 5) -> None:
         self._read_timeout_s = int(read_s)
@@ -502,25 +638,33 @@ class EpsonLibUsbTransport(EpsonTransport):
 
     def write(self, data: bytes) -> int:
         if self._ep_out is None:
-            raise EpsonTransportError("Epson libusb 장치가 열려 있지 않습니다.")
-        return int(self._ep_out.write(data, timeout=self._write_timeout_s * 1000))
+            raise EpsonTransportError("Epson libusb 장치가 열려 있지 않습니다.", disconnected=True)
+        try:
+            return int(self._ep_out.write(data, timeout=self._write_timeout_s * 1000))
+        except Exception as exc:
+            self.close()
+            raise EpsonTransportError(f"Epson libusb 쓰기 실패: {exc}", disconnected=True) from exc
 
     def read(self, size: int, exact: bool = False) -> bytes:
         if self._ep_in is None:
-            raise EpsonTransportError("Epson libusb 장치가 열려 있지 않습니다.")
+            raise EpsonTransportError("Epson libusb 장치가 열려 있지 않습니다.", disconnected=True)
         if size <= 0:
             return b""
-        if not exact:
-            return bytes(self._ep_in.read(size, timeout=self._read_timeout_s * 1000))
-        chunks: list[bytes] = []
-        remaining = int(size)
-        while remaining > 0:
-            pkt = bytes(self._ep_in.read(remaining, timeout=self._read_timeout_s * 1000))
-            if not pkt:
-                break
-            chunks.append(pkt)
-            remaining -= len(pkt)
-        return b"".join(chunks)
+        try:
+            if not exact:
+                return bytes(self._ep_in.read(size, timeout=self._read_timeout_s * 1000))
+            chunks: list[bytes] = []
+            remaining = int(size)
+            while remaining > 0:
+                pkt = bytes(self._ep_in.read(remaining, timeout=self._read_timeout_s * 1000))
+                if not pkt:
+                    break
+                chunks.append(pkt)
+                remaining -= len(pkt)
+            return b"".join(chunks)
+        except Exception as exc:
+            self.close()
+            raise EpsonTransportError(f"Epson libusb 읽기 실패: {exc}", disconnected=True) from exc
 
 
 def discover_epson_scanners(include_all_epson: bool = False) -> list[EpsonDeviceSummary]:

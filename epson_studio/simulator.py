@@ -9,7 +9,7 @@ from typing import Callable, Optional
 import cv2
 import numpy as np
 
-from .esci2 import mm_to_epson_px
+from .esci2 import mm_to_epson_px, resolve_option_unit_optics
 from .models import EpsonDiagnostic, ScanResult
 from .scanner import EPSON_PROFILES, EpsonProfile, EpsonScannerBase
 from .transport import EpsonDeviceSummary
@@ -40,6 +40,7 @@ class SimulatedEpsonScanner(EpsonScannerBase):
 
     def collect_diagnostics(self) -> EpsonDiagnostic:
         dev = self.open()
+        optics = resolve_option_unit_optics("tpu")
         return EpsonDiagnostic(
             device_path=dev.device_path,
             bus_type="sim",
@@ -51,6 +52,13 @@ class SimulatedEpsonScanner(EpsonScannerBase):
             warming_up=False,
             fatal_error=False,
             status_text="TPU 시뮬레이터 준비됨",
+            tpu2_installed=True,
+            option_unit=optics.option_unit,
+            active_lens=optics.active_lens,
+            focus_plane_mm=optics.focus_plane_mm,
+            tpu_area_mm=(149.86, 246.38),
+            tpu2_area_mm=(self.profile.tpu2_width_mm, self.profile.tpu2_height_mm),
+            flatbed_area_mm=(self.profile.flatbed_width_mm, self.profile.flatbed_height_mm),
         )
 
     def _render_bed_region(
@@ -123,20 +131,23 @@ class SimulatedEpsonScanner(EpsonScannerBase):
 
     def scan_overview(
         self,
-        dpi: int = 300,
+        dpi: int = 150,
         film_type: str = "color_negative",
         cancel_event: Optional[threading.Event] = None,
         progress_cb: Optional[Callable[[float, str], None]] = None,
+        option_unit: str = "tpu",
     ) -> ScanResult:
         t0 = time.monotonic()
+        optics = resolve_option_unit_optics(option_unit)
+        area_w_mm, area_h_mm = self.area_bounds_mm(optics.option_unit)
         if progress_cb:
-            progress_cb(0.2, "Epson TPU 평판 프리뷰 스캔 중 (시뮬레이션)...")
+            progress_cb(0.2, f"Epson 평판 프리뷰 스캔 중 ({optics.option_unit.upper()} 시뮬레이션)...")
         use_dpi = max(150, int(dpi))
         rgb, _ = self._render_bed_region(
             bx=0.0,
             by=0.0,
-            bw=self.bed_width_mm,
-            bh=self.bed_height_mm,
+            bw=area_w_mm,
+            bh=area_h_mm,
             dpi=use_dpi,
             include_ir=False,
             film_type=film_type,
@@ -153,9 +164,13 @@ class SimulatedEpsonScanner(EpsonScannerBase):
             height_px=h_px,
             x_mm=0.0,
             y_mm=0.0,
-            w_mm=self.bed_width_mm,
-            h_mm=self.bed_height_mm,
+            w_mm=area_w_mm,
+            h_mm=area_h_mm,
             elapsed_s=time.monotonic() - t0,
+            tpu_mode=(optics.option_unit != "flatbed"),
+            option_unit=optics.option_unit,
+            active_lens=optics.active_lens,
+            focus_plane_mm=optics.focus_plane_mm,
         )
 
     def scan_window(
@@ -175,15 +190,18 @@ class SimulatedEpsonScanner(EpsonScannerBase):
         t0 = time.monotonic()
         if cancel_event is not None and cancel_event.is_set():
             raise InterruptedError("사용자 요청으로 스캔이 중단되었습니다.")
+        optics = resolve_option_unit_optics(str(kwargs.get("option_unit", "tpu")))
+        area_w_mm, area_h_mm = self.area_bounds_mm(optics.option_unit)
         if progress_cb:
             progress_cb(0.25, f"Epson 시뮬레이션 스캔 중 ({dpi} DPI)...")
 
-        bx = max(0.0, min(self.bed_width_mm - 1.0, float(x_mm)))
-        by = max(0.0, min(self.bed_height_mm - 1.0, float(y_mm)))
-        bw = max(1.0, min(self.bed_width_mm - bx, float(w_mm)))
-        bh = max(1.0, min(self.bed_height_mm - by, float(h_mm)))
+        bx = max(0.0, min(area_w_mm - 1.0, float(x_mm)))
+        by = max(0.0, min(area_h_mm - 1.0, float(y_mm)))
+        bw = max(1.0, min(area_w_mm - bx, float(w_mm)))
+        bh = max(1.0, min(area_h_mm - by, float(h_mm)))
         use_dpi = max(150, int(dpi))
 
+        run_ir = bool(include_ir) and optics.supports_ir
         defocus = float(kwargs.get("defocus_sigma_px", 0.0))
         rgb, ir = self._render_bed_region(
             bx=bx,
@@ -191,7 +209,7 @@ class SimulatedEpsonScanner(EpsonScannerBase):
             bw=bw,
             bh=bh,
             dpi=use_dpi,
-            include_ir=include_ir,
+            include_ir=run_ir,
             film_type=film_type,
             defocus_sigma_px=defocus,
         )
@@ -210,6 +228,10 @@ class SimulatedEpsonScanner(EpsonScannerBase):
             w_mm=bw,
             h_mm=bh,
             elapsed_s=time.monotonic() - t0,
+            tpu_mode=(optics.option_unit != "flatbed"),
+            option_unit=optics.option_unit,
+            active_lens=optics.active_lens,
+            focus_plane_mm=optics.focus_plane_mm,
         )
 
     def scan_focus_crop(

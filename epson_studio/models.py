@@ -46,6 +46,9 @@ class ScanResult:
     elapsed_s: float = 0.0
     tpu_mode: bool = True
     stitch_info: Optional[dict] = field(default_factory=lambda: {"upright": True})
+    option_unit: str = "tpu"
+    active_lens: str = "High-Res 6400 DPI (TPU1 Film Holder)"
+    focus_plane_mm: float = 3.0
 
 
 @dataclass
@@ -62,3 +65,10 @@ class EpsonDiagnostic:
     warming_up: bool
     fatal_error: bool
     status_text: str
+    tpu2_installed: bool = False
+    option_unit: str = "tpu"
+    active_lens: str = "High-Res 6400 DPI (TPU1 Film Holder)"
+    focus_plane_mm: float = 3.0
+    tpu_area_mm: tuple[float, float] = (149.86, 246.38)
+    tpu2_area_mm: tuple[float, float] = (203.2, 254.0)
+    flatbed_area_mm: tuple[float, float] = (215.9, 297.18)
