@@ -1,0 +1,123 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Safe hardware probe for Epson Perfection V700/V750/V800/V850 USB & ESC/I-2 connectivity."""
+from __future__ import annotations
+
+import argparse
+import ctypes
+from pathlib import Path
+import sys
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from epson_studio.esci2 import (  # noqa: E402
+    CMD_ESC_IDENTITY,
+    CMD_FS_IDENTITY,
+    CMD_FS_STATUS,
+    parse_fs_identity,
+    parse_fs_status,
+)
+from epson_studio.transport import (  # noqa: E402
+    EPSON_USB_VID,
+    IOCTL_GET_DEVICE_DESCRIPTOR,
+    _DEVICE_DESCRIPTOR,
+    create_epson_transport,
+    discover_epson_scanners,
+)
+
+
+def _scan_all_usbscan_handles() -> None:
+    if sys.platform != "win32":
+        return
+    from ctypes import wintypes
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateFileW.restype = wintypes.HANDLE
+    invalid = wintypes.HANDLE(-1).value
+    print("=== Windows \\\\.\\usbscan0..15 Enumeration ===")
+    any_found = False
+    for idx in range(16):
+        path = rf"\\.\usbscan{idx}"
+        h = k32.CreateFileW(path, 0x80000000 | 0x40000000, 0x00000001 | 0x00000002, None, 3, 0, None)
+        if h == invalid or not h:
+            err = ctypes.get_last_error()
+            if err not in (2, 3):
+                print(f"  {path}: open failed WinError={err}")
+            continue
+        any_found = True
+        try:
+            desc = _DEVICE_DESCRIPTOR()
+            ret = wintypes.DWORD(0)
+            ok = k32.DeviceIoControl(
+                h,
+                IOCTL_GET_DEVICE_DESCRIPTOR,
+                None,
+                0,
+                ctypes.byref(desc),
+                ctypes.sizeof(desc),
+                ctypes.byref(ret),
+                None,
+            )
+            if ok:
+                tag = " [EPSON]" if desc.usVendorId == EPSON_USB_VID else ""
+                print(
+                    f"  {path}: VID=0x{desc.usVendorId:04X} PID=0x{desc.usProductId:04X} "
+                    f"bcdDevice=0x{desc.usBcdDevice:04X}{tag}"
+                )
+            else:
+                print(f"  {path}: IOCTL_GET_DEVICE_DESCRIPTOR failed WinError={ctypes.get_last_error()}")
+        finally:
+            k32.CloseHandle(h)
+    if not any_found:
+        print("  (No active \\\\.\\usbscanN handles found)")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Probe Epson Perfection V700/V850 USB & ESC/I-2 status.")
+    parser.add_argument("--test-preview", action="store_true", help="Run a tiny 300 DPI TPU test crop (moves carriage)")
+    args = parser.parse_args()
+
+    _scan_all_usbscan_handles()
+    devices = discover_epson_scanners(include_all_epson=True)
+    print(f"\nDiscovered Epson scanners: {len(devices)}")
+    for d in devices:
+        print(f"  - {d.display_label()} VID=0x{d.vendor_id:04X} PID=0x{d.product_id:04X}")
+
+    if not devices:
+        print("\n[INFO] No Epson (VID=0x04B8) usbscan/libusb device found.")
+        return 1
+
+    tr = create_epson_transport(devices[0])
+    with tr:
+        print("\n--- Querying FS I (Extended Identity) ---")
+        raw_id = tr.exchange(CMD_FS_IDENTITY, 80, exact=False)
+        print(f"FS I len={len(raw_id)} hex={raw_id[:32].hex(' ')}")
+        ident = parse_fs_identity(raw_id)
+        print(f"  Parsed: model='{ident.model_name}', optical_dpi={ident.optical_dpi}, has_tpu={ident.has_tpu}, has_ir={ident.has_ir}")
+        if len(raw_id) == 0:
+            print("--- Fallback ESC I ---")
+            raw_esc = tr.exchange(CMD_ESC_IDENTITY, 64, exact=False)
+            print(f"ESC I len={len(raw_esc)} hex={raw_esc[:32].hex(' ')}")
+
+        print("\n--- Querying FS F (Extended Status) ---")
+        raw_st = tr.exchange(CMD_FS_STATUS, 32, exact=False)
+        print(f"FS F len={len(raw_st)} hex={raw_st[:16].hex(' ')}")
+        st = parse_fs_status(raw_st)
+        print(
+            f"  Parsed: tpu_installed={st.tpu_installed}, cover_open={st.tpu_cover_open}, "
+            f"warming_up={st.warming_up}, fatal_error={st.fatal_error}"
+        )
+
+    if args.test_preview:
+        from epson_studio.scanner import EpsonScanner
+
+        scanner = EpsonScanner(create_epson_transport(devices[0]))
+        with scanner.transport:
+            res = scanner.scan_window(x_mm=10.0, y_mm=10.0, w_mm=10.0, h_mm=10.0, dpi=300, include_ir=False)
+            print(f"\n[TEST PREVIEW OK] shape={res.rgb.shape} dtype={res.rgb.dtype} elapsed={res.elapsed_s:.2f}s")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

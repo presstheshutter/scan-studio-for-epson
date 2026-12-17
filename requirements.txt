@@ -1,0 +1,5 @@
+PyQt5
+numpy
+opencv-python-headless
+Pillow
+pyusb; sys_platform != "win32"

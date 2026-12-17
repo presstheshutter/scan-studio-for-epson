@@ -1,0 +1,37 @@
+Scan Studio for coolscan
+Copyright (C) 2026 presstheshutter
+
+Licensed under the GNU General Public License v3.0 or later (GPL-3.0-or-later).
+See LICENSE for the full license text, and THIRD_PARTY_LICENSES.md for
+notices and licenses of third-party software and references.
+
+================================================================================
+Independent Project & Trademark Disclaimer
+================================================================================
+
+Scan Studio for coolscan is an independent, unofficial open-source software
+project. It is NOT affiliated with, endorsed by, sponsored by, or supported by
+any scanner manufacturer.
+
+Product and model designations (such as Coolscan, V ED, LS-50, 4000 ED,
+LS-4000, and SA-21) are trademarks or registered trademarks of their respective
+owners and are used in this project solely to identify compatible hardware.
+
+================================================================================
+Hardware Protocol Acknowledgement
+================================================================================
+
+This project acknowledges the open-source SANE (Scanner Access Now Easy)
+project and community hardware protocol documentation for SCSI scanner command
+interoperability knowledge.
+
+No proprietary manufacturer drivers, firmware, or binaries are included in
+this repository or distributed with this software.
+
+================================================================================
+Additional License Information
+================================================================================
+
+- LICENSE: Full text of the GNU General Public License Version 3 (GPL-3.0).
+- THIRD_PARTY_LICENSES.md: License and attribution details for third-party
+  dependencies, build tools, and protocol references used by this project.
