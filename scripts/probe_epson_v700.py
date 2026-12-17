@@ -79,6 +79,12 @@ def main() -> int:
     parser.add_argument("--option-unit", choices=("tpu", "flatbed", "tpu2"), default="tpu", help="Option unit for --test-preview")
     parser.add_argument("--dpi", type=int, default=300, help="DPI for --test-preview")
     parser.add_argument("--ir", action="store_true", help="Include IR pass in --test-preview")
+    parser.add_argument("--x", type=float, default=10.0, help="X offset (mm) for --test-preview")
+    parser.add_argument("--y", type=float, default=10.0, help="Y offset (mm) for --test-preview")
+    parser.add_argument("--w", type=float, default=10.0, help="Width (mm) for --test-preview")
+    parser.add_argument("--h", type=float, default=10.0, help="Height (mm) for --test-preview")
+    parser.add_argument("--save-npy", type=str, default="", help="Directory to save raw rgb.npy and ir.npy")
+    parser.add_argument("--ir-analyze", action="store_true", help="Run IR dust density analysis & RGB correlation on captured crop")
     args = parser.parse_args()
 
     _scan_all_usbscan_handles()
@@ -119,16 +125,31 @@ def main() -> int:
             f"cover_open={st.tpu_cover_open}, warming_up={st.warming_up}, fatal_error={st.fatal_error}"
         )
 
+        if len(raw_id) < 16 or len(raw_st) < 16:
+            from epson_studio.scanner import EpsonScanner
+
+            print("\n--- Stuck session detected (NAK / short reply); running CAN (0x18) recovery ---")
+            sc = EpsonScanner(tr)
+            ok = sc.recover_stuck_session()
+            print(f"  recover_stuck_session() -> {ok}")
+            diag = sc.collect_diagnostics()
+            print(
+                f"  Post-recovery diag: model='{diag.model_name}', optical_dpi={diag.optical_dpi}, "
+                f"tpu_installed={diag.tpu_installed}, tpu2_installed={diag.tpu2_installed}, "
+                f"active_lens='{diag.active_lens}', focus_plane_mm={diag.focus_plane_mm}, "
+                f"status='{diag.status_text}'"
+            )
+
     if args.test_preview:
         from epson_studio.scanner import EpsonScanner
 
         scanner = EpsonScanner(create_epson_transport(devices[0]))
         with scanner.transport:
             res = scanner.scan_window(
-                x_mm=10.0,
-                y_mm=10.0,
-                w_mm=10.0,
-                h_mm=10.0,
+                x_mm=args.x,
+                y_mm=args.y,
+                w_mm=args.w,
+                h_mm=args.h,
                 dpi=args.dpi,
                 include_ir=args.ir,
                 option_unit=args.option_unit,
@@ -139,11 +160,34 @@ def main() -> int:
                 f"min={int(res.rgb.min())} max={int(res.rgb.max())} "
                 f"mean={float(res.rgb.mean()):.1f} ch_means={ch_means} elapsed={res.elapsed_s:.2f}s"
             )
+            if args.save_npy:
+                import numpy as np
+
+                out_dir = Path(args.save_npy)
+                out_dir.mkdir(parents=True, exist_ok=True)
+                np.save(out_dir / "rgb.npy", res.rgb)
+                if res.ir is not None:
+                    np.save(out_dir / "ir.npy", res.ir)
+                print(f"  [SAVED NPY] {out_dir}")
             if res.ir is not None:
-                print(
-                    f"  [IR OK] shape={res.ir.shape} dtype={res.ir.dtype} "
-                    f"min={int(res.ir.min())} max={int(res.ir.max())} mean={float(res.ir.mean()):.1f}"
-                )
+                from epson_studio.processing import compute_raw_ir_stats, remove_dust_ir_density
+
+                ir_stats = compute_raw_ir_stats(res.ir)
+                print(f"  [IR OK] stats={ir_stats}")
+                if args.ir_analyze:
+                    import numpy as np
+
+                    diag_ir: dict = {}
+                    _, mask, _ = remove_dust_ir_density(
+                        res.rgb, res.ir, dpi=args.dpi, sensitivity=0.55, film_type="color_negative", diag=diag_ir
+                    )
+                    ir_f = res.ir.astype(np.float32).ravel()
+                    corrs = [
+                        round(float(np.corrcoef(ir_f[::4], res.rgb[:, :, c].astype(np.float32).ravel()[::4])[0, 1]), 4)
+                        for c in range(3)
+                    ]
+                    det_px = int(np.count_nonzero(mask)) if mask is not None else 0
+                    print(f"  [IR ANALYZE] corr(IR, R/G/B)={corrs}, defect_px={det_px}, diag={diag_ir}")
             post_st = scanner.query_status()
             print(
                 f"  Post-scan FS F len={len(post_st.raw)} hex={post_st.raw.hex(' ')} "

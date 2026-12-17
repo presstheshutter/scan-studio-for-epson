@@ -20,6 +20,14 @@ CMD_FS_SET_PARAMS = b"\x1cW"
 CMD_FS_SCAN = b"\x1cG"
 CMD_ESC_IDENTITY = b"\x1bI"
 CMD_ESC_RESET = b"\x1b@"
+CMD_ESC_ENABLE_IR = b"\x1b#"
+
+ESCI2_IR_UNLOCK_KEY = bytes((
+    0xCA, 0xFB, 0x77, 0x71, 0x20, 0x16, 0xDA, 0x09,
+    0x5F, 0x57, 0x09, 0x12, 0x04, 0x83, 0x76, 0x77,
+    0x3C, 0x73, 0x9C, 0xBE, 0x7A, 0xE0, 0x52, 0xE2,
+    0x90, 0x0D, 0xFF, 0x9A, 0xEF, 0x4C, 0x2C, 0x81,
+))
 
 FS_G_HEADER_LEN = 14
 
@@ -103,6 +111,49 @@ class FsScanBlockHeader:
     @property
     def is_empty_error(self) -> bool:
         return self.fatal_error and self.total_bytes == 0
+
+
+@dataclass(frozen=True)
+class EpsonOpticsInfo:
+    """Active dual-lens optical path & focal plane metadata for Epson V700/V750/V800/V850."""
+
+    option_unit: str
+    active_lens: str
+    focus_plane_mm: float
+    lens_optical_dpi: int
+    opt_byte: int
+    supports_ir: bool
+
+
+def resolve_option_unit_optics(option_unit: str = "tpu") -> EpsonOpticsInfo:
+    """Return active dual-lens optical metadata for 'tpu' (TPU1), 'tpu2' (8x10), or 'flatbed'."""
+    opt = str(option_unit or "tpu").strip().lower()
+    if opt == "flatbed":
+        return EpsonOpticsInfo(
+            option_unit="flatbed",
+            active_lens="Wide-Area 4800 DPI (Flatbed Glass)",
+            focus_plane_mm=0.0,
+            lens_optical_dpi=4800,
+            opt_byte=0x00,
+            supports_ir=False,
+        )
+    if opt == "tpu2":
+        return EpsonOpticsInfo(
+            option_unit="tpu2",
+            active_lens="Wide-Area 4800 DPI (TPU2 8x10 Glass)",
+            focus_plane_mm=0.0,
+            lens_optical_dpi=4800,
+            opt_byte=0x05,
+            supports_ir=False,
+        )
+    return EpsonOpticsInfo(
+        option_unit="tpu",
+        active_lens="High-Res 6400 DPI (TPU1 Film Holder)",
+        focus_plane_mm=3.0,
+        lens_optical_dpi=6400,
+        opt_byte=0x01,
+        supports_ir=True,
+    )
 
 
 def mm_to_epson_px(mm: float, dpi: int) -> int:
@@ -214,6 +265,14 @@ def parse_fs_scan_header(header: bytes) -> FsScanBlockHeader:
     )
 
 
+def build_ir_unlock_payload(current_params: bytes) -> bytes:
+    """XOR the first 32 bytes of FS S parameters with ESCI2_IR_UNLOCK_KEY for ESC #."""
+    raw = bytes(current_params or b"")
+    if len(raw) < 32:
+        raise ValueError(f"FS S parameter block too short for IR unlock: {len(raw)} < 32")
+    return bytes(k ^ b for k, b in zip(ESCI2_IR_UNLOCK_KEY, raw[:32]))
+
+
 def build_fs_scan_params(
     x_px: int,
     y_px: int,
@@ -241,8 +300,8 @@ def build_fs_scan_params(
     ft_str = str(film_type).strip().lower()
 
     if cm == "ir":
-        color_byte = 0x10
-        opt_byte = 0x03
+        color_byte = 0x00
+        opt_byte = 0x06 if opt_str == "tpu2" else 0x03
     else:
         color_byte = 0x13 if cm == "rgb" else 0x00
         if opt_str == "flatbed":
@@ -258,11 +317,13 @@ def build_fs_scan_params(
         blk_lines = 0
     else:
         max_by_buf = max(1, (512 * 1024) // bytes_per_line_est)
-        blk_lines = max(1, min(255, int(block_lines), h, max_by_buf))
+        blk_lines = max(1, min(254, int(block_lines), h, max_by_buf))
 
     gamma_byte = 0x00 if linear_gamma else 0x01
     color_corr_byte = 0x00 if linear_gamma else 0x80
-    film_byte = 0x00 if (opt_byte == 0x00 or ft_str in ("positive", "slide_positive")) else 0x01
+    # Keep firmware film mode linear/positive (0x00) when linear_gamma=True so V700
+    # returns pure 16-bit transmittance without firmware inversion or USB hangs.
+    film_byte = 0x00 if (linear_gamma or opt_byte == 0x00 or cm == "ir" or ft_str in ("positive", "slide_positive")) else 0x01
 
     buf = bytearray(64)
     struct.pack_into("<II", buf, 0, dpi_i, dpi_i)
@@ -275,8 +336,8 @@ def build_fs_scan_params(
     buf[29] = gamma_byte
     buf[30] = 0x00
     buf[31] = color_corr_byte
-    buf[32] = 0x00
-    buf[33] = 0x80
+    buf[32] = 0x01 if cm == "ir" else 0x00
+    buf[33] = 0x00 if cm == "ir" else 0x80
     buf[34] = 0x00
     buf[35] = 0x00
     buf[36] = 0x00

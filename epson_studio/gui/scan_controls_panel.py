@@ -1,0 +1,421 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Modular toolbar, right scan/export sidebar, and holder-calibration helpers for EpsonMainWindow."""
+from __future__ import annotations
+
+from typing import Any, Optional
+
+import cv2
+import numpy as np
+from PyQt5.QtCore import QSettings
+from PyQt5.QtGui import QFont
+from PyQt5.QtWidgets import (
+    QCheckBox,
+    QComboBox,
+    QFormLayout,
+    QFrame,
+    QGroupBox,
+    QHBoxLayout,
+    QLabel,
+    QPlainTextEdit,
+    QProgressBar,
+    QPushButton,
+    QVBoxLayout,
+    QWidget,
+)
+
+from ..esci2 import EpsonOpticsInfo
+from ..models import FrameBox, ScanResult
+from ..processing import RenderParams, develop_overview_preview, extract_strip_calibration
+from .export_controls import ExportSettingsGroup
+from .noritsu_pad import format_cmyd_compact
+from .theme import UI_FONT
+
+
+class ScannerToolbarWidget(QFrame):
+    """Top connection/scanner-discovery toolbar for EpsonMainWindow."""
+
+    def __init__(self, app_name: str, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.setStyleSheet("QFrame { background-color: #1c2029; border: 1px solid #2b3240; border-radius: 6px; }")
+        tb = QHBoxLayout(self)
+        tb.setContentsMargins(8, 5, 8, 5)
+        tb.setSpacing(6)
+
+        title = QLabel(app_name)
+        title.setFont(QFont(UI_FONT, 11, QFont.Bold))
+        title.setStyleSheet("color: #f8fafc; border: none;")
+        tb.addWidget(title)
+
+        self.lbl_status = QLabel("● 미연결")
+        self.lbl_status.setStyleSheet("color: #94a3b8; border: none; font-weight: bold;")
+        tb.addWidget(self.lbl_status)
+
+        self.combo_scanner = QComboBox()
+        self.combo_scanner.setMinimumWidth(180)
+        tb.addWidget(self.combo_scanner, stretch=1)
+
+        self.btn_refresh = QPushButton("새로고침")
+        tb.addWidget(self.btn_refresh)
+
+        self.chk_sim = QCheckBox("시뮬레이션")
+        tb.addWidget(self.chk_sim)
+
+        self.btn_connect = QPushButton("연결 / 진단")
+        tb.addWidget(self.btn_connect)
+
+        self.btn_about = QPushButton("정보 / 라이선스")
+        tb.addWidget(self.btn_about)
+
+    def set_busy(self, busy: bool) -> None:
+        for w in (self.btn_connect, self.chk_sim, self.combo_scanner):
+            w.setEnabled(not busy)
+
+
+class FlatbedActionBarWidget(QWidget):
+    """Top action & holder-preset row for Tab 1 (Flatbed TPU Preview)."""
+
+    PRESETS: tuple[tuple[str, str], ...] = (
+        ("35mm 12컷", "v700_35mm_12"),
+        ("120 6×6", "v700_120_6x6"),
+        ("120 6×7", "v700_120_6x7"),
+        ("4×5 2매", "v700_4x5_2"),
+        ("슬라이드 12컷", "v700_slide_12"),
+    )
+
+    def __init__(self, on_preset, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        row = QHBoxLayout(self)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(6)
+
+        self.btn_overview = QPushButton("평판 전체 프리뷰 스캔 (150 DPI)")
+        self.btn_overview.setObjectName("primaryBtn")
+        self.btn_focus_cal = QPushButton("포커스 캘리브레이션")
+        self.btn_landscape = QPushButton("가로 보기")
+        self.btn_landscape.setCheckable(True)
+        self.btn_landscape.setChecked(True)
+        self.chk_overview_dev = QCheckBox("네거티브 반전 프리뷰")
+        self.chk_overview_dev.setChecked(True)
+        for w in (self.btn_overview, self.btn_focus_cal, self.btn_landscape, self.chk_overview_dev):
+            row.addWidget(w)
+        self.btn_zoom_out = QPushButton("-")
+        self.btn_zoom_out.setFixedWidth(28)
+        self.btn_zoom_out.setToolTip("축소 (Ctrl+휠)")
+        self.btn_zoom_reset = QPushButton("100%")
+        self.btn_zoom_reset.setFixedWidth(48)
+        self.btn_zoom_reset.setToolTip("원래 크기로 맞추기")
+        self.btn_zoom_in = QPushButton("+")
+        self.btn_zoom_in.setFixedWidth(28)
+        self.btn_zoom_in.setToolTip("확대 (Ctrl+휠)")
+        for w in (self.btn_zoom_out, self.btn_zoom_reset, self.btn_zoom_in):
+            row.addWidget(w)
+        row.addStretch(1)
+        for lbl, key in self.PRESETS:
+            btn = QPushButton(lbl)
+            btn.clicked.connect(lambda _=False, k=key: on_preset(k))
+            row.addWidget(btn)
+
+    def set_busy(self, busy: bool) -> None:
+        self.btn_overview.setEnabled(not busy)
+        self.btn_focus_cal.setEnabled(not busy)
+
+
+class ScanControlsPanel(QWidget):
+    """Right sidebar housing scan source/film/DPI/IR, export settings, actions, and logs."""
+
+    def __init__(
+        self,
+        initial_output_dir: str,
+        settings: Optional[QSettings] = None,
+        parent: Optional[QWidget] = None,
+    ) -> None:
+        super().__init__(parent)
+        self._build_ui(initial_output_dir, settings)
+
+    def _build_ui(self, initial_output_dir: str, settings: Optional[QSettings]) -> None:
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(6, 6, 6, 6)
+        lay.setSpacing(8)
+
+        grp_scan = QGroupBox("스캔 설정")
+        f_scan = QFormLayout(grp_scan)
+
+        self.combo_source = QComboBox()
+        self.combo_source.addItem("TPU1 필름 홀더 (6400 DPI · 초점 ~3.0mm)", "tpu")
+        self.combo_source.addItem("TPU2 8×10 글래스 (4800 DPI · 초점 0.0mm)", "tpu2")
+        self.combo_source.addItem("평판 반사 원고 (4800 DPI · 초점 0.0mm)", "flatbed")
+        f_scan.addRow("스캔 소스:", self.combo_source)
+
+        self.combo_film = QComboBox()
+        self.combo_film.addItem("컬러 네거티브 (C-41)", "color_negative")
+        self.combo_film.addItem("흑백 네거티브 (B&W)", "bw_negative")
+        self.combo_film.addItem("포지티브 슬라이드 (E-6)", "positive")
+        f_scan.addRow("필름 종류:", self.combo_film)
+
+        self.combo_dpi = QComboBox()
+        for d in (300, 600, 1200, 2400, 3200, 4800, 6400):
+            self.combo_dpi.addItem(f"{d} DPI" + (" (최대 광학)" if d == 6400 else ""), d)
+        self.combo_dpi.setCurrentIndex(self.combo_dpi.findData(2400))
+        f_scan.addRow("해상도:", self.combo_dpi)
+
+        self.chk_ir = QCheckBox("IR 적외선 동시 스캔 (먼지·스크래치 복원)")
+        self.chk_ir.setChecked(True)
+        f_scan.addRow(self.chk_ir)
+        lay.addWidget(grp_scan)
+
+        self.export_group = ExportSettingsGroup(initial_output_dir, settings=settings, parent=self)
+        self.combo_fmt = self.export_group.combo_fmt
+        self.edit_prefix = self.export_group.edit_prefix
+        self.spin_start = self.export_group.spin_start
+        self.edit_dir = self.export_group.edit_dir
+        self.btn_dir = self.export_group.btn_dir
+        lay.addWidget(self.export_group)
+
+        self.btn_scan_single = QPushButton("선택 프레임 스캔")
+        lay.addWidget(self.btn_scan_single)
+
+        self.btn_scan_batch = QPushButton("체크된 프레임 일괄 스캔")
+        self.btn_scan_batch.setObjectName("primaryBtn")
+        lay.addWidget(self.btn_scan_batch)
+
+        self.btn_cancel = QPushButton("작업 중단")
+        self.btn_cancel.setEnabled(False)
+        lay.addWidget(self.btn_cancel)
+
+        self.progress = QProgressBar()
+        lay.addWidget(self.progress)
+        self.lbl_prog = QLabel("대기 중")
+        lay.addWidget(self.lbl_prog)
+
+        self.log_box = QPlainTextEdit()
+        self.log_box.setReadOnly(True)
+        lay.addWidget(self.log_box, stretch=1)
+
+    def set_busy(self, busy: bool) -> None:
+        for w in (self.btn_scan_single, self.btn_scan_batch, self.combo_source):
+            w.setEnabled(not busy)
+        self.btn_cancel.setEnabled(busy)
+
+    def apply_source_optics(self, optics: EpsonOpticsInfo) -> None:
+        """Restrict DPI choices and IR availability to match the selected dual-lens optical path."""
+        max_dpi = int(optics.lens_optical_dpi)
+        model = self.combo_dpi.model()
+        highest_valid_idx = 0
+        for i in range(self.combo_dpi.count()):
+            val = int(self.combo_dpi.itemData(i) or 0)
+            allowed = val <= max_dpi
+            if hasattr(model, "item"):
+                it = model.item(i)
+                if it is not None:
+                    it.setEnabled(allowed)
+            if allowed:
+                highest_valid_idx = i
+
+        cur_dpi = int(self.combo_dpi.currentData() or 0)
+        if cur_dpi > max_dpi:
+            self.combo_dpi.setCurrentIndex(highest_valid_idx)
+
+        if not optics.supports_ir:
+            self.chk_ir.setChecked(False)
+            self.chk_ir.setEnabled(False)
+            self.chk_ir.setToolTip(
+                "하드웨어 IR 먼지·스크래치 복원은 TPU1 필름 홀더 모드(6400 DPI 렌즈)에서만 지원됩니다."
+            )
+        else:
+            self.chk_ir.setEnabled(True)
+            self.chk_ir.setToolTip(
+                "TPU1 하드웨어 적외선(IR) 패스로 먼지·스크래치를 탐지·복원합니다. (은염 흑백 필름 제외)"
+            )
+
+
+def render_base_overview_u8(res: Optional[ScanResult], film_type: str, develop_negative: bool) -> Optional[np.ndarray]:
+    """Convert raw flatbed overview ScanResult into an 8-bit display base image."""
+    if res is None:
+        return None
+    if develop_negative:
+        return develop_overview_preview(res.rgb, film_type=film_type)
+    if res.rgb.dtype == np.uint16:
+        return np.clip(
+            (res.rgb.astype(np.float32) / np.float32(65535.0)) ** np.float32(1.0 / 2.2) * 255.0, 0, 255
+        ).astype(np.uint8)
+    return res.rgb.astype(np.uint8)
+
+
+def extract_holder_calibration(
+    overview: Optional[ScanResult],
+    scanned_frames: dict[int, ScanResult],
+    frames: list[FrameBox],
+    film_type: str,
+) -> tuple[Optional[dict[str, Any]], int]:
+    """Compute holder-wide locked color/exposure calibration from overview or scanned frame crops."""
+    crops: list[np.ndarray] = []
+    if overview is not None and overview.rgb is not None and overview.rgb.size > 0:
+        h_px, w_px = overview.rgb.shape[:2]
+        bw, bh = max(1.0, float(overview.w_mm)), max(1.0, float(overview.h_mm))
+        targets = [b for b in frames if b.enabled] or list(frames)
+        for b in targets:
+            c0 = max(0, min(w_px - 1, int(round(b.x_mm / bw * w_px))))
+            c1 = max(c0 + 1, min(w_px, int(round((b.x_mm + b.w_mm) / bw * w_px))))
+            r0 = max(0, min(h_px - 1, int(round(b.y_mm / bh * h_px))))
+            r1 = max(r0 + 1, min(h_px, int(round((b.y_mm + b.h_mm) / bh * h_px))))
+            if (r1 - r0) >= 4 and (c1 - c0) >= 4:
+                crops.append(cv2.resize(overview.rgb[r0:r1, c0:c1], (128, 128), interpolation=cv2.INTER_AREA))
+    elif scanned_frames:
+        for res in scanned_frames.values():
+            if res.rgb is not None and res.rgb.size > 0:
+                crops.append(cv2.resize(res.rgb, (128, 128), interpolation=cv2.INTER_AREA))
+
+    if not crops:
+        return None, 0
+    composite = np.concatenate(crops, axis=1)
+    return extract_strip_calibration(composite, film_type=film_type), len(crops)
+
+
+def format_frame_list_label(box: FrameBox, scanned: bool, params: Optional[RenderParams]) -> str:
+    """Format a compact Tab 1 frame list row with geometry, scan status, rotation, and CMY·D."""
+    status = "스캔됨" if scanned else "미스캔"
+    extra = ""
+    if params is not None:
+        tags: list[str] = []
+        rot = int(params.rotation_deg) % 360
+        if rot != 0:
+            tags.append(f"{rot}°")
+        fine = float(getattr(params, "fine_rotation_deg", 0.0) or 0.0)
+        if abs(fine) >= 0.05:
+            tags.append(f"{fine:+.1f}°")
+        cmyd = format_cmyd_compact(params)
+        if cmyd:
+            tags.append(cmyd)
+        if tags:
+            extra = " · " + " ".join(tags)
+    return f"{box.label()} [{status}] ({box.x_mm:.1f}, {box.y_mm:.1f}) {box.w_mm:.1f}×{box.h_mm:.1f}mm{extra}"
+
+
+_DETACHED_THREADS: list[Any] = []
+
+
+def detach_stuck_thread(thread: Any) -> None:
+    """Detach a wedged QThread from its Qt parent so ~QThread() never aborts on exit."""
+    if thread is None:
+        return
+    try:
+        thread.disconnect()
+    except Exception:
+        pass
+    try:
+        thread.setParent(None)
+    except Exception:
+        pass
+    _DETACHED_THREADS.append(thread)
+
+
+def has_detached_running_threads() -> bool:
+    """Return True if any detached QThread is still blocked inside OS/driver I/O."""
+    return any(getattr(t, "isRunning", lambda: False)() for t in _DETACHED_THREADS)
+
+
+def teardown_window_workers(worker: Any, develop_panel: Any, export_worker: Any, real_scanner: Any, usb_lock: Any) -> None:
+    """Cleanly stop or detach background QThreads and close the scanner handle on window exit."""
+    if worker is not None and worker.isRunning():
+        detach_stuck_thread(worker)
+    develop_panel.stop_worker()
+    if export_worker is not None and export_worker.isRunning():
+        export_worker.stop()
+        if not export_worker.wait(3000):
+            detach_stuck_thread(export_worker)
+    if usb_lock.acquire(blocking=False):
+        try:
+            real_scanner.close()
+        except Exception:
+            pass
+        finally:
+            usb_lock.release()
+
+
+def populate_scanner_combo(combo: QComboBox, devices: list[Any]) -> None:
+    """Populate top-toolbar scanner combo box without firing selection signals."""
+    combo.blockSignals(True)
+    combo.clear()
+    if devices:
+        for d in devices:
+            combo.addItem(d.display_label(), d)
+    else:
+        combo.addItem("연결된 Epson 스캐너 없음", None)
+    combo.blockSignals(False)
+
+
+def bind_scanner_from_summary(summary: Any, current_scanner: Any, usb_lock: Any) -> Any:
+    """Close previous real scanner handle and create a new EpsonScanner bound to summary."""
+    from ..scanner import EpsonScanner
+    from ..transport import EpsonDeviceSummary, create_epson_transport
+
+    with usb_lock:
+        try:
+            current_scanner.close()
+        except Exception:
+            pass
+        return EpsonScanner(create_epson_transport(summary)) if isinstance(summary, EpsonDeviceSummary) else EpsonScanner()
+
+
+def build_export_job(
+    frame_idx: int,
+    save_num: int,
+    res: ScanResult,
+    params: RenderParams,
+    out_dir: str,
+    prefix: str,
+    fmt: str,
+    jpeg_quality: int = 100,
+    prevent_overwrite: bool = True,
+    dump_raw_ir: bool = False,
+) -> dict[str, Any]:
+    """Assemble an ExportWorker job payload dict."""
+    return {
+        "frame_index": frame_idx,
+        "save_num": save_num,
+        "result": res,
+        "params": params,
+        "out_dir": out_dir,
+        "prefix": prefix,
+        "fmt": fmt,
+        "jpeg_quality": int(jpeg_quality),
+        "prevent_overwrite": bool(prevent_overwrite),
+        "dump_raw_ir": bool(dump_raw_ir),
+    }
+
+
+def open_focus_calibration_dialog(
+    scanner: Any,
+    usb_lock: Any,
+    frames: list[FrameBox],
+    selected_idx: int,
+    film_type: str,
+    parent: Optional[QWidget] = None,
+) -> None:
+    """Open FocusCalibrationDialog centered on the currently selected frame."""
+    from .focus_cal_dialog import FocusCalibrationDialog
+
+    b = frames[selected_idx] if 0 <= selected_idx < len(frames) else None
+    cx, cy = (b.x_mm + b.w_mm * 0.5, b.y_mm + b.h_mm * 0.5) if b is not None else (36.0, 28.0)
+    dlg = FocusCalibrationDialog(
+        scanner=scanner,
+        usb_lock=usb_lock,
+        initial_center_mm=(cx, cy),
+        film_type=film_type,
+        parent=parent,
+    )
+    dlg.exec_()
+
+
+def show_about_dialog(parent: Optional[QWidget], app_name: str, version: str) -> None:
+    """Display GPL-3.0-or-later license & compatibility notice."""
+    from PyQt5.QtWidgets import QMessageBox
+
+    QMessageBox.information(
+        parent,
+        f"정보 — {app_name}",
+        f"{app_name} v{version}\n\n"
+        "Epson Perfection V700 / V750 / V800 / V850 평판 필름 스캐너용 오픈소스 스캔·현상 프로그램입니다.\n"
+        "라이선스: GPL-3.0-or-later\n\n"
+        "※ 본 프로젝트는 독립 오픈소스 소프트웨어이며, 제조사명(Epson 등)은 하드웨어 호환성 식별 목적으로만 사용됩니다.",
+    )

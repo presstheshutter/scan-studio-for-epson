@@ -1,0 +1,35 @@
+# ChangeLog — Scan Studio for Epson
+
+## [v0.2.0] - 2026-12-18
+
+### 하드웨어 프로토콜 · IR 먼지 제거 · USB 안정화
+- **GT-X900 / V700 하드웨어 IR 잠금 해제 (`FS S` + `ESC #`)**: `epson_studio/esci2.py`, `epson_studio/scanner.py`
+  - `CMD_ESC_ENABLE_IR`, `ESCI2_IR_UNLOCK_KEY`, `build_ir_unlock_payload()`, `EpsonScanner.enable_infrared()` 구현.
+  - IR `FS W` 파라미터를 공식 드라이버 및 SANE `epson2` 규격(`color_byte=0x00`, `opt_byte=0x03`/`0x06`, `buf[32]=0x01`, `buf[33]=0x00`)으로 교정해 가시광 폴백 없이 순수 하드웨어 IR 채널을 취득.
+- **V700 전용 IR 정합·먼지 검출 및 이미지 복원 보정**: `epson_studio/processing.py`
+  - `_estimate_and_align_ir`에 평판 이중 패스 기계적 오프셋(`v700_ir_mode`) 탐색 범위(`12.0 * scale`), `0.25x`/`1x` 후보 임계값 완화(`0.020`), 소수 인라이어(`>= 3`) 지원을 추가해 RGB-IR 정합 폴백 문제 해결.
+  - `_compute_valid_film_mask`의 홀더 경계 임계치(`0.50 * ir_base`) 및 침식(`17.0 * eff_scale`)을 강화해 평판 홀더 테두리 오탐 제거.
+  - V700 고휘도 IR 베이스라인(`ir_base_dn >= 62000`) 및 평판 광학 헤일로에 맞춰 `_threshold_hysteresis_v3` 임계값(`pt_seed_thr *= 0.19`)과 `core_r`/`feather_r`를 보정해 실제 먼지·스크래치 복원 품질 개선.
+- **스캔 속도 최적화 (고속 IR 모드)**: `epson_studio/scanner.py`
+  - `2400 DPI` 이상 스캔 시 IR 패스를 `1200 DPI`로 취득한 뒤 RGB 해상도로 업샘플링(`ir_dpi` 수동 지정 가능)하고, IR 블록 라인을 `254`(`0xfe`), RGB를 `32`로 설정.
+  - 120 중형 풀프레임(2400 DPI + IR) 실기기 기준 **212.25초 → 160.14초** 단축(정품 Epson Scan Digital ICE ~300초 대비 약 1.9배 고속).
+- **USB `usbscan.sys` 안정화 및 진단 강화**: `epson_studio/transport.py`, `epson_studio/scanner.py`
+  - `probe()` / `_with_auto_recover()` 자동 재연결, 램프 예열 폴링(`1.5s` 간격) + `0.4s` 안정화 대기, `FS W` `NAK` 시 비파괴 `CAN` 재시도 및 패스 중 `WinError=121/995` 자동 재시도(`_run_esci2_pass`) 적용.
+  - `recover_stuck_session()`(`CAN`/`ESC @`/`reset_pipe`), 읽기 타임아웃 `120s`, 블록 단위 `logs/scan_debug.log` 진단 로깅 추가.
+
+### 듀얼 렌즈 광학 경로 · 현상 워크플로우 · UI 개선
+- **듀얼 렌즈(TPU1 / TPU2 / Flatbed) 및 홀더 프리셋**: `epson_studio/esci2.py`, `epson_studio/gui/holder_presets.py`, `epson_studio/gui/flatbed_canvas.py`, `epson_studio/gui/overview_grading.py`
+  - High-Res 6400 DPI(TPU1 3.0mm) / Wide-Area 4800 DPI(TPU2 8×10 / Flatbed) 자동 전환, 선택 프레임 테두리 전용 표시(내부 음영 제거로 노리츠 컬러 판단 방해 방지), 프리뷰 오버뷰 그레이딩·주석 지원.
+- **Tab 1 / Tab 2 프리뷰 확대·축소·패닝 & IR 마스크 오버레이**: `epson_studio/ir_preview.py`, `epson_studio/gui/preview_view.py`, `epson_studio/gui/develop_panel.py`, `epson_studio/gui/workers.py`
+  - 프리뷰 줌/팬 컨트롤바, 프록시 기반 실시간 IR 먼지 마스크 오버레이(`[255, 64, 64]`) 및 상태 배지 추가.
+- **현상·내보내기 기능 확장**: `epson_studio/gui/noritsu_pad.py`, `epson_studio/gui/develop_controls.py`, `epson_studio/gui/export_controls.py`, `epson_studio/gui/scan_controls_panel.py`, `epson_studio/gui/main_window.py`
+  - 노리츠 CMYD 패드 및 단축키, 미세 수평 회전(`straighten`), 시작 번호 순번 카운터(`QSettings` 영속화), JPEG 화질 선택(1~100%, 기본 100%), 무보정 Raw RGB+IR 덤프 저장 추가.
+  - Windows 실행 배치 파일 `run_epson_studio.bat` 및 프로젝트 릴리즈 스킬 `.agents/skills/release-cut/SKILL.md` 추가.
+
+### 회귀 테스트
+- `tests/test_epson_studio.py`: 단위·모의 하드웨어·헤드리스 GUI 테스트 **25건 전부 통과** (`python -m unittest discover -s tests -v`).
+
+---
+
+## [v0.1.0] - 2026-12-17
+- `Scan Studio for Epson` 초기 모듈형 스캐폴드 구축 (`V700 / V750 / V800 / V850`, ESC/I-2 `FS I/F/W/G` 기본 구현).

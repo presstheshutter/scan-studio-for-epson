@@ -48,6 +48,7 @@ def main() -> int:
     from PyQt5.QtWidgets import QApplication
     from epson_studio import __app_name__
     from epson_studio.gui.main_window import EpsonMainWindow
+    from epson_studio.gui.scan_controls_panel import has_detached_running_threads
 
     os.environ.setdefault("QT_AUTO_SCREEN_SCALE_FACTOR", "1")
     QApplication.setAttribute(Qt.AA_EnableHighDpiScaling, True)
@@ -58,7 +59,23 @@ def main() -> int:
     app.setStyle("Fusion")
     win = EpsonMainWindow()
     win.show()
-    return app.exec_()
+    rc = 0
+    try:
+        rc = int(app.exec_())
+    finally:
+        if log_fp is not None:
+            try:
+                faulthandler.disable()
+            except Exception:
+                pass
+            try:
+                log_fp.flush()
+                log_fp.close()
+            except Exception:
+                pass
+    if has_detached_running_threads():
+        os._exit(rc)
+    return rc
 
 
 if __name__ == "__main__":
