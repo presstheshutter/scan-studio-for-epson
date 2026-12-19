@@ -506,6 +506,37 @@ class EpsonUsbScanTransport(EpsonTransport):
             return b"".join(chunks)
 
 
+def _find_bundled_libusb() -> Optional[str]:
+    """Locate a bundled libusb library inside a PyInstaller frozen app if present."""
+    from pathlib import Path
+
+    if not getattr(sys, "frozen", False):
+        return None
+    base = Path(getattr(sys, "_MEIPASS", Path(sys.executable).resolve().parent))
+    candidates = [
+        base / "libusb-1.0.dylib",
+        base.parent / "Frameworks" / "libusb-1.0.dylib",
+        base / "libusb-1.0.so.0",
+        base / "libusb-1.0.so",
+    ]
+    for p in candidates:
+        if p.is_file():
+            return str(p)
+    return None
+
+
+def _get_libusb_backend():
+    bundled = _find_bundled_libusb()
+    if not bundled:
+        return None
+    try:
+        import usb.backend.libusb1
+
+        return usb.backend.libusb1.get_backend(find_library=lambda _name: bundled)
+    except Exception:
+        return None
+
+
 class EpsonLibUsbTransport(EpsonTransport):
     """macOS/Linux libusb bulk transport for Epson Perfection V700/V850."""
 
@@ -531,7 +562,7 @@ class EpsonLibUsbTransport(EpsonTransport):
             return []
         found: list[EpsonDeviceSummary] = []
         try:
-            devs = usb.core.find(find_all=True, idVendor=EPSON_USB_VID) or []
+            devs = usb.core.find(find_all=True, idVendor=EPSON_USB_VID, backend=_get_libusb_backend()) or []
             for dev in devs:
                 pid = int(getattr(dev, "idProduct", 0))
                 if not include_all_epson and pid not in SUPPORTED_EPSON_PIDS:
@@ -568,7 +599,7 @@ class EpsonLibUsbTransport(EpsonTransport):
                 "pyusb / libusb가 설치되어 있지 않습니다. macOS에서는 'brew install libusb' 및 'pip install pyusb'가 필요합니다."
             ) from exc
 
-        devs = list(usb.core.find(find_all=True, idVendor=EPSON_USB_VID) or [])
+        devs = list(usb.core.find(find_all=True, idVendor=EPSON_USB_VID, backend=_get_libusb_backend()) or [])
         target_dev = None
         for dev in devs:
             pid = int(getattr(dev, "idProduct", 0))
