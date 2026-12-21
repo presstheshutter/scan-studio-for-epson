@@ -1462,6 +1462,159 @@ class TestEpsonStudioGui(unittest.TestCase):
             worker.stop()
             worker.wait(2000)
 
+    def test_develop_panel_slider_readouts_direction_and_style(self) -> None:
+        from epson_studio.gui.develop_controls import (
+            CONTRAST_UI_DEFAULT,
+            CONTRAST_UI_MAX,
+            CONTRAST_UI_MIN,
+            contrast_param_to_slider,
+            contrast_slider_to_param,
+        )
+        from epson_studio.gui.develop_panel import DevelopPanel
+        from epson_studio.gui.theme import DARK_STYLESHEET
+        from epson_studio.models import ScanResult
+
+        # 1. Shared QSS removes blue sub-page fill
+        self.assertIn("QSlider::sub-page:horizontal", DARK_STYLESHEET)
+        self.assertIn("background: transparent;", DARK_STYLESHEET)
+        sub_page_idx = DARK_STYLESHEET.index("QSlider::sub-page:horizontal")
+        sub_page_block = DARK_STYLESHEET[sub_page_idx : DARK_STYLESHEET.index("}", sub_page_idx)]
+        self.assertIn("background: transparent", sub_page_block)
+        self.assertNotIn("#0ea5e9", sub_page_block)
+        self.assertNotIn("#38bdf8", sub_page_block)
+
+        # 2. Bidirectional contrast mapping round-trips across full range
+        self.assertEqual(contrast_slider_to_param(CONTRAST_UI_DEFAULT), 1.0)
+        self.assertEqual(contrast_param_to_slider(1.0), CONTRAST_UI_DEFAULT)
+        for s_val in range(CONTRAST_UI_MIN, CONTRAST_UI_MAX + 1):
+            p_val = contrast_slider_to_param(s_val)
+            self.assertEqual(contrast_param_to_slider(p_val), s_val)
+
+        # 3. Empirical contrast direction: right (+) increases separation, left (-) decreases it
+        # Use positive film with slide_auto_levels=False and midtone patches (~0.25 and ~0.75 after 1/2.2 gamma)
+        img = np.empty((64, 64, 3), dtype=np.uint16)
+        low_dn = int(round((0.25 ** 2.2) * 65535))
+        high_dn = int(round((0.75 ** 2.2) * 65535))
+        img[:, :32, :] = low_dn
+        img[:, 32:, :] = high_dn
+
+        def _spread(ui_val: int) -> float:
+            out = develop_film_frame(
+                img,
+                RenderParams(
+                    film_type="positive",
+                    slide_auto_levels=False,
+                    ir_dust_removal=False,
+                    contrast=contrast_slider_to_param(ui_val),
+                ),
+                output_16bit=False,
+            )
+            return float(out[:, 48, 0].mean() - out[:, 16, 0].mean())
+
+        spread_neg = _spread(-40)
+        spread_zero = _spread(0)
+        spread_pos = _spread(30)
+        self.assertLess(spread_neg, spread_zero)
+        self.assertGreater(spread_pos, spread_zero)
+
+        # 4. DevelopPanel live readouts, inverted contrast wiring, set_params sync, and reset
+        panel = DevelopPanel()
+        try:
+            rgb = np.full((80, 100, 3), 30000, dtype=np.uint16)
+            res = ScanResult(
+                rgb=rgb,
+                ir=None,
+                dpi=300,
+                bit_depth=16,
+                width_px=100,
+                height_px=80,
+                x_mm=0.0,
+                y_mm=0.0,
+                w_mm=24.0,
+                h_mm=36.0,
+                elapsed_s=0.05,
+            )
+            panel.set_frame_result(1, res)
+
+            self.assertEqual(panel._lbl_exp.text(), "+0.00")
+            self.assertEqual(panel._lbl_con.text(), "0")
+            self.assertEqual(panel._lbl_temp.text(), "0")
+            self.assertEqual(panel._lbl_tint.text(), "0")
+            self.assertEqual(panel._lbl_sat.text(), "1.00")
+            self.assertEqual(panel._lbl_sharp.text(), "0.00")
+            self.assertEqual(panel._lbl_ir.text(), "0.55")
+
+            # Dragging / setting sliders updates labels & internal params immediately
+            panel._sld_exp.setValue(125)
+            panel._sld_con.setValue(30)
+            panel._sld_temp.setValue(-20)
+            panel._sld_tint.setValue(15)
+            panel._sld_sat.setValue(150)
+            panel._sld_sharp.setValue(80)
+            panel._sld_ir.setValue(70)
+            self.assertEqual(panel._lbl_exp.text(), "+1.25")
+            self.assertEqual(panel._lbl_con.text(), "+30")
+            self.assertEqual(panel._lbl_temp.text(), "-20")
+            self.assertEqual(panel._lbl_tint.text(), "+15")
+            self.assertEqual(panel._lbl_sat.text(), "1.50")
+            self.assertEqual(panel._lbl_sharp.text(), "0.80")
+            self.assertEqual(panel._lbl_ir.text(), "0.70")
+            p = panel.get_params(1)
+            self.assertAlmostEqual(p.exposure_ev, 1.25, places=3)
+            self.assertAlmostEqual(p.contrast, 0.70, places=3)
+            self.assertAlmostEqual(p.temperature, -20.0, places=3)
+            self.assertAlmostEqual(p.tint, 15.0, places=3)
+            self.assertAlmostEqual(p.saturation, 1.50, places=3)
+            self.assertAlmostEqual(p.sharpness, 0.80, places=3)
+            self.assertAlmostEqual(p.ir_sensitivity, 0.70, places=3)
+
+            panel._sld_con.setValue(-40)
+            self.assertEqual(panel._lbl_con.text(), "-40")
+            self.assertAlmostEqual(panel.get_params(1).contrast, 1.40, places=3)
+
+            # Programmatic set_params syncs sliders & labels
+            panel.set_params(
+                1,
+                RenderParams(
+                    exposure_ev=-0.75,
+                    contrast=0.65,
+                    temperature=25.0,
+                    tint=-15.0,
+                    saturation=1.4,
+                    sharpness=0.6,
+                    ir_sensitivity=0.8,
+                ),
+            )
+            self.assertEqual(panel._lbl_exp.text(), "-0.75")
+            self.assertEqual(panel._lbl_con.text(), "+35")
+            self.assertEqual(panel._lbl_temp.text(), "+25")
+            self.assertEqual(panel._lbl_tint.text(), "-15")
+            self.assertEqual(panel._lbl_sat.text(), "1.40")
+            self.assertEqual(panel._lbl_sharp.text(), "0.60")
+            self.assertEqual(panel._lbl_ir.text(), "0.80")
+
+            # Reset restores defaults on sliders, labels, and params
+            panel._reset_current()
+            self.assertEqual(panel._sld_con.value(), 0)
+            self.assertEqual(panel._lbl_exp.text(), "+0.00")
+            self.assertEqual(panel._lbl_con.text(), "0")
+            self.assertEqual(panel._lbl_temp.text(), "0")
+            self.assertEqual(panel._lbl_tint.text(), "0")
+            self.assertEqual(panel._lbl_sat.text(), "1.00")
+            self.assertEqual(panel._lbl_sharp.text(), "0.00")
+            self.assertEqual(panel._lbl_ir.text(), "0.55")
+            p_rst = panel.get_params(1)
+            self.assertAlmostEqual(p_rst.exposure_ev, 0.0, places=3)
+            self.assertAlmostEqual(p_rst.contrast, 1.0, places=3)
+            self.assertAlmostEqual(p_rst.temperature, 0.0, places=3)
+            self.assertAlmostEqual(p_rst.tint, 0.0, places=3)
+            self.assertAlmostEqual(p_rst.saturation, 1.0, places=3)
+            self.assertAlmostEqual(p_rst.sharpness, 0.0, places=3)
+            self.assertAlmostEqual(p_rst.ir_sensitivity, 0.55, places=3)
+        finally:
+            panel.stop_worker()
+            QCoreApplication.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main()

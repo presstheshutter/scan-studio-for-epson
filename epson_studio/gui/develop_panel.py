@@ -15,7 +15,12 @@ from PyQt5.QtWidgets import (
 
 from ..models import ScanResult
 from ..processing import RenderParams
-from .develop_controls import build_develop_group, build_orient_group
+from .develop_controls import (
+    build_develop_group,
+    build_orient_group,
+    contrast_param_to_slider,
+    contrast_slider_to_param,
+)
 from .histogram_widget import HistogramWidget
 from .noritsu_pad import COLOR_LOCK_BTN_STYLE, NoritsuKeypadWidget, apply_cmyd_delta, format_color_lock_label
 from .preview_view import DevelopPreviewCanvas, PreviewZoomBar
@@ -246,6 +251,14 @@ class DevelopPanel(QWidget):
         self._sld_sat = dw["sld_sat"]
         self._sld_sharp = dw["sld_sharp"]
         self._sld_ir = dw["sld_ir"]
+        self._lbl_exp = dw["lbl_exp"]
+        self._lbl_con = dw["lbl_con"]
+        self._lbl_temp = dw["lbl_temp"]
+        self._lbl_tint = dw["lbl_tint"]
+        self._lbl_sat = dw["lbl_sat"]
+        self._lbl_sharp = dw["lbl_sharp"]
+        self._lbl_ir = dw["lbl_ir"]
+        self._refresh_dev_labels = dw["refresh_labels"]
         self._chk_ir = dw["chk_ir"]
         right.addWidget(grp_dev)
 
@@ -281,12 +294,13 @@ class DevelopPanel(QWidget):
         self._updating = True
         try:
             self._sld_exp.setValue(int(round(p.exposure_ev * 100)))
-            self._sld_con.setValue(int(round(p.contrast * 100)))
+            self._sld_con.setValue(contrast_param_to_slider(p.contrast))
             self._sld_temp.setValue(int(round(p.temperature)))
             self._sld_tint.setValue(int(round(p.tint)))
             self._sld_sat.setValue(int(round(p.saturation * 100)))
             self._sld_sharp.setValue(int(round(p.sharpness * 100)))
             self._sld_ir.setValue(int(round(p.ir_sensitivity * 100)))
+            self._refresh_dev_labels()
             self._chk_ir.setChecked(bool(p.ir_dust_removal))
             self._chk_flip.setChecked(bool(p.flip_horizontal))
             fine = float(getattr(p, "fine_rotation_deg", 0.0) or 0.0)
@@ -369,7 +383,7 @@ class DevelopPanel(QWidget):
         self._params[fidx] = replace(
             cur,
             exposure_ev=self._sld_exp.value() / 100.0,
-            contrast=self._sld_con.value() / 100.0,
+            contrast=contrast_slider_to_param(self._sld_con.value()),
             temperature=float(self._sld_temp.value()),
             tint=float(self._sld_tint.value()),
             saturation=self._sld_sat.value() / 100.0,
@@ -395,6 +409,7 @@ class DevelopPanel(QWidget):
     def _reset_current(self) -> None:
         fidx = self.current_frame_idx()
         if fidx is None:
+            self._sync_controls_from_current()
             return
         self._params[fidx] = replace(self._default_params)
         self._sync_controls_from_current()

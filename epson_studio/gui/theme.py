@@ -92,5 +92,37 @@ QProgressBar {
 QProgressBar::chunk {
     background-color: #0ea5e9;
 }
+QSlider:horizontal {
+    min-height: 18px;
+}
+QSlider::groove:horizontal {
+    height: 4px;
+    background: #2b3240;
+    border-radius: 2px;
+}
+QSlider::groove:horizontal:disabled {
+    background: #1f2430;
+}
+QSlider::sub-page:horizontal,
+QSlider::add-page:horizontal {
+    background: transparent;
+    border-radius: 2px;
+}
+QSlider::handle:horizontal {
+    background: #cbd5e1;
+    border: 1px solid #475569;
+    width: 12px;
+    height: 12px;
+    margin: -5px 0;
+    border-radius: 6px;
+}
+QSlider::handle:horizontal:hover {
+    background: #f8fafc;
+    border-color: #94a3b8;
+}
+QSlider::handle:horizontal:disabled {
+    background: #475569;
+    border-color: #334155;
+}
 """
 )
