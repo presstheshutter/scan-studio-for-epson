@@ -220,6 +220,8 @@ class TestEpsonStudioCore(unittest.TestCase):
 
         tr = _MockTransport()
         scanner = EpsonScanner(tr)
+        scanner.STATUS_146_RETRY_DELAY_S = 0.001
+        scanner.IR_STATUS_146_RETRY_DELAY_S = 0.001
         scanner.open()
         raw = scanner._run_esci2_pass(
             x_px=0,
@@ -290,6 +292,8 @@ class TestEpsonStudioCore(unittest.TestCase):
 
         tr = _IrUnlockMockTransport()
         scanner = EpsonScanner(tr)
+        scanner.STATUS_146_RETRY_DELAY_S = 0.001
+        scanner.IR_STATUS_146_RETRY_DELAY_S = 0.001
         scanner.open()
         raw = scanner._run_esci2_pass(
             x_px=0,
@@ -446,6 +450,8 @@ class TestEpsonStudioCore(unittest.TestCase):
 
         tr = _WarmupMockTransport()
         scanner = EpsonScanner(tr)
+        scanner.STATUS_146_RETRY_DELAY_S = 0.001
+        scanner.IR_STATUS_146_RETRY_DELAY_S = 0.001
         scanner.open()
         orig_wait = scanner.wait_until_warm
         scanner.wait_until_warm = lambda **kw: orig_wait(poll_interval_s=0.001, **kw)  # type: ignore[method-assign]
@@ -567,6 +573,7 @@ class TestEpsonStudioCore(unittest.TestCase):
         # 4. Permanently stuck NAK raises EpsonTransportError instead of silent bogus 6400 DPI / flatbed
         tr4 = _StuckMockTransport(permanent_stuck=True)
         sc4 = EpsonScanner(tr4)
+        sc4.REOPEN_RECOVERY_DELAY_S = 0.001
         sc4.open()
         with self.assertRaises(EpsonTransportError):
             sc4.query_identity()
@@ -646,6 +653,7 @@ class TestEpsonStudioCore(unittest.TestCase):
         # Case B: Hard-wedged firmware fails cleanly with explicit power-cycle guidance
         tr_hard = _WedgedTransport(unstick_on_reset=False)
         sc_hard = EpsonScanner(tr_hard)
+        sc_hard.REOPEN_RECOVERY_DELAY_S = 0.001
         with self.assertRaises(EpsonTransportError) as ctx:
             sc_hard.collect_diagnostics()
         self.assertGreaterEqual(tr_hard.reset_calls, 1)
@@ -1238,8 +1246,244 @@ class TestEpsonStudioCore(unittest.TestCase):
             retry_delays = [float(v) for k, v in timeline[idx_ir_146:idx_ir_retry_esc] if k == "DELAY"]
 
             self.assertTrue(any(d >= 0.5 for d in pre_delays), f"Expected >=0.5s pre-unlock delay, got {pre_delays}")
-            self.assertTrue(any(d >= 0.5 for d in post_delays), f"Expected >=0.5s post-unlock delay, got {post_delays}")
-            self.assertTrue(any(0.5 <= d <= 1.0 for d in retry_delays), f"Expected 0.5..1.0s status=146 retry delay, got {retry_delays}")
+            self.assertTrue(
+                any(0.1 <= d <= 0.25 for d in post_delays),
+                f"Expected 0.1..0.25s post-unlock delay, got {post_delays}",
+            )
+            self.assertTrue(any(d >= 2.5 for d in retry_delays), f"Expected >=2.5s status=146 retry delay, got {retry_delays}")
+
+    def test_inter_cut_post_ir_cooldown_and_rgb_status_146_retry(self) -> None:
+        self.assertGreaterEqual(EpsonScanner.POST_IR_COOLDOWN_DELAY_S, 2.0)
+        self.assertGreaterEqual(EpsonScanner.STATUS_146_RETRY_DELAY_S, 2.5)
+        self.assertGreaterEqual(EpsonScanner.REOPEN_RECOVERY_DELAY_S, 1.5)
+
+        w_px = mm_to_epson_px(2.0, 300)
+        h_px = mm_to_epson_px(2.0, 300)
+        hdr_rgb = struct.pack("<BBIII", STX, 0x12, w_px * h_px * 3 * 2, 1, 0)
+        blk_rgb = np.zeros((h_px, w_px, 3), dtype="<u2").tobytes() + b"\x00"
+        hdr_146 = bytes.fromhex("0292000000000000000000000000")
+        hdr_ir = struct.pack("<BBIII", STX, 0x12, w_px * h_px * 2, 1, 0)
+        blk_ir = np.full((h_px, w_px), 50000, dtype="<u2").tobytes() + b"\x00"
+        fsf_ready = bytes.fromhex("0100c000000000000080000000000000")
+        fss_params = bytes(64)
+
+        timeline: list[tuple[str, float]] = []
+
+        class _TwoCutMock(EpsonTransport):
+            def __init__(self) -> None:
+                super().__init__()
+                self._open = False
+                self._rx = bytearray()
+                self._fsg_count = 0
+
+            @property
+            def is_open(self) -> bool:
+                return self._open
+
+            def open(self) -> EpsonDeviceSummary:
+                self._open = True
+                self.summary = EpsonDeviceSummary(device_path="mock://v700", model_name="GT-X900", product_code="V700")
+                return self.summary
+
+            def close(self) -> None:
+                self._open = False
+
+            def write(self, data: bytes) -> int:
+                payload = bytes(data)
+                if payload == CMD_FS_GET_PARAMS:
+                    self._rx.extend(fss_params)
+                elif payload in (CMD_ESC_ENABLE_IR, CMD_FS_SET_PARAMS) or len(payload) in (32, 64):
+                    self._rx.append(ACK)
+                elif payload == CMD_FS_STATUS:
+                    self._rx.extend(fsf_ready)
+                elif payload == CMD_FS_SCAN:
+                    self._fsg_count += 1
+                    if self._fsg_count == 1:
+                        timeline.append(("CUT1_RGB", 0.0))
+                        self._rx.extend(hdr_rgb)
+                        self._rx.extend(blk_rgb)
+                    elif self._fsg_count == 2:
+                        timeline.append(("CUT1_IR", 0.0))
+                        self._rx.extend(hdr_ir)
+                        self._rx.extend(blk_ir)
+                    elif self._fsg_count == 3:
+                        timeline.append(("CUT2_RGB_146", 0.0))
+                        self._rx.extend(hdr_146)
+                    else:
+                        timeline.append(("CUT2_RGB_OK", 0.0))
+                        self._rx.extend(hdr_rgb)
+                        self._rx.extend(blk_rgb)
+                return len(payload)
+
+            def read(self, size: int, exact: bool = False) -> bytes:
+                out = bytes(self._rx[:size])
+                del self._rx[:size]
+                return out
+
+        sc = EpsonScanner(_TwoCutMock())
+        sc.open()
+        sc.query_identity = lambda: None  # type: ignore[method-assign]
+        sc._settle_delay = lambda secs, cancel_event=None: timeline.append(("DELAY", float(secs)))  # type: ignore[method-assign]
+
+        sc.scan_window(10.0, 20.0, 2.0, 2.0, dpi=300, include_ir=True, option_unit="tpu")
+        sc.scan_window(10.0, 40.0, 2.0, 2.0, dpi=300, include_ir=False, option_unit="tpu")
+
+        idx_ir1 = next(i for i, e in enumerate(timeline) if e[0] == "CUT1_IR")
+        idx_rgb2_146 = next(i for i, e in enumerate(timeline) if e[0] == "CUT2_RGB_146")
+        idx_rgb2_ok = next(i for i, e in enumerate(timeline) if e[0] == "CUT2_RGB_OK")
+        cooldown_delays = [v for k, v in timeline[idx_ir1:idx_rgb2_146] if k == "DELAY"]
+        retry_delays = [v for k, v in timeline[idx_rgb2_146:idx_rgb2_ok] if k == "DELAY"]
+        self.assertTrue(any(d >= 1.9 for d in cooldown_delays), f"Expected ~2.0s post-IR cooldown, got {cooldown_delays}")
+        self.assertTrue(any(d >= 2.5 for d in retry_delays), f"Expected >=2.5s RGB status=146 retry delay, got {retry_delays}")
+
+    def test_recover_stuck_session_reopen_handle_fallback(self) -> None:
+        real_v700_fs_f = bytes.fromhex("0100c000000000000080000000000000")
+        events: list[tuple[str, float]] = []
+
+        class _ReopenRecoveryTransport(EpsonTransport):
+            def __init__(self) -> None:
+                super().__init__()
+                self._open = False
+                self._reopened = False
+                self._reset_calls = 0
+                self._rx = bytearray()
+
+            @property
+            def is_open(self) -> bool:
+                return self._open
+
+            def open(self) -> EpsonDeviceSummary:
+                self._open = True
+                events.append(("open", time.monotonic()))
+                self.summary = EpsonDeviceSummary(device_path=r"\\.\usbscan3", model_name="GT-X900", product_code="V700")
+                return self.summary
+
+            def close(self) -> None:
+                self._open = False
+                events.append(("close", time.monotonic()))
+
+            def set_timeouts(self, read_s: int, write_s: int, event_s: int = 5) -> None:
+                return
+
+            def reset_pipe(self) -> bool:
+                self._reset_calls += 1
+                events.append(("reset_pipe", time.monotonic()))
+                return False
+
+            def reopen(self, delay_s: float = 1.5, cancel_event=None) -> EpsonDeviceSummary:
+                events.append(("reopen_delay", float(delay_s)))
+                self.close()
+                self._reopened = True
+                return self.open()
+
+            def write(self, data: bytes) -> int:
+                if not self._reopened:
+                    self.close()
+                    raise EpsonTransportError("Epson USB 쓰기 실패 (WinError=995)", winerror=995)
+                if data == CMD_FS_STATUS:
+                    self._rx.extend(real_v700_fs_f)
+                elif data == bytes([CAN]):
+                    self._rx.append(ACK)
+                return len(data)
+
+            def read(self, size: int, exact: bool = False) -> bytes:
+                if not self._reopened:
+                    self.close()
+                    raise EpsonTransportError("Epson USB 읽기 실패 (WinError=995)", winerror=995)
+                out = bytes(self._rx[:size])
+                del self._rx[:size]
+                return out
+
+        tr = _ReopenRecoveryTransport()
+        sc = EpsonScanner(tr)
+        sc.open()
+        self.assertTrue(sc.recover_stuck_session())
+        self.assertEqual(tr._reset_calls, 1)
+        self.assertTrue(tr.is_open)
+        reopen_delays = [v for k, v in events if k == "reopen_delay"]
+        self.assertTrue(reopen_delays and reopen_delays[0] >= 1.5)
+
+    def test_ir_fsg_desync_header_immediate_resync_and_retry(self) -> None:
+        w_px = mm_to_epson_px(4.0, 300)
+        h_px = mm_to_epson_px(4.0, 300)
+        expected_ir = np.full((h_px, w_px), 42000, dtype="<u2")
+        hdr_ok = struct.pack("<BBIII", STX, 0x12, w_px * h_px * 2, 1, 0)
+        blk_ok = expected_ir.tobytes() + b"\x00"
+        desync_14b = bytes.fromhex("0200000000000000000002120100")
+        short_4b = bytes.fromhex("02120100")
+
+        for bad_reply in (desync_14b, short_4b):
+            events: list[str] = []
+
+            class _DesyncIrTransport(EpsonTransport):
+                def __init__(self) -> None:
+                    super().__init__()
+                    self._open = False
+                    self._rx = bytearray()
+                    self._fsg_calls = 0
+
+                @property
+                def is_open(self) -> bool:
+                    return self._open
+
+                def open(self) -> EpsonDeviceSummary:
+                    self._open = True
+                    self.summary = EpsonDeviceSummary(device_path="mock://v700", model_name="GT-X900", product_code="V700")
+                    return self.summary
+
+                def close(self) -> None:
+                    self._open = False
+
+                def set_timeouts(self, read_s: int, write_s: int, event_s: int = 5) -> None:
+                    return
+
+                def write(self, data: bytes) -> int:
+                    payload = bytes(data)
+                    if payload == CMD_FS_GET_PARAMS:
+                        self._rx.extend(bytes(64))
+                    elif payload == CMD_ESC_ENABLE_IR:
+                        events.append("ESC_HASH")
+                        self._rx.append(ACK)
+                    elif payload == CMD_FS_SET_PARAMS:
+                        events.append("FS_W")
+                        self._rx.append(ACK)
+                    elif len(payload) in (32, 64):
+                        self._rx.append(ACK)
+                    elif payload == bytes([CAN]):
+                        events.append("CAN")
+                        self._rx.extend(short_4b)
+                    elif payload == CMD_FS_SCAN:
+                        self._fsg_calls += 1
+                        if self._fsg_calls == 1:
+                            events.append("FS_G_BAD")
+                            self._rx.extend(bad_reply)
+                        else:
+                            events.append("FS_G_OK")
+                            self._rx.extend(hdr_ok)
+                            self._rx.extend(blk_ok)
+                    return len(payload)
+
+                def read(self, size: int, exact: bool = False) -> bytes:
+                    if size == 70147:
+                        raise AssertionError("Must NEVER block reading 70147 bytes from desynced FS G header!")
+                    out = bytes(self._rx[:size])
+                    del self._rx[:size]
+                    return out
+
+            sc = EpsonScanner(_DesyncIrTransport())
+            sc.open()
+            sc._settle_delay = lambda secs, cancel_event=None: events.append(f"DELAY:{secs}")  # type: ignore[method-assign]
+            raw = sc._run_esci2_pass(
+                x_px=0, y_px=0, w_px=w_px, h_px=h_px, dpi=300,
+                color_mode="ir", film_type="color_negative",
+                cancel_event=None, progress_cb=None, label="mock-desync-ir",
+            )
+            np.testing.assert_array_equal(unpack_epson_16bit_ir(raw, w_px, h_px), expected_ir)
+            self.assertIn("CAN", events)
+            self.assertEqual(events.count("ESC_HASH"), 2)
+            self.assertEqual(events.count("FS_W"), 2)
+            self.assertIn("FS_G_BAD", events)
+            self.assertIn("FS_G_OK", events)
 
 
 class TestEpsonStudioGui(unittest.TestCase):
@@ -2459,6 +2703,516 @@ class TestEpsonStudioGui(unittest.TestCase):
         cal_pos_single = extract_strip_calibration(pos_img, film_type="positive")
         self.assertIn("pos_lo", cal_pos_single)
         self.assertIn("pos_hi", cal_pos_single)
+
+    def test_batch_scan_serializes_previous_export_before_next_usb_scan(self) -> None:
+        from epson_studio.gui.workers import ExportWorker, FlatbedScanWorker
+
+        self.assertGreaterEqual(FlatbedScanWorker.INTER_FRAME_EXPORT_SETTLE_S, 1.5)
+        order: list[tuple[str, int]] = []
+
+        class _SlowExportWorker(ExportWorker):
+            def run(self) -> None:
+                while True:
+                    job = self._queue.get()
+                    if job is None:
+                        with self._state_lock:
+                            self._pending_jobs = 0
+                            self._idle_event.set()
+                        return
+                    try:
+                        fidx = int(job["frame_index"])
+                        time.sleep(0.15)
+                        order.append(("export_done", fidx))
+                    finally:
+                        with self._state_lock:
+                            self._pending_jobs = max(0, self._pending_jobs - 1)
+                            if self._pending_jobs == 0:
+                                self._idle_event.set()
+
+        class _TrackingSim(SimulatedEpsonScanner):
+            def __init__(self) -> None:
+                super().__init__()
+                self._n = 0
+
+            def scan_window(self, *args, **kwargs):
+                self._n += 1
+                order.append(("scan_start", self._n))
+                return super().scan_window(*args, **kwargs)
+
+        exp = _SlowExportWorker()
+        exp.start()
+        sync_ev = threading.Event()
+        frames = [FrameBox(1, 24.0, 10.0, 24.0, 36.0, True), FrameBox(2, 24.0, 48.5, 24.0, 36.0, True)]
+        worker = FlatbedScanWorker(
+            _TrackingSim(),
+            "scan_frames",
+            frames=frames,
+            scan_cfg={"dpi": 300, "include_ir": False},
+            export_worker=exp,
+            export_sync_event=sync_ev,
+            inter_frame_delay_s=0.05,
+        )
+
+        def _on_frame(fidx: int, _res) -> None:
+            exp.enqueue({"frame_index": fidx})
+            sync_ev.set()
+
+        worker.frameScanned.connect(_on_frame)
+        try:
+            worker.start()
+            while worker.isRunning():
+                QCoreApplication.processEvents()
+                time.sleep(0.01)
+            QCoreApplication.processEvents()
+            exp.wait_until_idle(timeout_s=5.0)
+            self.assertEqual(order, [("scan_start", 1), ("export_done", 1), ("scan_start", 2), ("export_done", 2)])
+        finally:
+            exp.stop()
+            exp.wait(2000)
+
+    def test_wait_until_warm_ignores_transient_nak_without_reset_pipe(self) -> None:
+        fsf_warm = bytes.fromhex("0300c000000000000080000000000000")
+        fsf_ready = bytes.fromhex("0100c000000000000080000000000000")
+
+        class _TransientWarmTransport(EpsonTransport):
+            def __init__(self) -> None:
+                super().__init__()
+                self._open = False
+                self._rx = bytearray()
+                self._read_timeout_s = 120
+                self._write_timeout_s = 15
+                self.fsf_calls = 0
+                self.reset_pipe_calls = 0
+                self.can_calls = 0
+                self.timeout_history: list[tuple[int, int]] = []
+
+            @property
+            def is_open(self) -> bool:
+                return self._open
+
+            def open(self) -> EpsonDeviceSummary:
+                self._open = True
+                self.summary = EpsonDeviceSummary(device_path="mock://v700", model_name="GT-X900", product_code="V700")
+                return self.summary
+
+            def close(self) -> None:
+                self._open = False
+
+            def set_timeouts(self, read_s: int, write_s: int, event_s: int = 5) -> None:
+                self._read_timeout_s = int(read_s)
+                self._write_timeout_s = int(write_s)
+                self.timeout_history.append((int(read_s), int(write_s)))
+
+            def reset_pipe(self) -> bool:
+                self.reset_pipe_calls += 1
+                return True
+
+            def write(self, data: bytes) -> int:
+                payload = bytes(data)
+                if payload == bytes([CAN]):
+                    self.can_calls += 1
+                    self._rx.extend(bytes.fromhex("02120100"))
+                elif payload == CMD_FS_STATUS:
+                    self.fsf_calls += 1
+                    if self.fsf_calls == 1:
+                        self._rx.extend(fsf_warm)
+                    elif self.fsf_calls == 2:
+                        self._rx.append(NAK)
+                    elif self.fsf_calls == 3:
+                        self._rx.extend(b"\x01\x00")
+                    else:
+                        self._rx.extend(fsf_ready)
+                return len(payload)
+
+            def read(self, size: int, exact: bool = False) -> bytes:
+                out = bytes(self._rx[:size])
+                del self._rx[:size]
+                return out
+
+        tr = _TransientWarmTransport()
+        sc = EpsonScanner(tr)
+        sc.open()
+        st = sc.wait_until_warm(poll_interval_s=0.001)
+        self.assertFalse(st.warming_up)
+        self.assertEqual(tr.fsf_calls, 4)
+        self.assertEqual(tr.reset_pipe_calls, 0)
+        self.assertEqual(tr.can_calls, 0)
+        self.assertEqual((tr._read_timeout_s, tr._write_timeout_s), (120, 15))
+        self.assertIn((EpsonScanner.WARMUP_POLL_READ_TIMEOUT_S, EpsonScanner.WARMUP_POLL_WRITE_TIMEOUT_S), tr.timeout_history)
+
+    def test_handshake_uses_short_timeout_and_restores_before_block_read(self) -> None:
+        w_px = mm_to_epson_px(2.0, 300)
+        h_px = mm_to_epson_px(2.0, 300)
+        fss_params = bytes(64)
+        expected_ir = np.full((h_px, w_px), 42000, dtype="<u2")
+        hdr_ir = struct.pack("<BBIII", STX, 0x12, w_px * h_px * 2, 1, 0)
+        blk_ir = expected_ir.tobytes() + b"\x00"
+
+        class _TimeoutSpyTransport(EpsonTransport):
+            def __init__(self, *, timeout_first_fsg: bool = False) -> None:
+                super().__init__()
+                self._open = False
+                self._rx = bytearray()
+                self._read_timeout_s = 120
+                self._write_timeout_s = 15
+                self.step_timeouts: list[tuple[str, int]] = []
+                self.timeout_first_fsg = timeout_first_fsg
+                self.fsg_calls = 0
+
+            @property
+            def is_open(self) -> bool:
+                return self._open
+
+            def open(self) -> EpsonDeviceSummary:
+                self._open = True
+                self.summary = EpsonDeviceSummary(device_path="mock://v700", model_name="GT-X900", product_code="V700")
+                return self.summary
+
+            def close(self) -> None:
+                self._open = False
+
+            def set_timeouts(self, read_s: int, write_s: int, event_s: int = 5) -> None:
+                self._read_timeout_s = int(read_s)
+                self._write_timeout_s = int(write_s)
+
+            def write(self, data: bytes) -> int:
+                payload = bytes(data)
+                if payload == CMD_FS_GET_PARAMS:
+                    self._rx.extend(fss_params)
+                elif payload == CMD_ESC_ENABLE_IR:
+                    self.step_timeouts.append(("ESC_HASH", self._read_timeout_s))
+                    self._rx.append(ACK)
+                elif payload == CMD_FS_SET_PARAMS:
+                    self.step_timeouts.append(("FS_W", self._read_timeout_s))
+                    self._rx.append(ACK)
+                elif len(payload) in (32, 64):
+                    self._rx.append(ACK)
+                elif payload == CMD_FS_SCAN:
+                    self.fsg_calls += 1
+                    self.step_timeouts.append(("FS_G", self._read_timeout_s))
+                    if self.timeout_first_fsg and self.fsg_calls == 1:
+                        self.close()
+                        raise EpsonTransportError("Epson USB 읽기 실패 (WinError=121)", winerror=121, timeout=True)
+                    self._rx.extend(hdr_ir)
+                    self._rx.extend(blk_ir)
+                return len(payload)
+
+            def read(self, size: int, exact: bool = False) -> bytes:
+                if size == len(blk_ir) or size >= 1024:
+                    self.step_timeouts.append(("BLOCK_READ", self._read_timeout_s))
+                out = bytes(self._rx[:size])
+                del self._rx[:size]
+                return out
+
+        # Case 1: Normal IR pass uses short handshake timeout and restores 120s for block reads
+        tr1 = _TimeoutSpyTransport()
+        sc1 = EpsonScanner(tr1)
+        sc1.open()
+        sc1._settle_delay = lambda _s, cancel_event=None: None  # type: ignore[method-assign]
+        raw1 = sc1._run_esci2_pass(
+            x_px=0, y_px=0, w_px=w_px, h_px=h_px, dpi=300,
+            color_mode="ir", film_type="color_negative",
+            cancel_event=None, progress_cb=None, label="mock-hs-timeout",
+        )
+        np.testing.assert_array_equal(unpack_epson_16bit_ir(raw1, w_px, h_px), expected_ir)
+        tmap = dict(tr1.step_timeouts)
+        self.assertEqual(tmap["ESC_HASH"], EpsonScanner.HANDSHAKE_READ_TIMEOUT_S)
+        self.assertEqual(tmap["FS_W"], EpsonScanner.HANDSHAKE_READ_TIMEOUT_S)
+        self.assertEqual(tmap["FS_G"], EpsonScanner.HANDSHAKE_READ_TIMEOUT_S)
+        self.assertEqual(tmap["BLOCK_READ"], 120)
+        self.assertEqual((tr1._read_timeout_s, tr1._write_timeout_s), (120, 15))
+
+        # Case 2: Timeout during IR FS G handshake triggers recover_stuck_session() and succeeds on retry
+        tr2 = _TimeoutSpyTransport(timeout_first_fsg=True)
+        sc2 = EpsonScanner(tr2)
+        sc2.open()
+        sc2._settle_delay = lambda _s, cancel_event=None: None  # type: ignore[method-assign]
+        recovered_calls: list[int] = []
+
+        def _fake_recover(cancel_event=None) -> bool:
+            recovered_calls.append(1)
+            tr2.open()
+            return True
+
+        sc2.recover_stuck_session = _fake_recover  # type: ignore[method-assign]
+        raw2 = sc2._run_esci2_pass(
+            x_px=0, y_px=0, w_px=w_px, h_px=h_px, dpi=300,
+            color_mode="ir", film_type="color_negative",
+            cancel_event=None, progress_cb=None, label="mock-hs-timeout-retry",
+        )
+        np.testing.assert_array_equal(unpack_epson_16bit_ir(raw2, w_px, h_px), expected_ir)
+        self.assertEqual(len(recovered_calls), 1)
+        self.assertEqual(tr2.fsg_calls, 2)
+        self.assertEqual((tr2._read_timeout_s, tr2._write_timeout_s), (120, 15))
+
+    def test_wait_until_warm_assembles_split_fsf_and_escalates_io_errors_for_retry(self) -> None:
+        fsf_warm = bytes.fromhex("0300c000000000000080000000000000")
+        fsf_ready = bytes.fromhex("0100c000000000000080000000000000")
+
+        # 1. Split 16-byte FS F packet (first byte arrives alone, then remaining 15 bytes)
+        class _SplitFsFTransport(EpsonTransport):
+            def __init__(self) -> None:
+                super().__init__()
+                self._open = False
+                self._read_timeout_s = 120
+                self._write_timeout_s = 15
+                self._reads: list[bytes] = []
+                self.reset_pipe_calls = 0
+
+            @property
+            def is_open(self) -> bool:
+                return self._open
+
+            def open(self) -> EpsonDeviceSummary:
+                self._open = True
+                self.summary = EpsonDeviceSummary(device_path="mock://v700", model_name="GT-X900", product_code="V700")
+                return self.summary
+
+            def close(self) -> None:
+                self._open = False
+
+            def set_timeouts(self, read_s: int, write_s: int, event_s: int = 5) -> None:
+                self._read_timeout_s = int(read_s)
+                self._write_timeout_s = int(write_s)
+
+            def reset_pipe(self) -> bool:
+                self.reset_pipe_calls += 1
+                return True
+
+            def write(self, data: bytes) -> int:
+                if data == CMD_FS_STATUS:
+                    self._reads = [fsf_ready[:1], fsf_ready[1:]]
+                return len(data)
+
+            def read(self, size: int, exact: bool = False) -> bytes:
+                if not self._reads:
+                    return b""
+                chunk = self._reads.pop(0)
+                if len(chunk) > size:
+                    self._reads.insert(0, chunk[size:])
+                    chunk = chunk[:size]
+                return chunk
+
+        tr_split = _SplitFsFTransport()
+        sc_split = EpsonScanner(tr_split)
+        sc_split.open()
+        st = sc_split.wait_until_warm(poll_interval_s=0.001)
+        self.assertFalse(st.warming_up)
+        self.assertEqual(tr_split.reset_pipe_calls, 0)
+        self.assertEqual((tr_split._read_timeout_s, tr_split._write_timeout_s), (120, 15))
+
+        # 2. 3 consecutive I/O errors (121, 995, 995) escalate immediately to needs_reopen retry
+        w_px = mm_to_epson_px(2.0, 300)
+        h_px = mm_to_epson_px(2.0, 300)
+        hdr_146 = bytes.fromhex("0292000000000000000000000000")
+        hdr_ok = struct.pack("<BBIII", STX, 0x12, w_px * h_px * 3 * 2, 1, 0)
+        blk_ok = np.zeros((h_px, w_px, 3), dtype="<u2").tobytes() + b"\x00"
+
+        class _WarmIoErrTransport(EpsonTransport):
+            def __init__(self) -> None:
+                super().__init__()
+                self._open = False
+                self._rx = bytearray()
+                self._read_timeout_s = 120
+                self._write_timeout_s = 15
+                self.fsf_calls = 0
+                self.fsg_calls = 0
+
+            @property
+            def is_open(self) -> bool:
+                return self._open
+
+            def open(self) -> EpsonDeviceSummary:
+                self._open = True
+                self.summary = EpsonDeviceSummary(device_path="mock://v700", model_name="GT-X900", product_code="V700")
+                return self.summary
+
+            def close(self) -> None:
+                self._open = False
+
+            def set_timeouts(self, read_s: int, write_s: int, event_s: int = 5) -> None:
+                self._read_timeout_s = int(read_s)
+                self._write_timeout_s = int(write_s)
+
+            def write(self, data: bytes) -> int:
+                payload = bytes(data)
+                if payload == CMD_FS_SET_PARAMS or len(payload) == 64:
+                    self._rx.append(ACK)
+                elif payload == CMD_FS_SCAN:
+                    self.fsg_calls += 1
+                    if self.fsg_calls == 1:
+                        self._rx.extend(hdr_146)
+                    else:
+                        self._rx.extend(hdr_ok)
+                        self._rx.extend(blk_ok)
+                elif payload == CMD_FS_STATUS:
+                    self.fsf_calls += 1
+                    if self.fsf_calls == 1:
+                        self._rx.extend(fsf_warm)
+                    elif self.fsf_calls == 2:
+                        raise EpsonTransportError("timeout", winerror=121, timeout=True)
+                    elif self.fsf_calls in (3, 4):
+                        raise EpsonTransportError("aborted", winerror=995, aborted=True)
+                    else:
+                        self._rx.extend(fsf_ready)
+                return len(payload)
+
+            def read(self, size: int, exact: bool = False) -> bytes:
+                out = bytes(self._rx[:size])
+                del self._rx[:size]
+                return out
+
+        tr_err = _WarmIoErrTransport()
+        sc_err = EpsonScanner(tr_err)
+        sc_err.open()
+        orig_wait = sc_err.wait_until_warm
+        sc_err.wait_until_warm = lambda **kw: orig_wait(poll_interval_s=0.001, **kw)  # type: ignore[method-assign]
+        rec_calls: list[int] = []
+
+        def _fake_recover(cancel_event=None) -> bool:
+            rec_calls.append(1)
+            tr_err.open()
+            return True
+
+        sc_err.recover_stuck_session = _fake_recover  # type: ignore[method-assign]
+        raw = sc_err._run_esci2_pass(
+            x_px=0, y_px=0, w_px=w_px, h_px=h_px, dpi=300,
+            color_mode="rgb", film_type="color_negative",
+            cancel_event=None, progress_cb=None, label="mock-warm-io-err",
+        )
+        self.assertEqual(len(raw), w_px * h_px * 3 * 2)
+        self.assertEqual(len(rec_calls), 1)
+        self.assertEqual(tr_err.fsf_calls, 4)  # 1 ready check + 3 consecutive I/O errors -> recover immediately
+        self.assertEqual(tr_err.fsg_calls, 2)
+
+    def test_plan_two_phase_ir_chunks_memory_budgets(self) -> None:
+        from epson_studio.frame_geometry import DEFAULT_RGB_BATCH_BUDGET_BYTES, plan_two_phase_ir_chunks
+
+        # 24x 135 (24x36mm) @ 2400 DPI -> 2 chunks of 12 (max_chunk_frames=12)
+        f135 = [(0.0, 0.0, 24.0, 36.0)] * 24
+        c24_2400 = plan_two_phase_ir_chunks(f135, 2400)
+        self.assertEqual([len(c) for c in c24_2400], [12, 12])
+
+        # 24x 135 (24x36mm) @ 4800 DPI -> ~183 MiB each -> 8 chunks of 3 (<= 700 MiB)
+        c24_4800 = plan_two_phase_ir_chunks(f135, 4800, budget_bytes=DEFAULT_RGB_BATCH_BUDGET_BYTES)
+        self.assertEqual([len(c) for c in c24_4800], [3] * 8)
+
+        # 4x 120 6x4.5 (59x45mm) @ 2400 DPI -> 1 chunk of 4 (~570 MiB total)
+        f120 = [(0.0, 0.0, 59.0, 45.0)] * 4
+        c4_120 = plan_two_phase_ir_chunks(f120, 2400)
+        self.assertEqual([len(c) for c in c4_120], [4])
+
+        # 2x 4x5 (100x125mm) @ 2400 DPI -> ~670 MiB each -> 2 single-frame chunks
+        f45 = [(0.0, 0.0, 100.0, 125.0)] * 2
+        c2_45 = plan_two_phase_ir_chunks(f45, 2400)
+        self.assertEqual([len(c) for c in c2_45], [1, 1])
+
+    def test_two_phase_ir_batch_scan_order_chunking_and_rotation(self) -> None:
+        from epson_studio.gui.workers import ExportWorker, FlatbedScanWorker
+
+        ops: list[tuple[str, int]] = []
+
+        class _PhaseSpySim(SimulatedEpsonScanner):
+            def scan_window(self, x_mm, y_mm, w_mm, h_mm, dpi=300, include_ir=True, **kw):
+                tag = "rgb_ir" if include_ir else "rgb"
+                ops.append((tag, int(round(y_mm))))
+                return super().scan_window(x_mm, y_mm, w_mm, h_mm, dpi=dpi, include_ir=include_ir, **kw)
+
+            def scan_window_ir_only(self, x_mm, y_mm, w_mm, h_mm, dpi=300, target_shape=None, **kw):
+                ops.append(("ir", int(round(y_mm))))
+                return super().scan_window_ir_only(
+                    x_mm, y_mm, w_mm, h_mm, dpi=dpi, target_shape=target_shape, **kw
+                )
+
+        class _QuickExport(ExportWorker):
+            def run(self) -> None:
+                while True:
+                    job = self._queue.get()
+                    if job is None:
+                        with self._state_lock:
+                            self._pending_jobs = 0
+                            self._idle_event.set()
+                        return
+                    try:
+                        ops.append(("export", int(job["frame_index"])))
+                    finally:
+                        with self._state_lock:
+                            self._pending_jobs = max(0, self._pending_jobs - 1)
+                            if self._pending_jobs == 0:
+                                self._idle_event.set()
+
+        frames = [
+            FrameBox(1, 20.0, 10.0, 24.0, 36.0, True, 0.0),
+            FrameBox(2, 20.0, 50.0, 24.0, 36.0, True, 12.0),
+            FrameBox(3, 20.0, 95.0, 24.0, 36.0, True, 0.0),
+            FrameBox(4, 20.0, 140.0, 24.0, 36.0, True, 0.0),
+        ]
+
+        # 1. Single chunk: all 4 RGB first, then all 4 IR with serialized export and upright rotated crop
+        ops.clear()
+        emitted: list[tuple[int, ScanResult]] = []
+        exp = _QuickExport()
+        exp.start()
+        sync_ev = threading.Event()
+        worker = FlatbedScanWorker(
+            _PhaseSpySim(),
+            "scan_frames",
+            frames=frames,
+            scan_cfg={"dpi": 300, "include_ir": True},
+            export_worker=exp,
+            export_sync_event=sync_ev,
+            inter_frame_delay_s=0.0,
+        )
+
+        def _on_frame(fidx: int, res) -> None:
+            emitted.append((fidx, res))
+            exp.enqueue({"frame_index": fidx})
+            sync_ev.set()
+
+        worker.frameScanned.connect(_on_frame)
+        try:
+            worker.start()
+            while worker.isRunning():
+                QCoreApplication.processEvents()
+                time.sleep(0.01)
+            QCoreApplication.processEvents()
+            exp.wait_until_idle(timeout_s=5.0)
+        finally:
+            exp.stop()
+            exp.wait(2000)
+
+        self.assertEqual([t for t, _ in ops[:4]], ["rgb", "rgb", "rgb", "rgb"])
+        self.assertEqual([t for t, _ in ops[4:]], ["ir", "export", "ir", "export", "ir", "export", "ir", "export"])
+        self.assertEqual([f for f, _ in emitted], [1, 2, 3, 4])
+        # Frame 2 (rotated 12 deg) returned upright cropped RGB + aligned IR
+        rot_res = emitted[1][1]
+        self.assertEqual(rot_res.rgb.shape[:2], (mm_to_epson_px(36.0, 300), mm_to_epson_px(24.0, 300)))
+        self.assertIsNotNone(rot_res.ir)
+        assert rot_res.ir is not None
+        self.assertEqual(rot_res.ir.shape[:2], rot_res.rgb.shape[:2])
+        self.assertAlmostEqual(float(rot_res.stitch_info["pre_rotated_deg"]), 12.0, places=2)
+
+        # 2. Tight RAM budget forces 2 chunks of 2 (rgb, rgb, ir, ir, rgb, rgb, ir, ir)
+        ops.clear()
+        unrot_frames = [
+            FrameBox(1, 20.0, 10.0, 24.0, 36.0, True, 0.0),
+            FrameBox(2, 20.0, 50.0, 24.0, 36.0, True, 0.0),
+            FrameBox(3, 20.0, 95.0, 24.0, 36.0, True, 0.0),
+            FrameBox(4, 20.0, 140.0, 24.0, 36.0, True, 0.0),
+        ]
+        one_frame_bytes = mm_to_epson_px(24.0, 300) * mm_to_epson_px(36.0, 300) * 3 * 2
+        worker2 = FlatbedScanWorker(
+            _PhaseSpySim(),
+            "scan_frames",
+            frames=unrot_frames,
+            scan_cfg={"dpi": 300, "include_ir": True},
+            inter_frame_delay_s=0.0,
+            rgb_budget_bytes=int(one_frame_bytes * 2.5),
+        )
+        worker2.start()
+        worker2.wait(5000)
+        QCoreApplication.processEvents()
+        self.assertEqual([t for t, _ in ops], ["rgb", "rgb", "ir", "ir", "rgb", "rgb", "ir", "ir"])
 
 
 if __name__ == "__main__":

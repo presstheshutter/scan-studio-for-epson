@@ -7,6 +7,7 @@ from dataclasses import replace
 from pathlib import Path
 import queue
 import threading
+import time
 from typing import Any, Optional
 
 import numpy as np
@@ -15,8 +16,11 @@ from PyQt5.QtWidgets import QWidget
 
 from ..esci2 import resolve_option_unit_optics
 from ..frame_geometry import (
+    DEFAULT_MAX_BATCH_CHUNK_FRAMES,
+    DEFAULT_RGB_BATCH_BUDGET_BYTES,
     ScanCoordinateError,
     extract_rotated_scan_result,
+    plan_two_phase_ir_chunks,
     validate_rotated_frame_scan_window,
 )
 from ..ir_preview import (
@@ -42,6 +46,11 @@ from ..processing import (
 class FlatbedScanWorker(QThread):
     """Background worker executing Epson flatbed/TPU I/O off the UI thread."""
 
+    INTER_FRAME_EXPORT_SETTLE_S: float = 1.5
+    RGB_PHASE_INTER_FRAME_SETTLE_S: float = 0.25
+    TWO_PHASE_RGB_BUDGET_BYTES: int = DEFAULT_RGB_BATCH_BUDGET_BYTES
+    TWO_PHASE_MAX_CHUNK_FRAMES: int = DEFAULT_MAX_BATCH_CHUNK_FRAMES
+
     progressChanged = pyqtSignal(int, str)
     diagnosticsReady = pyqtSignal(object)
     overviewReady = pyqtSignal(object)
@@ -55,6 +64,10 @@ class FlatbedScanWorker(QThread):
         frames: Optional[list[FrameBox]] = None,
         scan_cfg: Optional[dict[str, Any]] = None,
         usb_lock: Optional[threading.Lock] = None,
+        export_worker: Optional["ExportWorker"] = None,
+        export_sync_event: Optional[threading.Event] = None,
+        inter_frame_delay_s: Optional[float] = None,
+        rgb_budget_bytes: Optional[int] = None,
         parent: Optional[QWidget] = None,
     ):
         super().__init__(parent)
@@ -63,6 +76,10 @@ class FlatbedScanWorker(QThread):
         self.frames = frames or []
         self.scan_cfg = scan_cfg or {}
         self.usb_lock = usb_lock
+        self._export_worker = export_worker
+        self._export_sync_event = export_sync_event
+        self._inter_frame_delay_s = inter_frame_delay_s
+        self._rgb_budget_bytes = rgb_budget_bytes
         self.cancel_event = threading.Event()
 
     def cancel(self, force_abort_io: bool = False) -> None:
@@ -75,6 +92,24 @@ class FlatbedScanWorker(QThread):
 
     def _emit_prog(self, frac: float, msg: str) -> None:
         self.progressChanged.emit(max(0, min(100, int(round(frac * 100)))), msg)
+
+    def _wait_export_and_settle(self, prog_frac: float, label: str) -> None:
+        self._emit_prog(prog_frac, label)
+        if self._export_sync_event is not None:
+            for _ in range(60):
+                if self.cancel_event.is_set():
+                    raise InterruptedError("사용자 요청으로 스캔이 중단되었습니다.")
+                if self._export_sync_event.wait(0.05):
+                    break
+        if self._export_worker is not None:
+            self._export_worker.wait_until_idle(timeout_s=120.0, cancel_event=self.cancel_event)
+        settle_s = (
+            self.INTER_FRAME_EXPORT_SETTLE_S
+            if self._inter_frame_delay_s is None
+            else max(0.0, float(self._inter_frame_delay_s))
+        )
+        if settle_s > 0.0 and self.cancel_event.wait(settle_s):
+            raise InterruptedError("사용자 요청으로 스캔이 중단되었습니다.")
 
     def run(self) -> None:
         if self.usb_lock is not None:
@@ -118,18 +153,12 @@ class FlatbedScanWorker(QThread):
                 include_ir = bool(self.scan_cfg.get("include_ir", True)) and optics.supports_ir
                 film_type = str(self.scan_cfg.get("film_type", "color_negative"))
                 area_w_mm, area_h_mm = self.scanner.area_bounds_mm(optics.option_unit)
-                for idx, box in enumerate(self.frames):
-                    if self.cancel_event.is_set():
-                        raise InterruptedError("사용자 요청으로 스캔이 중단되었습니다.")
 
-                    def sub_cb(frac: float, msg: str, i: int = idx, fnum: int = box.index) -> None:
-                        self._emit_prog(
-                            (i + frac) / max(1, total),
-                            f"[F{fnum} ({i + 1}/{total})] {lens_hint} {msg}",
-                        )
-
+                # Validate every frame upfront so invalid coordinates never trigger hardware I/O.
+                validated: list[tuple[FrameBox, tuple[float, float, float, float]]] = []
+                for box in self.frames:
                     try:
-                        sx, sy, sw, sh = validate_rotated_frame_scan_window(
+                        win_mm = validate_rotated_frame_scan_window(
                             box,
                             area_w_mm,
                             area_h_mm,
@@ -157,24 +186,196 @@ class FlatbedScanWorker(QThread):
                         self._emit_prog(0.0, err_msg)
                         self.finishedTask.emit(self.action, False, err_msg)
                         return
+                    validated.append((box, win_mm))
 
-                    rot_deg = float(getattr(box, "rotation_deg", 0.0) or 0.0)
-                    res = self.scanner.scan_window(
-                        x_mm=sx,
-                        y_mm=sy,
-                        w_mm=sw,
-                        h_mm=sh,
-                        dpi=dpi,
-                        bit_depth=16,
-                        include_ir=include_ir,
-                        film_type=film_type,
-                        cancel_event=self.cancel_event,
-                        progress_cb=sub_cb,
-                        option_unit=optics.option_unit,
+                use_two_phase = include_ir and total >= 2 and hasattr(self.scanner, "scan_window_ir_only")
+                if not use_two_phase:
+                    for idx, (box, (sx, sy, sw, sh)) in enumerate(validated):
+                        if self.cancel_event.is_set():
+                            raise InterruptedError("사용자 요청으로 스캔이 중단되었습니다.")
+
+                        def sub_cb(frac: float, msg: str, i: int = idx, fnum: int = box.index) -> None:
+                            self._emit_prog(
+                                (i + frac) / max(1, total),
+                                f"[F{fnum} ({i + 1}/{total})] {lens_hint} {msg}",
+                            )
+
+                        rot_deg = float(getattr(box, "rotation_deg", 0.0) or 0.0)
+                        res = self.scanner.scan_window(
+                            x_mm=sx,
+                            y_mm=sy,
+                            w_mm=sw,
+                            h_mm=sh,
+                            dpi=dpi,
+                            bit_depth=16,
+                            include_ir=include_ir,
+                            film_type=film_type,
+                            cancel_event=self.cancel_event,
+                            progress_cb=sub_cb,
+                            option_unit=optics.option_unit,
+                        )
+                        if abs(rot_deg) >= 1e-4:
+                            res = extract_rotated_scan_result(res, box)
+                        if self._export_sync_event is not None:
+                            self._export_sync_event.clear()
+                        self.frameScanned.emit(box.index, res)
+                        if idx < total - 1:
+                            self._wait_export_and_settle(
+                                (idx + 1) / max(1, total),
+                                f"[F{box.index} ({idx + 1}/{total})] 직전 컷 현상·저장 완료 및 USB 안정화 대기 중...",
+                            )
+                else:
+                    budget = (
+                        self.TWO_PHASE_RGB_BUDGET_BYTES
+                        if self._rgb_budget_bytes is None
+                        else max(1, int(self._rgb_budget_bytes))
                     )
-                    if abs(rot_deg) >= 1e-4:
-                        res = extract_rotated_scan_result(res, box)
-                    self.frameScanned.emit(box.index, res)
+                    chunks = plan_two_phase_ir_chunks(
+                        [win for _, win in validated],
+                        dpi,
+                        budget_bytes=budget,
+                        max_chunk_frames=self.TWO_PHASE_MAX_CHUNK_FRAMES,
+                    )
+                    done_before_chunk = 0
+                    for chunk_idx, chunk in enumerate(chunks):
+                        chunk_tag = f"묶음 {chunk_idx + 1}/{len(chunks)} · " if len(chunks) > 1 else ""
+                        if len(chunk) == 1:
+                            pos = chunk[0]
+                            box, (sx, sy, sw, sh) = validated[pos]
+                            if self.cancel_event.is_set():
+                                raise InterruptedError("사용자 요청으로 스캔이 중단되었습니다.")
+
+                            def single_cb(frac: float, msg: str, base: int = done_before_chunk, fnum: int = box.index, tag: str = chunk_tag) -> None:
+                                self._emit_prog(
+                                    (base + frac) / max(1, total),
+                                    f"[{tag}F{fnum}] {lens_hint} {msg}",
+                                )
+
+                            rot_deg = float(getattr(box, "rotation_deg", 0.0) or 0.0)
+                            res = self.scanner.scan_window(
+                                x_mm=sx,
+                                y_mm=sy,
+                                w_mm=sw,
+                                h_mm=sh,
+                                dpi=dpi,
+                                bit_depth=16,
+                                include_ir=True,
+                                film_type=film_type,
+                                cancel_event=self.cancel_event,
+                                progress_cb=single_cb,
+                                option_unit=optics.option_unit,
+                            )
+                            if abs(rot_deg) >= 1e-4:
+                                res = extract_rotated_scan_result(res, box)
+                            if self._export_sync_event is not None:
+                                self._export_sync_event.clear()
+                            self.frameScanned.emit(box.index, res)
+                            if chunk_idx < len(chunks) - 1:
+                                self._wait_export_and_settle(
+                                    (done_before_chunk + 1) / max(1, total),
+                                    f"[{chunk_tag}F{box.index}] 직전 컷 현상·저장 완료 및 USB 안정화 대기 중...",
+                                )
+                        else:
+                            rgb_cache: dict[int, ScanResult] = {}
+                            try:
+                                # Phase 1: continuous RGB sweep for this chunk (no IR->RGB lamp re-warmup)
+                                for local_i, pos in enumerate(chunk):
+                                    if self.cancel_event.is_set():
+                                        raise InterruptedError("사용자 요청으로 스캔이 중단되었습니다.")
+                                    box, (sx, sy, sw, sh) = validated[pos]
+
+                                    def rgb_cb(
+                                        frac: float,
+                                        msg: str,
+                                        base: int = done_before_chunk,
+                                        li: int = local_i,
+                                        clen: int = len(chunk),
+                                        fnum: int = box.index,
+                                        tag: str = chunk_tag,
+                                    ) -> None:
+                                        self._emit_prog(
+                                            (base + (li + frac) * 0.65) / max(1, total),
+                                            f"[{tag}1단계 RGB {li + 1}/{clen} · F{fnum}] {lens_hint} {msg}",
+                                        )
+
+                                    rgb_cache[pos] = self.scanner.scan_window(
+                                        x_mm=sx,
+                                        y_mm=sy,
+                                        w_mm=sw,
+                                        h_mm=sh,
+                                        dpi=dpi,
+                                        bit_depth=16,
+                                        include_ir=False,
+                                        film_type=film_type,
+                                        cancel_event=self.cancel_event,
+                                        progress_cb=rgb_cb,
+                                        option_unit=optics.option_unit,
+                                    )
+                                    if local_i < len(chunk) - 1:
+                                        rgb_settle = (
+                                            self.RGB_PHASE_INTER_FRAME_SETTLE_S
+                                            if self._inter_frame_delay_s is None
+                                            else min(self.RGB_PHASE_INTER_FRAME_SETTLE_S, max(0.0, float(self._inter_frame_delay_s)))
+                                        )
+                                        if rgb_settle > 0.0 and self.cancel_event.wait(rgb_settle):
+                                            raise InterruptedError("사용자 요청으로 스캔이 중단되었습니다.")
+
+                                # Phase 2: single switch to IR lamp for this chunk + immediate RGB cache release
+                                for local_i, pos in enumerate(chunk):
+                                    if self.cancel_event.is_set():
+                                        raise InterruptedError("사용자 요청으로 스캔이 중단되었습니다.")
+                                    box, (sx, sy, sw, sh) = validated[pos]
+                                    target_shape = rgb_cache[pos].rgb.shape[:2]
+
+                                    def ir_cb(
+                                        frac: float,
+                                        msg: str,
+                                        base: int = done_before_chunk,
+                                        li: int = local_i,
+                                        clen: int = len(chunk),
+                                        fnum: int = box.index,
+                                        tag: str = chunk_tag,
+                                    ) -> None:
+                                        self._emit_prog(
+                                            (base + clen * 0.65 + (li + frac) * 0.35) / max(1, total),
+                                            f"[{tag}2단계 IR {li + 1}/{clen} · F{fnum}] {lens_hint} {msg}",
+                                        )
+
+                                    t_ir0 = time.monotonic()
+                                    ir = self.scanner.scan_window_ir_only(
+                                        x_mm=sx,
+                                        y_mm=sy,
+                                        w_mm=sw,
+                                        h_mm=sh,
+                                        dpi=dpi,
+                                        target_shape=target_shape,
+                                        film_type=film_type,
+                                        cancel_event=self.cancel_event,
+                                        progress_cb=ir_cb,
+                                        option_unit=optics.option_unit,
+                                    )
+                                    rgb_res = rgb_cache.pop(pos)
+                                    res = replace(
+                                        rgb_res,
+                                        ir=ir,
+                                        elapsed_s=float(rgb_res.elapsed_s) + (time.monotonic() - t_ir0),
+                                    )
+                                    rot_deg = float(getattr(box, "rotation_deg", 0.0) or 0.0)
+                                    if abs(rot_deg) >= 1e-4:
+                                        res = extract_rotated_scan_result(res, box)
+                                    if self._export_sync_event is not None:
+                                        self._export_sync_event.clear()
+                                    self.frameScanned.emit(box.index, res)
+                                    is_last_overall = (chunk_idx == len(chunks) - 1) and (local_i == len(chunk) - 1)
+                                    if not is_last_overall:
+                                        self._wait_export_and_settle(
+                                            (done_before_chunk + len(chunk) * 0.65 + (local_i + 1) * 0.35) / max(1, total),
+                                            f"[{chunk_tag}F{box.index}] 직전 컷 현상·저장 완료 및 USB 안정화 대기 중...",
+                                        )
+                            finally:
+                                rgb_cache.clear()
+                        done_before_chunk += len(chunk)
+
                 self._emit_prog(1.0, f"스캔 완료 {lens_hint}")
                 self.finishedTask.emit(self.action, True, f"{total}개 프레임 스캔 완료 {lens_hint}")
         except InterruptedError as exc:
@@ -343,9 +544,33 @@ class ExportWorker(QThread):
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__(parent)
         self._queue: queue.Queue[Optional[dict[str, Any]]] = queue.Queue()
+        self._state_lock = threading.Lock()
+        self._pending_jobs = 0
+        self._idle_event = threading.Event()
+        self._idle_event.set()
 
     def enqueue(self, job: dict[str, Any]) -> None:
+        with self._state_lock:
+            self._pending_jobs += 1
+            self._idle_event.clear()
         self._queue.put(job)
+
+    def wait_until_idle(
+        self,
+        timeout_s: float = 120.0,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> bool:
+        """Block until all queued export jobs complete, raising InterruptedError if cancelled."""
+        import time as _time
+
+        deadline = _time.monotonic() + max(0.0, float(timeout_s))
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                raise InterruptedError("사용자 요청으로 스캔이 중단되었습니다.")
+            if self._idle_event.wait(0.1):
+                return True
+            if _time.monotonic() >= deadline:
+                return False
 
     def stop(self) -> None:
         self._queue.put(None)
@@ -354,6 +579,9 @@ class ExportWorker(QThread):
         while True:
             job = self._queue.get()
             if job is None:
+                with self._state_lock:
+                    self._pending_jobs = 0
+                    self._idle_event.set()
                 return
             frame_idx = int(job["frame_index"])
             try:
@@ -476,3 +704,8 @@ class ExportWorker(QThread):
                 self.frameExported.emit(frame_idx, ", ".join(saved_paths) + mem_note)
             except Exception as exc:
                 self.exportFailed.emit(frame_idx, str(exc))
+            finally:
+                with self._state_lock:
+                    self._pending_jobs = max(0, self._pending_jobs - 1)
+                    if self._pending_jobs == 0:
+                        self._idle_event.set()

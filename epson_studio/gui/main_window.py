@@ -57,6 +57,7 @@ class EpsonMainWindow(QMainWindow):
         self._auto_connect = auto_connect
         self._settings = settings if settings is not None else QSettings("ScanStudioForEpson", "ScanStudioForEpson")
         self._usb_lock = threading.Lock()
+        self._frame_export_enqueued = threading.Event()
         self._worker: Optional[FlatbedScanWorker] = None
         self._export_worker = ExportWorker(parent=self)
         self._export_worker.frameExported.connect(lambda idx, p: self._log(f"[저장 완료] F{idx} → {p}"))
@@ -230,7 +231,14 @@ class EpsonMainWindow(QMainWindow):
             "option_unit": str(self._combo_source.currentData() or "tpu"),
         }
         self._worker = FlatbedScanWorker(
-            self._active_scanner(), action, frames=frames, scan_cfg=cfg, usb_lock=self._usb_lock, parent=self
+            self._active_scanner(),
+            action,
+            frames=frames,
+            scan_cfg=cfg,
+            usb_lock=self._usb_lock,
+            export_worker=self._export_worker,
+            export_sync_event=self._frame_export_enqueued,
+            parent=self,
         )
         self._worker.progressChanged.connect(self._on_progress)
         self._worker.diagnosticsReady.connect(self._on_diagnostics_ready)
@@ -364,11 +372,14 @@ class EpsonMainWindow(QMainWindow):
         ))
 
     def _on_frame_scanned(self, frame_idx: int, res: ScanResult) -> None:
-        self._scanned_frames[frame_idx] = res
-        self._controls.export_group.record_scanned(frame_idx)
-        self._develop_panel.set_frame_result(frame_idx, res)
-        self._refresh_frame_list()
-        self._enqueue_frame_export(frame_idx)
+        try:
+            self._scanned_frames[frame_idx] = res
+            self._controls.export_group.record_scanned(frame_idx)
+            self._develop_panel.set_frame_result(frame_idx, res)
+            self._refresh_frame_list()
+            self._enqueue_frame_export(frame_idx)
+        finally:
+            self._frame_export_enqueued.set()
 
     def _on_export_all_requested(self) -> None:
         if not self._scanned_frames:

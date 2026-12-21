@@ -6,6 +6,7 @@ import ctypes
 from dataclasses import dataclass
 import sys
 import threading
+import time
 from typing import Optional
 
 if sys.platform == "win32":
@@ -149,6 +150,26 @@ class EpsonTransport:
 
     def close(self) -> None:
         raise NotImplementedError
+
+    def reopen(
+        self,
+        delay_s: float = 1.5,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> EpsonDeviceSummary:
+        """Close the current handle, wait for USB/firmware settle, and reopen the scanner."""
+        try:
+            self.cancel_io()
+        except Exception:
+            pass
+        self.close()
+        wait_s = max(0.0, float(delay_s))
+        if wait_s > 0.0:
+            if cancel_event is not None:
+                if cancel_event.wait(wait_s):
+                    raise InterruptedError("사용자 요청으로 Epson 스캔이 중단되었습니다.")
+            else:
+                time.sleep(wait_s)
+        return self.open()
 
     def set_timeouts(self, read_s: int, write_s: int, event_s: int = 5) -> None:
         raise NotImplementedError

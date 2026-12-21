@@ -234,6 +234,49 @@ class SimulatedEpsonScanner(EpsonScannerBase):
             focus_plane_mm=optics.focus_plane_mm,
         )
 
+    def scan_window_ir_only(
+        self,
+        x_mm: float,
+        y_mm: float,
+        w_mm: float,
+        h_mm: float,
+        dpi: int = 2400,
+        target_shape: Optional[tuple[int, int]] = None,
+        film_type: str = "color_negative",
+        cancel_event: Optional[threading.Event] = None,
+        progress_cb: Optional[Callable[[float, str], None]] = None,
+        **kwargs,
+    ) -> np.ndarray:
+        if cancel_event is not None and cancel_event.is_set():
+            raise InterruptedError("사용자 요청으로 스캔이 중단되었습니다.")
+        optics = resolve_option_unit_optics(str(kwargs.get("option_unit", "tpu")))
+        area_w_mm, area_h_mm = self.area_bounds_mm(optics.option_unit)
+        if progress_cb:
+            progress_cb(0.25, f"Epson 시뮬레이션 IR 스캔 중 ({dpi} DPI)...")
+
+        bx = max(0.0, min(area_w_mm - 1.0, float(x_mm)))
+        by = max(0.0, min(area_h_mm - 1.0, float(y_mm)))
+        bw = max(1.0, min(area_w_mm - bx, float(w_mm)))
+        bh = max(1.0, min(area_h_mm - by, float(h_mm)))
+        use_dpi = max(150, int(dpi))
+
+        _, ir = self._render_bed_region(
+            bx=bx,
+            by=by,
+            bw=bw,
+            bh=bh,
+            dpi=use_dpi,
+            include_ir=True,
+            film_type=film_type,
+            defocus_sigma_px=float(kwargs.get("defocus_sigma_px", 0.0)),
+        )
+        assert ir is not None
+        if target_shape is not None and ir.shape != (int(target_shape[0]), int(target_shape[1])):
+            ir = cv2.resize(ir, (int(target_shape[1]), int(target_shape[0])), interpolation=cv2.INTER_LINEAR)
+        if progress_cb:
+            progress_cb(1.0, "Epson 시뮬레이션 IR 스캔 완료")
+        return ir
+
     def scan_focus_crop(
         self,
         center_x_mm: float,
