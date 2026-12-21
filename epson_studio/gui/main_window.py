@@ -109,13 +109,17 @@ class EpsonMainWindow(QMainWindow):
         self._toolbar.btn_about.clicked.connect(lambda: show_about_dialog(self, __app_name__, __version__))
         outer.addWidget(self._toolbar)
 
-        splitter = QSplitter(Qt.Horizontal)
-        outer.addWidget(splitter, stretch=1)
+        self._splitter = QSplitter(Qt.Horizontal)
+        self._splitter.setChildrenCollapsible(False)
+        outer.addWidget(self._splitter, stretch=1)
 
         self._tabs = QTabWidget()
-        splitter.addWidget(self._tabs)
-        splitter.addWidget(self._build_right_sidebar())
-        splitter.setSizes([980, 340])
+        self._tabs.setMinimumWidth(420)
+        self._splitter.addWidget(self._tabs)
+        self._splitter.addWidget(self._build_right_sidebar())
+        self._splitter.setStretchFactor(0, 1)
+        self._splitter.setStretchFactor(1, 0)
+        self._splitter.setSizes([980, 340])
 
         self._develop_panel = DevelopPanel()
         self._develop_panel.paramsChanged.connect(self._on_params_changed)

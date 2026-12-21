@@ -1615,6 +1615,73 @@ class TestEpsonStudioGui(unittest.TestCase):
             panel.stop_worker()
             QCoreApplication.processEvents()
 
+    def test_right_sidebar_resize_wordwrap_and_elided_status(self) -> None:
+        from PyQt5.QtGui import QTextOption
+        from PyQt5.QtWidgets import QPlainTextEdit
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            s = QSettings(os.path.join(tmpdir, "epson_sidebar.ini"), QSettings.IniFormat)
+            win = EpsonMainWindow(initial_simulation=True, auto_connect=False, settings=s)
+            try:
+                win.resize(1340, 840)
+                win.show()
+                QCoreApplication.processEvents()
+
+                # 1. Log box word-wrap and scrollbar policy
+                self.assertEqual(win._log_box.lineWrapMode(), QPlainTextEdit.WidgetWidth)
+                self.assertEqual(win._log_box.wordWrapMode(), QTextOption.WrapAtWordBoundaryOrAnywhere)
+                self.assertEqual(win._log_box.horizontalScrollBarPolicy(), Qt.ScrollBarAlwaysOff)
+
+                win_w0 = win.width()
+                side_w0 = win._controls.width()
+                sizes0 = list(win._splitter.sizes())
+
+                # 2. Long status/log messages must NOT auto-expand sidebar or window
+                long_msg = (
+                    "[저장 완료] F1 → "
+                    + r"C:\Users\VeryLongUserName\Documents\FilmScans\Roll_2026_12_21_SuperLongFolderName"
+                    + r"\epson_scan_F01_super_long_filename_without_spaces_1234567890_abcdefghijklmnopqrstuvwxyz.tif"
+                    + " | "
+                    + "상세상태정보" * 12
+                )
+                win._on_progress(50, long_msg)
+                win._log(long_msg)
+                win._on_worker_finished("diagnostics", True, long_msg)
+                QCoreApplication.processEvents()
+
+                self.assertEqual(win.width(), win_w0)
+                self.assertEqual(win._controls.width(), side_w0)
+                self.assertEqual(list(win._splitter.sizes()), sizes0)
+
+                # 3. Single-line status label above log box elides with tooltip
+                self.assertEqual(win._lbl_prog.fullText(), long_msg)
+                self.assertLess(len(win._lbl_prog.text()), len(long_msg))
+                self.assertTrue(win._lbl_prog.text().endswith(("…", "...")))
+                self.assertEqual(win._lbl_prog.toolTip(), long_msg)
+
+                # 4. Manual splitter resizing still works freely and re-elides status text
+                win._splitter.setSizes([840, 480])
+                QCoreApplication.processEvents()
+                wide_w = win._controls.width()
+                wide_len = len(win._lbl_prog.text())
+                self.assertGreater(wide_w, side_w0)
+
+                win._splitter.setSizes([1020, 300])
+                QCoreApplication.processEvents()
+                narrow_w = win._controls.width()
+                narrow_len = len(win._lbl_prog.text())
+                self.assertLess(narrow_w, side_w0)
+                self.assertLess(narrow_len, wide_len)
+
+                # 5. Short status message displays completely and clears tooltip
+                win._on_progress(100, "완료")
+                QCoreApplication.processEvents()
+                self.assertEqual(win._lbl_prog.text(), "완료")
+                self.assertEqual(win._lbl_prog.toolTip(), "")
+            finally:
+                win.close()
+                QCoreApplication.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main()

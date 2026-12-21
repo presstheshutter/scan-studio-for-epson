@@ -6,8 +6,8 @@ from typing import Any, Optional
 
 import cv2
 import numpy as np
-from PyQt5.QtCore import QSettings
-from PyQt5.QtGui import QFont
+from PyQt5.QtCore import QEvent, QSettings, QSize, Qt
+from PyQt5.QtGui import QFont, QTextOption
 from PyQt5.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -19,6 +19,7 @@ from PyQt5.QtWidgets import (
     QPlainTextEdit,
     QProgressBar,
     QPushButton,
+    QSizePolicy,
     QVBoxLayout,
     QWidget,
 )
@@ -120,6 +121,58 @@ class FlatbedActionBarWidget(QWidget):
         self.btn_focus_cal.setEnabled(not busy)
 
 
+class ElidedLabel(QLabel):
+    """Single-line label that elides long text without expanding its parent layout."""
+
+    def __init__(
+        self,
+        text: str = "",
+        elide_mode: Qt.TextElideMode = Qt.ElideRight,
+        parent: Optional[QWidget] = None,
+    ) -> None:
+        super().__init__(parent)
+        self._full_text = str(text or "")
+        self._elide_mode = elide_mode
+        self.setWordWrap(False)
+        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        self.setMinimumWidth(0)
+        self._apply_elided_text()
+
+    def fullText(self) -> str:
+        return self._full_text
+
+    def setText(self, text: str) -> None:
+        self._full_text = str(text or "")
+        self._apply_elided_text()
+
+    def sizeHint(self) -> QSize:
+        sh = super().sizeHint()
+        return QSize(0, max(sh.height(), self.fontMetrics().height() + 2))
+
+    def minimumSizeHint(self) -> QSize:
+        sh = super().minimumSizeHint()
+        return QSize(0, max(sh.height(), self.fontMetrics().height() + 2))
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._apply_elided_text()
+
+    def changeEvent(self, event) -> None:
+        super().changeEvent(event)
+        if event.type() in (QEvent.FontChange, QEvent.StyleChange):
+            self._apply_elided_text()
+
+    def _apply_elided_text(self) -> None:
+        single_line = " ".join(self._full_text.splitlines()).strip()
+        avail = max(0, self.contentsRect().width())
+        if avail > 0 and single_line:
+            shown = self.fontMetrics().elidedText(single_line, self._elide_mode, avail)
+        else:
+            shown = single_line
+        super().setText(shown)
+        self.setToolTip(self._full_text if shown != single_line else "")
+
+
 class ScanControlsPanel(QWidget):
     """Right sidebar housing scan source/film/DPI/IR, export settings, actions, and logs."""
 
@@ -133,12 +186,16 @@ class ScanControlsPanel(QWidget):
         self._build_ui(initial_output_dir, settings)
 
     def _build_ui(self, initial_output_dir: str, settings: Optional[QSettings]) -> None:
+        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Expanding)
+        self.setMinimumWidth(240)
         lay = QVBoxLayout(self)
         lay.setContentsMargins(6, 6, 6, 6)
         lay.setSpacing(8)
 
         grp_scan = QGroupBox("스캔 설정")
+        grp_scan.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         f_scan = QFormLayout(grp_scan)
+        f_scan.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
 
         self.combo_source = QComboBox()
         self.combo_source.addItem("TPU1 필름 홀더 (6400 DPI · 초점 ~3.0mm)", "tpu")
@@ -158,8 +215,14 @@ class ScanControlsPanel(QWidget):
         self.combo_dpi.setCurrentIndex(self.combo_dpi.findData(2400))
         f_scan.addRow("해상도:", self.combo_dpi)
 
+        for combo in (self.combo_source, self.combo_film, self.combo_dpi):
+            combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+            combo.setMinimumContentsLength(10)
+            combo.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+
         self.chk_ir = QCheckBox("IR 적외선 동시 스캔 (먼지·스크래치 복원)")
         self.chk_ir.setChecked(True)
+        self.chk_ir.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
         f_scan.addRow(self.chk_ir)
         lay.addWidget(grp_scan)
 
@@ -183,12 +246,19 @@ class ScanControlsPanel(QWidget):
         lay.addWidget(self.btn_cancel)
 
         self.progress = QProgressBar()
+        self.progress.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        self.progress.setMinimumWidth(0)
         lay.addWidget(self.progress)
-        self.lbl_prog = QLabel("대기 중")
+        self.lbl_prog = ElidedLabel("대기 중")
         lay.addWidget(self.lbl_prog)
 
         self.log_box = QPlainTextEdit()
         self.log_box.setReadOnly(True)
+        self.log_box.setLineWrapMode(QPlainTextEdit.WidgetWidth)
+        self.log_box.setWordWrapMode(QTextOption.WrapAtWordBoundaryOrAnywhere)
+        self.log_box.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.log_box.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Expanding)
+        self.log_box.setMinimumWidth(0)
         lay.addWidget(self.log_box, stretch=1)
 
     def set_busy(self, busy: bool) -> None:
