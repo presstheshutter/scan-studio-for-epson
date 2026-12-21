@@ -938,6 +938,7 @@ class TestEpsonStudioCore(unittest.TestCase):
         self.assertGreater(int(graded[45, 45, 1]), int(graded[45, 45, 0]))
 
     def test_rotated_frame_aabb_and_crop_alignment(self) -> None:
+        from PyQt5.QtGui import QImage
         from epson_studio.frame_geometry import (
             compute_rotated_aabb_mm,
             extract_rotated_scan_result,
@@ -1037,6 +1038,7 @@ class TestEpsonStudioCore(unittest.TestCase):
             self.assertLess(int(out.ir[exp_sy, exp_sx]), 20000)
 
     def test_scan_window_coordinate_interlock(self) -> None:
+        from PyQt5.QtGui import QImage
         from epson_studio.frame_geometry import (
             ScanCoordinateError,
             validate_rotated_frame_scan_window,
@@ -1437,12 +1439,13 @@ class TestEpsonStudioGui(unittest.TestCase):
                 self.assertEqual(lin_loaded.dtype, np.uint16)
                 expected_lin = prepare_linear_raw_frame(
                     fr.rgb,
-                    rotation_deg=p_rot.rotation_deg,
+                    rotation_deg=win._develop_panel.effective_params(f1).rotation_deg,
                     flip_horizontal=p_rot.flip_horizontal,
                     fine_rotation_deg=p_rot.fine_rotation_deg,
                     border_mode=p_rot.rotation_crop_mode,
                 )
                 self.assertEqual(lin_loaded.shape, expected_lin.shape)
+                np.testing.assert_array_equal(cv2.cvtColor(lin_loaded, cv2.COLOR_BGR2RGB), expected_lin)
             finally:
                 win.close()
                 QCoreApplication.processEvents()
@@ -1985,7 +1988,7 @@ class TestEpsonStudioGui(unittest.TestCase):
                 QCoreApplication.processEvents()
 
     def test_flatbed_canvas_rotation_handle_and_worker_integration(self) -> None:
-        from PyQt5.QtGui import QMouseEvent
+        from PyQt5.QtGui import QImage, QMouseEvent
         from epson_studio.frame_geometry import frame_center_mm
         from epson_studio.gui.develop_panel import DevelopPanel
         from epson_studio.gui.workers import FlatbedScanWorker
@@ -2066,6 +2069,235 @@ class TestEpsonStudioGui(unittest.TestCase):
         finally:
             panel.stop_worker()
             QCoreApplication.processEvents()
+
+    def test_preview_landscape_portrait_rotation_consistency(self) -> None:
+        from PyQt5.QtGui import QImage
+        from epson_studio.frame_geometry import (
+            compute_effective_rotation_deg,
+            extract_rotated_scan_result,
+            preview_base_rotation_deg,
+        )
+        from epson_studio.models import ScanResult
+        from epson_studio.processing import apply_frame_orientation
+
+        self.assertEqual(preview_base_rotation_deg(True), 270)
+        self.assertEqual(preview_base_rotation_deg(False), 0)
+        for land, base in ((True, 270), (False, 0)):
+            for user_rot in (0, 90, 180, 270):
+                self.assertEqual(compute_effective_rotation_deg(user_rot, land), (base + user_rot) % 360)
+
+        # Asymmetric 4-quadrant marker image (distinct color per corner)
+        h_raw, w_raw = 40, 60
+        raw_u16 = np.zeros((h_raw, w_raw, 3), dtype=np.uint16)
+        raw_u16[: h_raw // 2, : w_raw // 2] = (60000, 4000, 4000)      # TL: Red
+        raw_u16[: h_raw // 2, w_raw // 2 :] = (4000, 60000, 4000)      # TR: Green
+        raw_u16[h_raw // 2 :, : w_raw // 2] = (4000, 4000, 60000)      # BL: Blue
+        raw_u16[h_raw // 2 :, w_raw // 2 :] = (60000, 60000, 4000)     # BR: Yellow
+        raw_u8 = (raw_u16 >> 8).astype(np.uint8)
+
+        def _corner_signature(arr: np.ndarray) -> tuple[tuple[int, int, int], ...]:
+            hh, ww = arr.shape[:2]
+            pts = [(2, 2), (2, ww - 3), (hh - 3, 2), (hh - 3, ww - 3)]
+            return tuple(tuple(int(c > 120) for c in arr[r, col]) for r, col in pts)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            s = QSettings(os.path.join(tmpdir, "epson_orient.ini"), QSettings.IniFormat)
+            win = EpsonMainWindow(initial_simulation=True, auto_connect=False, settings=s)
+            exported: list[tuple[int, str]] = []
+            failed: list[tuple[int, str]] = []
+            win._export_worker.frameExported.connect(lambda idx, paths: exported.append((idx, paths)))
+            win._export_worker.exportFailed.connect(lambda idx, err: failed.append((idx, err)))
+            try:
+                win._edit_dir.setText(tmpdir)
+                win._edit_prefix.setText("orient")
+                res = ScanResult(raw_u16, None, 300, 16, w_raw, h_raw, 58.82, 182.82, 59.47, 44.25)
+                win._on_frame_scanned(1, res)
+                win._combo_fmt.setCurrentIndex(win._combo_fmt.findData("linear_tif"))
+
+                expected_export_count = 1
+                for land in (True, False):
+                    win._btn_landscape.setChecked(land)
+                    win._canvas.set_bed_image(raw_u8, 149.0, 246.0)
+                    assert win._canvas._pixmap is not None
+                    qimg = win._canvas._pixmap.toImage().convertToFormat(QImage.Format_RGB888)
+                    ptr = qimg.bits()
+                    ptr.setsize(qimg.byteCount())
+                    tab1_disp = np.frombuffer(ptr, dtype=np.uint8).reshape((qimg.height(), qimg.width(), 3)).copy()
+                    # Compare Tab 1 base orientation directly against develop primitive
+                    base_rot = preview_base_rotation_deg(land)
+                    self.assertEqual(
+                        _corner_signature(tab1_disp),
+                        _corner_signature(apply_frame_orientation(raw_u8, rotation_deg=base_rot)),
+                    )
+
+                    for user_rot in (0, 90, 180, 270):
+                        win._develop_panel.set_params(1, RenderParams(rotation_deg=user_rot))
+                        expected_view = apply_frame_orientation(tab1_disp, rotation_deg=user_rot)
+                        eff = win._develop_panel.effective_params(1)
+                        self.assertEqual(eff.rotation_deg, (base_rot + user_rot) % 360)
+
+                        # Tab 2 develop preview (negative view matches raw colors without inversion)
+                        tab2_preview = apply_frame_orientation(raw_u8, rotation_deg=eff.rotation_deg)
+                        self.assertEqual(_corner_signature(tab2_preview), _corner_signature(expected_view))
+                        self.assertEqual(tab2_preview.shape, expected_view.shape)
+
+                        # Exported linear TIFF matches Tab 1 view rotated by user_rot
+                        expected_export_count += 1
+                        win._enqueue_frame_export(1)
+                        deadline = time.monotonic() + 10.0
+                        while len(exported) + len(failed) < expected_export_count and time.monotonic() < deadline:
+                            QCoreApplication.processEvents()
+                            time.sleep(0.02)
+                        self.assertEqual(failed, [])
+                        last_path = exported[-1][1].split(", ")[0]
+                        lin = cv2.imread(last_path, cv2.IMREAD_UNCHANGED)
+                        self.assertIsNotNone(lin)
+                        lin_u8 = (cv2.cvtColor(lin, cv2.COLOR_BGR2RGB) >> 8).astype(np.uint8)
+                        self.assertEqual(_corner_signature(lin_u8), _corner_signature(expected_view))
+                        self.assertEqual(lin_u8.shape, expected_view.shape)
+
+                # Combined free rotation (12 deg) + landscape (True) + 180 deg (epson_scan_F24 style)
+                box_free = FrameBox(2, 58.82, 182.82, 59.47, 44.25, True, rotation_deg=12.0)
+                pre_rot = extract_rotated_scan_result(res, box_free)
+                self.assertEqual(pre_rot.stitch_info["upright"], True)
+                win._btn_landscape.setChecked(True)
+                self.assertEqual(compute_effective_rotation_deg(180, True), 90)
+            finally:
+                win.close()
+                QCoreApplication.processEvents()
+
+    def test_frame_add_remove_buttons_and_delete_shortcut(self) -> None:
+        from PyQt5.QtGui import QKeyEvent
+        from epson_studio.frame_geometry import validate_rotated_frame_scan_window
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            s = QSettings(os.path.join(tmpdir, "epson_crud.ini"), QSettings.IniFormat)
+            win = EpsonMainWindow(initial_simulation=True, auto_connect=False, settings=s)
+            try:
+                win._apply_preset("v700_120_6x6")
+                self.assertEqual(len(win._canvas.frames), 3)
+
+                # + button adds valid bounded frame and selects it
+                win._btn_add_frame.click()
+                QCoreApplication.processEvents()
+                self.assertEqual(len(win._canvas.frames), 4)
+                added = win._canvas.frames[-1]
+                self.assertEqual(win._canvas.selected_idx, 3)
+                validate_rotated_frame_scan_window(
+                    added, win._canvas.bed_width_mm, win._canvas.bed_height_mm, 300, option_unit="tpu"
+                )
+
+                # Delete key inside text input must NOT remove frames
+                win.show()
+                win._edit_prefix.setFocus()
+                QCoreApplication.processEvents()
+                win.keyPressEvent(QKeyEvent(QEvent.KeyPress, Qt.Key_Delete, Qt.NoModifier))
+                self.assertEqual(len(win._canvas.frames), 4)
+
+                # - button removes selected frame
+                win._btn_remove_frame.click()
+                QCoreApplication.processEvents()
+                self.assertEqual(len(win._canvas.frames), 3)
+
+                # Multi-select + - button removes all selected frames
+                win._canvas.set_selected_indices([0, 2], primary_idx=2)
+                win._btn_remove_frame.click()
+                QCoreApplication.processEvents()
+                self.assertEqual(len(win._canvas.frames), 1)
+
+                # Delete key on canvas removes remaining frame
+                win._canvas.setFocus()
+                QCoreApplication.processEvents()
+                win._canvas.keyPressEvent(QKeyEvent(QEvent.KeyPress, Qt.Key_Delete, Qt.NoModifier))
+                self.assertEqual(len(win._canvas.frames), 0)
+                self.assertFalse(win._btn_remove_frame.isEnabled())
+
+                # + button on empty frame list creates a default in-bounds frame
+                win._btn_add_frame.click()
+                self.assertEqual(len(win._canvas.frames), 1)
+                self.assertTrue(win._btn_remove_frame.isEnabled())
+            finally:
+                win.close()
+                QCoreApplication.processEvents()
+
+    def test_canvas_ctrl_click_multiselect_and_batch_rotation(self) -> None:
+        from PyQt5.QtGui import QImage, QMouseEvent
+        from epson_studio.frame_geometry import frame_center_mm
+
+        def _mev(etype, pt, btn=Qt.LeftButton, btns=Qt.LeftButton, mod=Qt.NoModifier):
+            return QMouseEvent(etype, pt, btn, btns, mod)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            s = QSettings(os.path.join(tmpdir, "epson_multi.ini"), QSettings.IniFormat)
+            win = EpsonMainWindow(initial_simulation=True, auto_connect=False, settings=s)
+            try:
+                win._apply_preset("v700_120_6x6")
+                canvas = win._canvas
+                canvas.resize(800, 520)
+                canvas.set_landscape(True)
+                canvas.frames[0].rotation_deg = 0.0
+                canvas.frames[1].rotation_deg = 10.0
+                canvas.frames[2].rotation_deg = -5.0
+                canvas.select_frame(0)
+
+                bed = canvas._bed_rect()
+                c1_px, _, _ = canvas._box_geom_px(canvas.frames[1], bed)
+                c0_orig = frame_center_mm(canvas.frames[0])
+                c1_orig = frame_center_mm(canvas.frames[1])
+
+                # Ctrl+Click adds frame 1 to selection without moving it
+                canvas.mousePressEvent(_mev(QEvent.MouseButtonPress, c1_px, Qt.LeftButton, Qt.LeftButton, Qt.ControlModifier))
+                canvas.mouseReleaseEvent(_mev(QEvent.MouseButtonRelease, c1_px, Qt.LeftButton, Qt.NoButton, Qt.ControlModifier))
+                self.assertEqual(canvas.get_selected_indices(), [0, 1])
+                self.assertEqual(frame_center_mm(canvas.frames[1]), c1_orig)
+                self.assertIn("2개", win._frame_panel.lbl_selection.text())
+
+                # Drag frame 0's rotation knob by +30 deg with Shift snap -> both selected rotate +30 deg
+                knob0 = canvas._rot_knob_px(canvas.frames[0], bed)
+                c0_px, _, _ = canvas._box_geom_px(canvas.frames[0], bed)
+                self.assertEqual(canvas._hit_test(knob0), (0, "rotate"))
+                canvas.mousePressEvent(_mev(QEvent.MouseButtonPress, knob0))
+                rad = np.deg2rad(32.0)
+                drag_pt = type(knob0)(
+                    c0_px.x() + 80.0 * float(np.sin(rad)),
+                    c0_px.y() - 80.0 * float(np.cos(rad)),
+                )
+                canvas.mouseMoveEvent(_mev(QEvent.MouseMove, drag_pt, Qt.NoButton, Qt.LeftButton, Qt.ShiftModifier))
+                canvas.mouseReleaseEvent(_mev(QEvent.MouseButtonRelease, drag_pt, Qt.LeftButton, Qt.NoButton))
+
+                self.assertAlmostEqual(canvas.frames[0].rotation_deg, 30.0, places=1)
+                self.assertAlmostEqual(canvas.frames[1].rotation_deg, 40.0, places=1)
+                self.assertAlmostEqual(canvas.frames[2].rotation_deg, -5.0, places=1)  # unselected untouched
+                self.assertEqual(frame_center_mm(canvas.frames[0]), c0_orig)
+                self.assertEqual(frame_center_mm(canvas.frames[1]), c1_orig)
+
+                # Border-only check: interior pixels of selected frame match blank canvas bed color (#1c212b)
+                pix_img = canvas.grab().toImage().convertToFormat(QImage.Format_RGB888)
+                px_col = pix_img.pixelColor(int(round(c0_px.x())), int(round(c0_px.y())))
+                self.assertEqual((px_col.red(), px_col.green(), px_col.blue()), (0x1C, 0x21, 0x2B))
+
+                # Grade bar 90 deg rotation applies to all selected frames
+                win._grade_bar.rotateDeltaRequested.emit(90)
+                self.assertEqual(win._develop_panel.get_params(canvas.frames[0].index).rotation_deg, 90)
+                self.assertEqual(win._develop_panel.get_params(canvas.frames[1].index).rotation_deg, 90)
+                self.assertEqual(win._develop_panel.get_params(canvas.frames[2].index).rotation_deg, 0)
+
+                # Double-click rotation knob resets all selected frames to 0.0 deg
+                bed_now = canvas._bed_rect()
+                knob0_rot = canvas._rot_knob_px(canvas.frames[0], bed_now)
+                canvas.mouseDoubleClickEvent(_mev(QEvent.MouseButtonDblClick, knob0_rot))
+                self.assertEqual(canvas.frames[0].rotation_deg, 0.0)
+                self.assertEqual(canvas.frames[1].rotation_deg, 0.0)
+                self.assertAlmostEqual(canvas.frames[2].rotation_deg, -5.0, places=1)
+
+                # Ctrl+Click frame 1 again toggles it off
+                c1_now, _, _ = canvas._box_geom_px(canvas.frames[1], bed_now)
+                canvas.mousePressEvent(_mev(QEvent.MouseButtonPress, c1_now, Qt.LeftButton, Qt.LeftButton, Qt.ControlModifier))
+                canvas.mouseReleaseEvent(_mev(QEvent.MouseButtonRelease, c1_now, Qt.LeftButton, Qt.NoButton, Qt.ControlModifier))
+                self.assertEqual(canvas.get_selected_indices(), [0])
+            finally:
+                win.close()
+                QCoreApplication.processEvents()
 
 
 if __name__ == "__main__":

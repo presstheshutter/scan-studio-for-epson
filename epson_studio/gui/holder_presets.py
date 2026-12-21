@@ -34,3 +34,54 @@ def build_epson_holder_preset(preset_key: str, bed_w_mm: float = 149.0, bed_h_mm
     else:
         _add_grid(cols=2, rows=6, fw=24.0, fh=36.0, x0=24.0, y0=10.0, dx=60.0, dy=38.5)
     return boxes
+
+
+def build_next_frame_box(
+    frames: list[FrameBox],
+    selected_idx: int,
+    bed_w_mm: float = 149.0,
+    bed_h_mm: float = 246.0,
+) -> FrameBox:
+    """Create a new in-bounds FrameBox placed cleanly next to the selected or last frame."""
+    bw, bh = max(20.0, float(bed_w_mm)), max(20.0, float(bed_h_mm))
+    next_idx = max((f.index for f in frames), default=0) + 1
+    if 0 <= selected_idx < len(frames):
+        ref = frames[selected_idx]
+    elif frames:
+        ref = frames[-1]
+    else:
+        ref = FrameBox(0, 24.0, 10.0, 24.0, 36.0, True, 0.0)
+
+    fw = max(8.0, min(bw, float(ref.w_mm)))
+    fh = max(8.0, min(bh, float(ref.h_mm)))
+    max_x = max(0.0, bw - fw)
+    max_y = max(0.0, bh - fh)
+
+    candidates = [
+        (float(ref.x_mm), float(ref.y_mm) + fh + 2.5),
+        (float(ref.x_mm) + fw + 4.0, float(ref.y_mm)),
+        (float(ref.x_mm) + 6.0, float(ref.y_mm) + 6.0),
+        ((bw - fw) * 0.5, (bh - fh) * 0.5),
+    ]
+
+    def _in_bounds(x: float, y: float) -> bool:
+        return -1e-4 <= x <= max_x + 1e-4 and -1e-4 <= y <= max_y + 1e-4
+
+    def _collides(x: float, y: float) -> bool:
+        return any(abs(x - float(f.x_mm)) < 2.0 and abs(y - float(f.y_mm)) < 2.0 for f in frames)
+
+    chosen: tuple[float, float] | None = None
+    for cx, cy in candidates:
+        if _in_bounds(cx, cy) and not _collides(cx, cy):
+            chosen = (max(0.0, min(max_x, cx)), max(0.0, min(max_y, cy)))
+            break
+
+    if chosen is None:
+        nx = max(0.0, min(max_x, float(ref.x_mm) + 6.0))
+        ny = max(0.0, min(max_y, float(ref.y_mm) + 6.0))
+        if _collides(nx, ny):
+            nx = max(0.0, min(max_x, (bw - fw) * 0.5))
+            ny = max(0.0, min(max_y, (bh - fh) * 0.5))
+        chosen = (nx, ny)
+
+    return FrameBox(next_idx, round(chosen[0], 2), round(chosen[1], 2), round(fw, 2), round(fh, 2), True, 0.0)

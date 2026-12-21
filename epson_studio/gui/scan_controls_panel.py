@@ -95,6 +95,9 @@ class FlatbedActionBarWidget(QWidget):
         self.btn_landscape = QPushButton("가로 보기")
         self.btn_landscape.setCheckable(True)
         self.btn_landscape.setChecked(True)
+        self.btn_landscape.setToolTip(
+            "프리뷰 보기 방향(가로/세로)은 90°/180° 회전 및 최종 저장 결과물의 기준 방향과 동일하게 연동됩니다."
+        )
         self.chk_overview_dev = QCheckBox("네거티브 반전 프리뷰")
         self.chk_overview_dev.setChecked(True)
         for w in (self.btn_overview, self.btn_focus_cal, self.btn_landscape, self.chk_overview_dev):

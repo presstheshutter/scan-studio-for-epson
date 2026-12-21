@@ -13,6 +13,7 @@ from PyQt5.QtWidgets import (
     QSizePolicy, QVBoxLayout, QWidget,
 )
 
+from ..frame_geometry import compute_effective_rotation_deg
 from ..models import ScanResult
 from ..processing import RenderParams
 from .develop_controls import (
@@ -44,6 +45,7 @@ class DevelopPanel(QWidget):
         self._default_params = RenderParams()
         self._preview_gen = 0
         self._updating = False
+        self._preview_landscape: bool = True
 
         self._preview_worker = DevelopPreviewWorker(parent=self)
         self._preview_worker.previewReady.connect(self._on_preview_ready)
@@ -428,12 +430,25 @@ class DevelopPanel(QWidget):
         if self._frames:
             self.exportAllRequested.emit()
 
+    def set_preview_landscape(self, landscape: bool) -> None:
+        val = bool(landscape)
+        if val == self._preview_landscape:
+            return
+        self._preview_landscape = val
+        self.refresh_preview()
+
+    def effective_params(self, frame_idx: int) -> RenderParams:
+        """Return RenderParams with Tab 1 preview orientation folded into rotation_deg."""
+        p = self.get_params(frame_idx)
+        eff_rot = compute_effective_rotation_deg(p.rotation_deg, self._preview_landscape)
+        return replace(p, rotation_deg=eff_rot)
+
     def refresh_preview(self) -> None:
         fidx = self.current_frame_idx()
         if fidx is None or fidx not in self._frames:
             return
         res = self._frames[fidx]
-        p = self.get_params(fidx)
+        p = self.effective_params(fidx)
         view_mode = str(self._combo_view.currentData() or "result")
         lens = str(getattr(res, "active_lens", "") or "TPU1 6400 DPI")
         focus_mm = float(getattr(res, "focus_plane_mm", 3.0))

@@ -447,6 +447,8 @@ class ExportWorker(QThread):
                         "stem": stem,
                         "dpi": res.dpi,
                         "film_type": params.film_type,
+                        "rotation_deg": int(params.rotation_deg),
+                        "fine_rotation_deg": float(params.fine_rotation_deg),
                         "ir_dust_removal": params.ir_dust_removal,
                         "raw_ir_stats": compute_raw_ir_stats(res.ir),
                         "ir_diag": ir_diag,

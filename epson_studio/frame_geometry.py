@@ -160,6 +160,16 @@ def normalize_angle_deg(deg: float) -> float:
     return val
 
 
+def preview_base_rotation_deg(landscape: bool) -> int:
+    """Return clockwise base rotation matching Tab 1 preview mode (가로=270°, 세로=0°)."""
+    return 270 if bool(landscape) else 0
+
+
+def compute_effective_rotation_deg(user_rotation_deg: int, landscape: bool) -> int:
+    """Combine Tab 1 preview base rotation with user 90°/180°/270° frame rotation."""
+    return (preview_base_rotation_deg(landscape) + int(user_rotation_deg)) % 360
+
+
 def frame_center_mm(box: FrameBox) -> tuple[float, float]:
     """Return the frame center (cx_mm, cy_mm) in bed coordinates."""
     return (float(box.x_mm) + float(box.w_mm) * 0.5, float(box.y_mm) + float(box.h_mm) * 0.5)

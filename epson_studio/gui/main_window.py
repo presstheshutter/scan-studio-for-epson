@@ -9,8 +9,8 @@ from typing import Any, Optional
 import numpy as np
 from PyQt5.QtCore import QSettings, Qt, QTimer
 from PyQt5.QtWidgets import (
-    QFrame, QGroupBox, QListWidget, QListWidgetItem, QMainWindow,
-    QMessageBox, QScrollArea, QSplitter, QTabWidget, QVBoxLayout, QWidget,
+    QApplication, QFrame, QMainWindow, QMessageBox, QScrollArea,
+    QSplitter, QTabWidget, QVBoxLayout, QWidget,
 )
 
 from .. import __app_name__, __version__
@@ -22,12 +22,14 @@ from ..simulator import SimulatedEpsonScanner
 from ..transport import discover_epson_scanners
 from .develop_panel import DevelopPanel
 from .flatbed_canvas import FlatbedCanvasWidget, build_epson_holder_preset
-from .noritsu_pad import FlatbedGradeBarWidget, parse_noritsu_key_event
+from .frame_list_widget import FrameListPanelWidget
+from .holder_presets import build_next_frame_box
+from .noritsu_pad import FlatbedGradeBarWidget, _TEXT_INPUT_TYPES, parse_noritsu_key_event
 from .overview_grading import render_graded_overview
 from .scan_controls_panel import (
     FlatbedActionBarWidget, ScanControlsPanel, ScannerToolbarWidget,
     bind_scanner_from_summary, build_export_job, extract_holder_calibration,
-    format_frame_list_label, open_focus_calibration_dialog, populate_scanner_combo,
+    open_focus_calibration_dialog, populate_scanner_combo,
     render_base_overview_u8, show_about_dialog, teardown_window_workers,
 )
 from .theme import DARK_STYLESHEET
@@ -129,6 +131,7 @@ class EpsonMainWindow(QMainWindow):
 
         self._tabs.addTab(self._build_flatbed_tab(), "1. 평판 TPU 프리뷰 && 프레임 지정")
         self._tabs.addTab(self._develop_panel, "2. 프레임 현상 && IR 먼지 확인")
+        self._develop_panel.set_preview_landscape(self._canvas.is_landscape())
 
     def _build_right_sidebar(self) -> QWidget:
         self._controls = ScanControlsPanel(self._output_dir, settings=self._settings, parent=self)
@@ -167,6 +170,7 @@ class EpsonMainWindow(QMainWindow):
         self._canvas = FlatbedCanvasWidget()
         self._canvas.framesChanged.connect(self._on_canvas_frames_changed)
         self._canvas.frameSelected.connect(lambda _idx: self._sync_grade_bar())
+        self._canvas.selectionChanged.connect(self._on_canvas_selection_changed)
         self._canvas.frameDoubleClicked.connect(self._open_frame_in_develop)
         self._canvas.deleteRequested.connect(self._delete_selected_frame)
         self._canvas.zoomChanged.connect(lambda z: self._action_bar.btn_zoom_reset.setText(f"{int(round(z * 100))}%"))
@@ -178,29 +182,38 @@ class EpsonMainWindow(QMainWindow):
         self._grade_bar = FlatbedGradeBarWidget(parent=tab)
         self._grade_bar.adjusted.connect(lambda ax, dl: (f := self._selected_frame_index()) is not None and self._develop_panel.adjust_cmyd(f, ax, dl))
         self._grade_bar.resetRequested.connect(lambda: (f := self._selected_frame_index()) is not None and self._develop_panel.reset_cmyd(f))
-        self._grade_bar.rotateDeltaRequested.connect(lambda dg: (f := self._selected_frame_index()) is not None and self._develop_panel.rotate_frame(f, dg))
+        self._grade_bar.rotateDeltaRequested.connect(self._on_grade_bar_rotate_delta)
         self._grade_bar.lockToggled.connect(self._on_color_lock_toggled)
         lay.addWidget(self._grade_bar)
 
-        grp = QGroupBox("프레임 목록 (드래그로 새 박스 추가 · 우클릭 포함/제외 · Del 삭제 · 숫자 1~9 CMY·D 보정)")
-        g_lay = QVBoxLayout(grp)
-        self._frame_list = QListWidget()
-        self._frame_list.setMaximumHeight(120)
-        self._frame_list.currentRowChanged.connect(self._canvas.select_frame)
-        self._frame_list.itemChanged.connect(self._on_list_item_changed)
-        g_lay.addWidget(self._frame_list)
-        lay.addWidget(grp, stretch=1)
+        self._frame_panel = FrameListPanelWidget(parent=tab)
+        self._frame_list = self._frame_panel.frame_list
+        self._btn_add_frame = self._frame_panel.btn_add_frame
+        self._btn_remove_frame = self._frame_panel.btn_remove_frame
+        self._frame_panel.addRequested.connect(self._add_frame)
+        self._frame_panel.removeRequested.connect(self._delete_selected_frame)
+        self._frame_panel.selectionIndicesChanged.connect(self._on_list_selection_changed)
+        self._frame_panel.itemCheckToggled.connect(self._on_list_item_check_toggled)
+        lay.addWidget(self._frame_panel, stretch=1)
         return tab
 
     def _selected_frame_index(self) -> Optional[int]:
         idx = self._canvas.selected_idx
         return self._canvas.frames[idx].index if 0 <= idx < len(self._canvas.frames) else None
 
+    def _selected_frame_indices(self) -> list[int]:
+        return [self._canvas.frames[i].index for i in self._canvas.get_selected_indices()]
+
+    def _on_grade_bar_rotate_delta(self, delta_deg: int) -> None:
+        for fidx in self._selected_frame_indices():
+            self._develop_panel.rotate_frame(fidx, delta_deg)
+
     def _set_busy(self, busy: bool) -> None:
         self._is_busy = busy
         self._action_bar.set_busy(busy)
         self._toolbar.set_busy(busy)
         self._controls.set_busy(busy)
+        self._frame_panel.set_busy(busy)
 
     def _start_worker(self, action: str, frames: Optional[list[FrameBox]] = None) -> None:
         if self._close_pending or (self._worker and self._worker.isRunning()):
@@ -263,9 +276,9 @@ class EpsonMainWindow(QMainWindow):
         self._start_worker("diagnostics")
 
     def _on_scan_single_clicked(self) -> None:
-        idx = self._canvas.selected_idx
-        if 0 <= idx < len(self._canvas.frames):
-            self._start_worker("scan_frames", frames=[self._canvas.frames[idx]])
+        selected = self._canvas.get_selected_indices()
+        if selected:
+            self._start_worker("scan_frames", frames=[self._canvas.frames[i] for i in selected])
         else:
             QMessageBox.information(self, "프레임 선택", "스캔할 프레임을 선택하세요.")
 
@@ -310,6 +323,7 @@ class EpsonMainWindow(QMainWindow):
     def _on_landscape_toggled(self, checked: bool) -> None:
         self._canvas.set_landscape(checked)
         self._btn_landscape.setText("가로 보기" if checked else "세로 보기")
+        self._develop_panel.set_preview_landscape(checked)
 
     def _rebuild_base_overview(self) -> None:
         ft = str(self._combo_film.currentData() or "color_negative")
@@ -340,7 +354,7 @@ class EpsonMainWindow(QMainWindow):
             return
         eg = self._controls.export_group
         self._export_worker.enqueue(build_export_job(
-            frame_idx, eg.save_num_for(frame_idx), res, self._develop_panel.get_params(frame_idx),
+            frame_idx, eg.save_num_for(frame_idx), res, self._develop_panel.effective_params(frame_idx),
             self._edit_dir.text().strip() or self._output_dir,
             self._edit_prefix.text().strip() or "epson_scan",
             str(self._combo_fmt.currentData() or "tif"),
@@ -378,12 +392,34 @@ class EpsonMainWindow(QMainWindow):
         boxes = build_epson_holder_preset(key, self._canvas.bed_width_mm, self._canvas.bed_height_mm)
         self._canvas.set_frames(boxes, select_idx=0 if boxes else -1)
 
+    def _add_frame(self) -> None:
+        if self._is_busy:
+            return
+        frames = list(self._canvas.frames)
+        new_box = build_next_frame_box(
+            frames, self._canvas.selected_idx, self._canvas.bed_width_mm, self._canvas.bed_height_mm
+        )
+        frames.append(new_box)
+        self._canvas.set_frames(frames, select_idx=len(frames) - 1)
+
     def _delete_selected_frame(self) -> None:
-        idx = self._canvas.selected_idx
-        if 0 <= idx < len(self._canvas.frames):
-            frames = list(self._canvas.frames)
+        if self._is_busy:
+            return
+        selected = self._canvas.get_selected_indices()
+        if not selected:
+            return
+        frames = list(self._canvas.frames)
+        for idx in reversed(selected):
             frames.pop(idx)
-            self._canvas.set_frames(frames, select_idx=min(idx, len(frames) - 1))
+        next_sel = min(selected[0], len(frames) - 1) if frames else -1
+        self._canvas.set_frames(frames, select_idx=next_sel)
+
+    def _on_canvas_selection_changed(self, indices: list[int]) -> None:
+        self._frame_panel.sync_selection(indices, self._canvas.selected_idx)
+        self._sync_grade_bar()
+
+    def _on_list_selection_changed(self, rows: list[int], primary_row: int) -> None:
+        self._canvas.set_selected_indices(rows, primary_idx=primary_row)
 
     def _on_canvas_frames_changed(self) -> None:
         self._refresh_frame_list()
@@ -398,9 +434,11 @@ class EpsonMainWindow(QMainWindow):
     def _sync_grade_bar(self) -> None:
         ft = str(self._combo_film.currentData() or "color_negative")
         fidx = self._selected_frame_index()
+        sel_indices = self._canvas.get_selected_indices()
         params = self._develop_panel.get_params(fidx) if fidx is not None else None
+        lbl = f"F{fidx} (+{len(sel_indices) - 1})" if (fidx is not None and len(sel_indices) > 1) else (f"F{fidx}" if fidx is not None else None)
         self._grade_bar.set_frame_state(
-            f"F{fidx}" if fidx is not None else None,
+            lbl,
             params,
             locked=self._locked_calibration is not None,
             is_slide=_is_positive_film(ft),
@@ -429,6 +467,19 @@ class EpsonMainWindow(QMainWindow):
         self._apply_overview_grading()
 
     def keyPressEvent(self, event) -> None:
+        focus = QApplication.focusWidget()
+        if (
+            self._tabs.currentIndex() == 0
+            and not isinstance(focus, _TEXT_INPUT_TYPES)
+            and (
+                event.key() == Qt.Key_Delete
+                or (event.key() == Qt.Key_Backspace and focus in (self._canvas, self._frame_list))
+            )
+        ):
+            if self._canvas.get_selected_indices():
+                self._delete_selected_frame()
+                event.accept()
+                return
         parsed = parse_noritsu_key_event(event)
         if parsed is not None:
             axis, delta = parsed
@@ -440,20 +491,17 @@ class EpsonMainWindow(QMainWindow):
         super().keyPressEvent(event)
 
     def _refresh_frame_list(self) -> None:
-        self._frame_list.blockSignals(True)
-        self._frame_list.clear()
-        params_map = self._develop_panel.all_params()
-        for box in self._canvas.frames:
-            it = QListWidgetItem(format_frame_list_label(box, box.index in self._scanned_frames, params_map.get(box.index)))
-            it.setFlags(it.flags() | Qt.ItemIsUserCheckable)
-            it.setCheckState(Qt.Checked if box.enabled else Qt.Unchecked)
-            self._frame_list.addItem(it)
-        self._frame_list.blockSignals(False)
+        self._frame_panel.refresh(
+            self._canvas.frames,
+            set(self._scanned_frames.keys()),
+            self._develop_panel.all_params(),
+            self._canvas.get_selected_indices(),
+            self._canvas.selected_idx,
+        )
 
-    def _on_list_item_changed(self, item: QListWidgetItem) -> None:
-        row = self._frame_list.row(item)
+    def _on_list_item_check_toggled(self, row: int, checked: bool) -> None:
         if 0 <= row < len(self._canvas.frames):
-            self._canvas.frames[row].enabled = item.checkState() == Qt.Checked
+            self._canvas.frames[row].enabled = bool(checked)
             self._canvas.update()
 
     def _open_frame_in_develop(self, idx: int) -> None:
