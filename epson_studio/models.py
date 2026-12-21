@@ -18,6 +18,7 @@ class FrameBox:
     w_mm: float
     h_mm: float
     enabled: bool = True
+    rotation_deg: float = 0.0
 
     def label(self) -> str:
         return f"F{self.index}"

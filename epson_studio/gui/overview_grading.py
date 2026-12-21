@@ -7,16 +7,20 @@ from typing import Any, Optional
 import cv2
 import numpy as np
 
+from ..frame_geometry import frame_corners_mm
 from ..models import FrameBox
 from ..processing import RenderParams
 from .noritsu_pad import format_cmyd_compact, has_slider_adjustments
 
 
 def build_frame_annotation(box: FrameBox, params: Optional[RenderParams]) -> str:
-    """Build compact Tab 1 frame tag string (e.g. 'F1 ↻90° +1.5° C+2 D-1 SLD')."""
+    """Build compact Tab 1 frame tag string (e.g. 'F1 ∠+12.5° ↻90° +1.5° C+2 D-1 SLD')."""
     parts: list[str] = [box.label()]
+    box_rot = float(getattr(box, "rotation_deg", 0.0) or 0.0)
+    if abs(box_rot) >= 0.05:
+        parts.append(f"∠{box_rot:+.1f}°")
     if params is None:
-        return parts[0]
+        return " ".join(parts)
 
     rot = int(params.rotation_deg) % 360
     if rot != 0:
@@ -135,6 +139,26 @@ def render_graded_overview(
     for box in frames:
         p = params_by_idx.get(box.index)
         if p is None:
+            continue
+        box_rot = float(getattr(box, "rotation_deg", 0.0) or 0.0)
+        if abs(box_rot) >= 0.05:
+            pts_mm = frame_corners_mm(box)
+            pts_px = np.array(
+                [[px / bw * w_px, py / bh * h_px] for px, py in pts_mm],
+                dtype=np.float32,
+            )
+            c0 = max(0, min(w_px - 1, int(np.floor(pts_px[:, 0].min()))))
+            c1 = max(c0 + 1, min(w_px, int(np.ceil(pts_px[:, 0].max()))))
+            r0 = max(0, min(h_px - 1, int(np.floor(pts_px[:, 1].min()))))
+            r1 = max(r0 + 1, min(h_px, int(np.ceil(pts_px[:, 1].max()))))
+            if (r1 - r0) < 2 or (c1 - c0) < 2:
+                continue
+            patch = disp[r0:r1, c0:c1]
+            graded_patch = _apply_patch_grade(patch, p, film_type=film_type)
+            mask = np.zeros((r1 - r0, c1 - c0), dtype=np.uint8)
+            local_pts = np.rint(pts_px - np.array([[c0, r0]], dtype=np.float32)).astype(np.int32)
+            cv2.fillConvexPoly(mask, local_pts, 1)
+            patch[mask > 0] = graded_patch[mask > 0]
             continue
         c0 = max(0, min(w_px - 1, int(round(float(box.x_mm) / bw * w_px))))
         c1 = max(c0 + 1, min(w_px, int(round((float(box.x_mm) + float(box.w_mm)) / bw * w_px))))

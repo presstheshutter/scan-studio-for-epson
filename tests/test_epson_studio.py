@@ -937,6 +937,105 @@ class TestEpsonStudioCore(unittest.TestCase):
         self.assertFalse(np.array_equal(graded[30:60, 30:60], base[30:60, 30:60]))
         self.assertGreater(int(graded[45, 45, 1]), int(graded[45, 45, 0]))
 
+    def test_rotated_frame_aabb_and_crop_alignment(self) -> None:
+        from epson_studio.frame_geometry import (
+            compute_rotated_aabb_mm,
+            extract_rotated_scan_result,
+            frame_center_mm,
+            frame_corners_mm,
+        )
+        from epson_studio.models import ScanResult
+
+        # Default backwards compatibility
+        b0 = FrameBox(1, 10.0, 20.0, 24.0, 36.0, True)
+        self.assertEqual(b0.rotation_deg, 0.0)
+
+        bed_w, bed_h = 149.0, 246.0
+        dpi = 300
+        px_per_mm = dpi / 25.4
+
+        for rot_deg, bx, by in ((18.0, 60.0, 80.0), (-22.0, 4.0, 8.0)):
+            box = FrameBox(2, bx, by, 24.0, 36.0, True, rotation_deg=rot_deg)
+            ax, ay, aw, ah = compute_rotated_aabb_mm(box, bed_w, bed_h, dpi)
+            # Clamped inside bed bounds
+            self.assertGreaterEqual(ax, 0.0)
+            self.assertGreaterEqual(ay, 0.0)
+            self.assertLessEqual(ax + aw, bed_w + 1e-6)
+            self.assertLessEqual(ay + ah, bed_h + 1e-6)
+
+            # Interior frame AABB encloses all 4 rotated corners
+            if bx > 20.0 and by > 20.0:
+                for cx_k, cy_k in frame_corners_mm(box):
+                    self.assertGreaterEqual(cx_k, ax)
+                    self.assertLessEqual(cx_k, ax + aw)
+                    self.assertGreaterEqual(cy_k, ay)
+                    self.assertLessEqual(cy_k, ay + ah)
+
+            # Build synthetic 16-bit RGB + IR bed containing tilted asymmetric target
+            bed_w_px = mm_to_epson_px(bed_w, dpi)
+            bed_h_px = mm_to_epson_px(bed_h, dpi)
+            bed_rgb = np.zeros((bed_h_px, bed_w_px, 3), dtype=np.uint16)
+            bed_ir = np.full((bed_h_px, bed_w_px), 60000, dtype=np.uint16)
+
+            fcx, fcy = frame_center_mm(box)
+            rad = np.deg2rad(rot_deg)
+            cos_a, sin_a = float(np.cos(rad)), float(np.sin(rad))
+
+            def _to_bed_px(lx_mm: float, ly_mm: float) -> tuple[float, float]:
+                mx = fcx + lx_mm * cos_a - ly_mm * sin_a
+                my = fcy + lx_mm * sin_a + ly_mm * cos_a
+                return (mx * px_per_mm, my * px_per_mm)
+
+            # Top half bright (50000), bottom half dark (12000) in frame local coords
+            top_poly = np.array(
+                [_to_bed_px(-12, -18), _to_bed_px(12, -18), _to_bed_px(12, 0), _to_bed_px(-12, 0)],
+                dtype=np.int32,
+            )
+            bot_poly = np.array(
+                [_to_bed_px(-12, 0), _to_bed_px(12, 0), _to_bed_px(12, 18), _to_bed_px(-12, 18)],
+                dtype=np.int32,
+            )
+            cv2.fillConvexPoly(bed_rgb, top_poly, (50000, 48000, 46000))
+            cv2.fillConvexPoly(bed_rgb, bot_poly, (12000, 14000, 16000))
+
+            # Place a distinct RGB + IR dust speck at local (+6mm, -9mm) (upper-right quadrant)
+            sx_px, sy_px = _to_bed_px(6.0, -9.0)
+            cv2.circle(bed_rgb, (int(round(sx_px)), int(round(sy_px))), 5, (5000, 5000, 5000), -1)
+            cv2.circle(bed_ir, (int(round(sx_px)), int(round(sy_px))), 5, 10000, -1)
+
+            x0_p = mm_to_epson_px(ax, dpi)
+            y0_p = mm_to_epson_px(ay, dpi)
+            w_p = min(bed_w_px - x0_p, mm_to_epson_px(aw, dpi))
+            h_p = min(bed_h_px - y0_p, mm_to_epson_px(ah, dpi))
+            sub_rgb = bed_rgb[y0_p : y0_p + h_p, x0_p : x0_p + w_p].copy()
+            sub_ir = bed_ir[y0_p : y0_p + h_p, x0_p : x0_p + w_p].copy()
+
+            raw_res = ScanResult(
+                rgb=sub_rgb, ir=sub_ir, dpi=dpi, bit_depth=16,
+                width_px=w_p, height_px=h_p,
+                x_mm=ax, y_mm=ay, w_mm=w_p / px_per_mm, h_mm=h_p / px_per_mm,
+            )
+            out = extract_rotated_scan_result(raw_res, box)
+            exp_w = mm_to_epson_px(box.w_mm, dpi)
+            exp_h = mm_to_epson_px(box.h_mm, dpi)
+            self.assertEqual(out.rgb.shape[:2], (exp_h, exp_w))
+            self.assertEqual(out.rgb.dtype, np.uint16)
+            self.assertIsNotNone(out.ir)
+            assert out.ir is not None
+            self.assertEqual(out.ir.shape[:2], (exp_h, exp_w))
+            self.assertEqual(out.ir.dtype, np.uint16)
+            self.assertAlmostEqual(float(out.stitch_info["pre_rotated_deg"]), rot_deg, places=2)
+
+            # Top half must be bright and bottom half dark (verifies exact straightening sign)
+            self.assertGreater(float(out.rgb[exp_h // 4, exp_w // 4, 0]), 40000.0)
+            self.assertLess(float(out.rgb[(3 * exp_h) // 4, exp_w // 2, 0]), 22000.0)
+
+            # IR speck must align with upright RGB marker in upper-right quadrant (+6mm, -9mm)
+            exp_sx = int(round(exp_w * 0.5 + 6.0 * px_per_mm))
+            exp_sy = int(round(exp_h * 0.5 - 9.0 * px_per_mm))
+            self.assertLess(int(out.rgb[exp_sy, exp_sx, 0]), 15000)
+            self.assertLess(int(out.ir[exp_sy, exp_sx]), 20000)
+
 
 class TestEpsonStudioGui(unittest.TestCase):
     @classmethod
@@ -1681,6 +1780,89 @@ class TestEpsonStudioGui(unittest.TestCase):
             finally:
                 win.close()
                 QCoreApplication.processEvents()
+
+    def test_flatbed_canvas_rotation_handle_and_worker_integration(self) -> None:
+        from PyQt5.QtGui import QMouseEvent
+        from epson_studio.frame_geometry import frame_center_mm
+        from epson_studio.gui.develop_panel import DevelopPanel
+        from epson_studio.gui.workers import FlatbedScanWorker
+        from epson_studio.models import ScanResult
+
+        def _mev(etype, pt, btn=Qt.LeftButton, btns=Qt.LeftButton, mod=Qt.NoModifier):
+            return QMouseEvent(etype, pt, btn, btns, mod)
+
+        # 1. Canvas rotation handle hit-test, drag, Shift snap, double-click reset, landscape/portrait/zoom
+        canvas = FlatbedCanvasWidget()
+        canvas.resize(800, 520)
+        for land in (True, False):
+            canvas.set_landscape(land)
+            canvas.set_zoom(2.0 if land else 1.0)
+            box = FrameBox(1, 50.0, 80.0, 24.0, 36.0, True, 0.0)
+            canvas.set_frames([box], select_idx=0)
+            orig_center = frame_center_mm(canvas.frames[0])
+            bed = canvas._bed_rect()
+            knob = canvas._rot_knob_px(canvas.frames[0], bed)
+            center_px, _, _ = canvas._box_geom_px(canvas.frames[0], bed)
+
+            self.assertEqual(canvas._hit_test(knob), (0, "rotate"))
+            canvas.mousePressEvent(_mev(QEvent.MouseButtonPress, knob))
+            # Drag to ~30 deg CW with Shift snap
+            rad = np.deg2rad(32.0)
+            drag_pt = type(knob)(
+                center_px.x() + 80.0 * float(np.sin(rad)),
+                center_px.y() - 80.0 * float(np.cos(rad)),
+            )
+            canvas.mouseMoveEvent(_mev(QEvent.MouseMove, drag_pt, Qt.NoButton, Qt.LeftButton, Qt.ShiftModifier))
+            canvas.mouseReleaseEvent(_mev(QEvent.MouseButtonRelease, drag_pt, Qt.LeftButton, Qt.NoButton))
+            self.assertAlmostEqual(canvas.frames[0].rotation_deg, 30.0, places=1)
+            self.assertEqual(frame_center_mm(canvas.frames[0]), orig_center)
+            self.assertFalse(canvas.grab().isNull())
+
+            # Double-click rotated knob resets rotation_deg to 0.0
+            knob_rot = canvas._rot_knob_px(canvas.frames[0], bed)
+            self.assertEqual(canvas._hit_test(knob_rot), (0, "rotate"))
+            canvas.mouseDoubleClickEvent(_mev(QEvent.MouseButtonDblClick, knob_rot))
+            self.assertEqual(canvas.frames[0].rotation_deg, 0.0)
+
+        # 2. Worker integration: 0 deg keeps exact coords; rotated uses AABB and returns upright cropped result
+        calls: list[tuple[float, float, float, float]] = []
+
+        class _RecordingSim(SimulatedEpsonScanner):
+            def scan_window(self, x_mm, y_mm, w_mm, h_mm, dpi=300, include_ir=True, **kw):
+                calls.append((float(x_mm), float(y_mm), float(w_mm), float(h_mm)))
+                return super().scan_window(x_mm, y_mm, w_mm, h_mm, dpi=dpi, include_ir=include_ir, **kw)
+
+        sim = _RecordingSim()
+        b_zero = FrameBox(1, 24.0, 10.0, 24.0, 36.0, True, 0.0)
+        b_rot = FrameBox(2, 60.0, 80.0, 24.0, 36.0, True, 15.0)
+        emitted: list[tuple[int, ScanResult]] = []
+        worker = FlatbedScanWorker(sim, "scan_frames", frames=[b_zero, b_rot], scan_cfg={"dpi": 300, "include_ir": True})
+        worker.frameScanned.connect(lambda idx, r: emitted.append((idx, r)))
+        worker.start()
+        worker.wait(5000)
+        QCoreApplication.processEvents()
+
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0], (24.0, 10.0, 24.0, 36.0))
+        self.assertGreater(calls[1][2], b_rot.w_mm)
+        self.assertGreater(calls[1][3], b_rot.h_mm)
+        self.assertEqual(len(emitted), 2)
+        res_rot = emitted[1][1]
+        self.assertEqual(res_rot.rgb.shape[:2], (mm_to_epson_px(36.0, 300), mm_to_epson_px(24.0, 300)))
+        self.assertIsNotNone(res_rot.ir)
+        assert res_rot.ir is not None
+        self.assertEqual(res_rot.ir.shape[:2], res_rot.rgb.shape[:2])
+        self.assertAlmostEqual(float(res_rot.stitch_info["pre_rotated_deg"]), 15.0, places=2)
+
+        # 3. DevelopPanel resets fine_rotation_deg to 0.0 on pre-rotated ScanResult
+        panel = DevelopPanel()
+        try:
+            panel.set_params(2, RenderParams(fine_rotation_deg=4.5))
+            panel.set_frame_result(2, res_rot)
+            self.assertEqual(panel.get_params(2).fine_rotation_deg, 0.0)
+        finally:
+            panel.stop_worker()
+            QCoreApplication.processEvents()
 
 
 if __name__ == "__main__":

@@ -344,9 +344,11 @@ def extract_holder_calibration(
 def format_frame_list_label(box: FrameBox, scanned: bool, params: Optional[RenderParams]) -> str:
     """Format a compact Tab 1 frame list row with geometry, scan status, rotation, and CMY·D."""
     status = "스캔됨" if scanned else "미스캔"
-    extra = ""
+    tags: list[str] = []
+    box_rot = float(getattr(box, "rotation_deg", 0.0) or 0.0)
+    if abs(box_rot) >= 0.05:
+        tags.append(f"∠{box_rot:+.1f}°")
     if params is not None:
-        tags: list[str] = []
         rot = int(params.rotation_deg) % 360
         if rot != 0:
             tags.append(f"{rot}°")
@@ -356,8 +358,7 @@ def format_frame_list_label(box: FrameBox, scanned: bool, params: Optional[Rende
         cmyd = format_cmyd_compact(params)
         if cmyd:
             tags.append(cmyd)
-        if tags:
-            extra = " · " + " ".join(tags)
+    extra = (" · " + " ".join(tags)) if tags else ""
     return f"{box.label()} [{status}] ({box.x_mm:.1f}, {box.y_mm:.1f}) {box.w_mm:.1f}×{box.h_mm:.1f}mm{extra}"
 
 

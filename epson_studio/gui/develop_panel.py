@@ -75,8 +75,11 @@ class DevelopPanel(QWidget):
 
     def set_frame_result(self, frame_idx: int, res: ScanResult) -> None:
         self._frames[frame_idx] = res
+        pre_rot = float((res.stitch_info or {}).get("pre_rotated_deg", 0.0) or 0.0)
         if frame_idx not in self._params:
-            self._params[frame_idx] = replace(self._default_params)
+            self._params[frame_idx] = replace(self._default_params, fine_rotation_deg=0.0)
+        elif abs(pre_rot) > 1e-4 and abs(float(self._params[frame_idx].fine_rotation_deg)) > 1e-4:
+            self._params[frame_idx] = replace(self._params[frame_idx], fine_rotation_deg=0.0)
         self._refresh_combo(select_idx=frame_idx)
         self.refresh_preview()
 

@@ -2,6 +2,7 @@
 """Interactive 2D flatbed TPU preview canvas & holder presets for Epson Perfection V-Series."""
 from __future__ import annotations
 
+import math
 from typing import Optional
 
 import numpy as np
@@ -9,6 +10,7 @@ from PyQt5.QtCore import QPointF, QRectF, Qt, pyqtSignal
 from PyQt5.QtGui import QColor, QFont, QFontMetricsF, QImage, QPainter, QPen, QPixmap
 from PyQt5.QtWidgets import QScrollArea, QSizePolicy, QWidget
 
+from ..frame_geometry import clamp_rotated_move_mm, compute_rotated_resize_box, normalize_angle_deg
 from ..models import FrameBox
 from .holder_presets import build_epson_holder_preset
 from .theme import MONO_FONT, UI_FONT
@@ -25,6 +27,9 @@ class FlatbedCanvasWidget(QWidget):
 
     _HANDLE_PX = 8.0
     _MIN_SIZE_MM = 8.0
+    _ROT_STEM_PX = 20.0
+    _ROT_KNOB_R = 5.0
+    _ROT_HIT_PX = 10.0
 
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__(parent)
@@ -232,22 +237,68 @@ class FlatbedCanvasWidget(QWidget):
             y_mm = v_mm
         return QPointF(max(0.0, min(self.bed_width_mm, x_mm)), max(0.0, min(self.bed_height_mm, y_mm)))
 
+    def _box_geom_px(self, box: FrameBox, bed: QRectF) -> tuple[QPointF, float, float]:
+        rect = self._box_to_rect(box, bed)
+        return rect.center(), rect.width() * 0.5, rect.height() * 0.5
+
+    @staticmethod
+    def _to_local_px(pos: QPointF, center: QPointF, rot_deg: float) -> QPointF:
+        dx, dy = pos.x() - center.x(), pos.y() - center.y()
+        if abs(rot_deg) < 1e-4:
+            return QPointF(dx, dy)
+        rad = math.radians(rot_deg)
+        c, s = math.cos(rad), math.sin(rad)
+        return QPointF(dx * c + dy * s, -dx * s + dy * c)
+
+    @staticmethod
+    def _from_local_px(lx: float, ly: float, center: QPointF, rot_deg: float) -> QPointF:
+        if abs(rot_deg) < 1e-4:
+            return QPointF(center.x() + lx, center.y() + ly)
+        rad = math.radians(rot_deg)
+        c, s = math.cos(rad), math.sin(rad)
+        return QPointF(center.x() + lx * c - ly * s, center.y() + lx * s + ly * c)
+
+    def _rot_knob_px(self, box: FrameBox, bed: QRectF) -> QPointF:
+        center, _, hh = self._box_geom_px(box, bed)
+        return self._from_local_px(0.0, -(hh + self._ROT_STEM_PX), center, float(box.rotation_deg))
+
+    def _cursor_for_mode(self, mode: Optional[str], rot_deg: float, in_bed: bool) -> Qt.CursorShape:
+        if mode == "rotate":
+            return Qt.ClosedHandCursor if self._drag_mode == "rotate" else Qt.OpenHandCursor
+        if mode == "move":
+            return Qt.SizeAllCursor
+        base_angles = {
+            "left": 0.0, "right": 0.0, "tl": 45.0, "br": 45.0,
+            "top": 90.0, "bottom": 90.0, "tr": 135.0, "bl": 135.0,
+        }
+        if mode in base_angles:
+            ang = (base_angles[mode] + rot_deg) % 180.0
+            sector = int((ang + 22.5) // 45.0) % 4
+            return (Qt.SizeHorCursor, Qt.SizeFDiagCursor, Qt.SizeVerCursor, Qt.SizeBDiagCursor)[sector]
+        return Qt.CrossCursor if in_bed else Qt.ArrowCursor
+
     def _hit_test(self, pos: QPointF) -> tuple[int, Optional[str]]:
         bed = self._bed_rect()
         h = self._HANDLE_PX
+        if 0 <= self.selected_idx < len(self.frames):
+            kp = self._rot_knob_px(self.frames[self.selected_idx], bed)
+            if math.hypot(pos.x() - kp.x(), pos.y() - kp.y()) <= self._ROT_HIT_PX:
+                return self.selected_idx, "rotate"
+
         order = list(range(len(self.frames)))
         if 0 <= self.selected_idx < len(self.frames):
             order.remove(self.selected_idx)
             order.append(self.selected_idx)
 
         for idx in reversed(order):
-            rect = self._box_to_rect(self.frames[idx], bed)
-            if not rect.adjusted(-h, -h, h, h).contains(pos):
+            box = self.frames[idx]
+            center, hw, hh = self._box_geom_px(box, bed)
+            lp = self._to_local_px(pos, center, float(box.rotation_deg))
+            lx, ly = lp.x(), lp.y()
+            if abs(lx) > hw + h or abs(ly) > hh + h:
                 continue
-            on_l = abs(pos.x() - rect.left()) <= h
-            on_r = abs(pos.x() - rect.right()) <= h
-            on_t = abs(pos.y() - rect.top()) <= h
-            on_b = abs(pos.y() - rect.bottom()) <= h
+            on_l, on_r = abs(lx + hw) <= h, abs(lx - hw) <= h
+            on_t, on_b = abs(ly + hh) <= h, abs(ly - hh) <= h
             if on_l and on_t:
                 return idx, "tl"
             if on_r and on_t:
@@ -264,7 +315,7 @@ class FlatbedCanvasWidget(QWidget):
                 return idx, "top"
             if on_b:
                 return idx, "bottom"
-            if rect.contains(pos):
+            if abs(lx) <= hw and abs(ly) <= hh:
                 return idx, "move"
         return -1, None
 
@@ -316,23 +367,54 @@ class FlatbedCanvasWidget(QWidget):
             p.drawText(QRectF(bed.left() - 34, ry - 7, 28, 14), Qt.AlignRight | Qt.AlignVCenter, str(mm))
 
         for idx, box in enumerate(self.frames):
-            rect = self._box_to_rect(box, bed)
+            center, hw, hh = self._box_geom_px(box, bed)
+            rot = float(box.rotation_deg)
             is_sel = idx == self.selected_idx
             border_col = QColor("#64748b") if not box.enabled else (QColor("#38bdf8") if is_sel else QColor("#22c55e"))
             pen = QPen(border_col, 2.2 if is_sel else 1.5)
             if not box.enabled:
                 pen.setStyle(Qt.DashLine)
+            p.save()
+            p.translate(center)
+            if abs(rot) >= 1e-4:
+                p.rotate(rot)
+            p.setBrush(Qt.NoBrush)
             p.setPen(pen)
-            p.drawRect(rect)
+            p.drawRect(QRectF(-hw, -hh, hw * 2.0, hh * 2.0))
+            if is_sel:
+                p.setBrush(QColor("#0f172a"))
+                p.setPen(QPen(border_col, 1.2))
+                for cx_m, cy_m in ((-hw, -hh), (hw, -hh), (hw, hh), (-hw, hh)):
+                    p.drawRect(QRectF(cx_m - 2.5, cy_m - 2.5, 5.0, 5.0))
+                p.setPen(QPen(border_col, 1.4))
+                p.drawLine(QPointF(0.0, -hh), QPointF(0.0, -hh - self._ROT_STEM_PX))
+                p.setBrush(border_col if self._drag_mode == "rotate" else QColor("#0f172a"))
+                p.drawEllipse(QPointF(0.0, -hh - self._ROT_STEM_PX), self._ROT_KNOB_R, self._ROT_KNOB_R)
+            p.restore()
 
             tag = self._frame_annotations.get(box.index, box.label())
             p.setFont(QFont(MONO_FONT, 8, QFont.Bold))
             fm = QFontMetricsF(p.font())
-            tw = fm.horizontalAdvance(tag) + 8
-            lbl_rect = QRectF(rect.left() + 2, rect.top() + 2, min(tw, max(24.0, rect.width() - 4)), 16)
+            tw = min(fm.horizontalAdvance(tag) + 8, max(24.0, hw * 2.0 - 4.0) if abs(rot) < 1e-4 else fm.horizontalAdvance(tag) + 8)
+            tl = self._from_local_px(-hw, -hh, center, rot)
+            lx_p = max(bed.left() + 1.0, min(bed.right() - tw - 1.0, tl.x() + 2.0))
+            ly_p = max(bed.top() + 1.0, min(bed.bottom() - 17.0, tl.y() + 2.0))
+            lbl_rect = QRectF(lx_p, ly_p, tw, 16.0)
             p.fillRect(lbl_rect, QColor(15, 23, 42, 190))
             p.setPen(QColor("#f8fafc") if box.enabled else QColor("#94a3b8"))
             p.drawText(lbl_rect.adjusted(3, 0, -2, 0), Qt.AlignVCenter | Qt.AlignLeft, tag)
+
+            if is_sel and self._drag_mode == "rotate":
+                kp = self._rot_knob_px(box, bed)
+                ang_txt = f"{rot:+.1f}°"
+                aw = fm.horizontalAdvance(ang_txt) + 10.0
+                ang_rect = QRectF(kp.x() + 10.0, kp.y() - 9.0, aw, 18.0)
+                p.fillRect(ang_rect, QColor(15, 23, 42, 225))
+                p.setPen(QPen(QColor("#38bdf8"), 1.0))
+                p.setBrush(Qt.NoBrush)
+                p.drawRect(ang_rect)
+                p.setPen(QColor("#f8fafc"))
+                p.drawText(ang_rect, Qt.AlignCenter, ang_txt)
 
         if self._drag_mode == "new" and self._new_box_anchor_mm and self._new_box_curr_mm:
             x0 = min(self._new_box_anchor_mm.x(), self._new_box_curr_mm.x())
@@ -377,7 +459,9 @@ class FlatbedCanvasWidget(QWidget):
                 self._drag_mode = mode
                 self._drag_start_px = pos
                 o = self.frames[idx]
-                self._drag_orig_box = FrameBox(o.index, o.x_mm, o.y_mm, o.w_mm, o.h_mm, o.enabled)
+                self._drag_orig_box = FrameBox(
+                    o.index, o.x_mm, o.y_mm, o.w_mm, o.h_mm, o.enabled, o.rotation_deg
+                )
             else:
                 bed = self._bed_rect()
                 if bed.contains(pos):
@@ -401,50 +485,27 @@ class FlatbedCanvasWidget(QWidget):
             dy_mm = du_mm if self._landscape else dv_mm
             orig = self._drag_orig_box
             box = self.frames[self.selected_idx]
-            min_sz = self._MIN_SIZE_MM
-
+            if self._drag_mode == "rotate":
+                center, _, _ = self._box_geom_px(orig, bed)
+                deg = math.degrees(math.atan2(pos.x() - center.x(), -(pos.y() - center.y())))
+                deg = round(deg / 15.0) * 15.0 if (event.modifiers() & Qt.ShiftModifier) else round(deg, 1)
+                box.rotation_deg = normalize_angle_deg(deg)
+                self.setCursor(Qt.ClosedHandCursor)
+                self.update()
+                return
             if self._drag_mode == "move":
-                box.x_mm = round(max(0.0, min(self.bed_width_mm - orig.w_mm, orig.x_mm + dx_mm)), 2)
-                box.y_mm = round(max(0.0, min(self.bed_height_mm - orig.h_mm, orig.y_mm + dy_mm)), 2)
+                box.x_mm, box.y_mm = clamp_rotated_move_mm(orig, dx_mm, dy_mm, self.bed_width_mm, self.bed_height_mm)
             else:
-                left, right = orig.x_mm, orig.x_mm + orig.w_mm
-                top, bottom = orig.y_mm, orig.y_mm + orig.h_mm
-                scr_l = "left" in self._drag_mode or self._drag_mode in ("tl", "bl")
-                scr_r = "right" in self._drag_mode or self._drag_mode in ("tr", "br")
-                scr_t = "top" in self._drag_mode or self._drag_mode in ("tl", "tr")
-                scr_b = "bottom" in self._drag_mode or self._drag_mode in ("bl", "br")
-                if self._landscape:
-                    adj_l, adj_r, adj_t, adj_b = scr_b, scr_t, scr_l, scr_r
-                else:
-                    adj_l, adj_r, adj_t, adj_b = scr_l, scr_r, scr_t, scr_b
-                if adj_l:
-                    left = max(0.0, min(right - min_sz, orig.x_mm + dx_mm))
-                if adj_r:
-                    right = min(self.bed_width_mm, max(left + min_sz, orig.x_mm + orig.w_mm + dx_mm))
-                if adj_t:
-                    top = max(0.0, min(bottom - min_sz, orig.y_mm + dy_mm))
-                if adj_b:
-                    bottom = min(self.bed_height_mm, max(top + min_sz, orig.y_mm + orig.h_mm + dy_mm))
-                box.x_mm = round(left, 2)
-                box.w_mm = round(right - left, 2)
-                box.y_mm = round(top, 2)
-                box.h_mm = round(bottom - top, 2)
+                box.x_mm, box.y_mm, box.w_mm, box.h_mm = compute_rotated_resize_box(
+                    orig, self._drag_mode, du_mm, dv_mm, self._landscape,
+                    self.bed_width_mm, self.bed_height_mm, self._MIN_SIZE_MM,
+                )
             self.update()
             return
 
-        _, hover_mode = self._hit_test(pos)
-        cursor_map = {
-            "move": Qt.SizeAllCursor,
-            "left": Qt.SizeHorCursor,
-            "right": Qt.SizeHorCursor,
-            "top": Qt.SizeVerCursor,
-            "bottom": Qt.SizeVerCursor,
-            "tl": Qt.SizeFDiagCursor,
-            "br": Qt.SizeFDiagCursor,
-            "tr": Qt.SizeBDiagCursor,
-            "bl": Qt.SizeBDiagCursor,
-        }
-        self.setCursor(cursor_map.get(hover_mode, Qt.CrossCursor if bed.contains(pos) else Qt.ArrowCursor))
+        hover_idx, hover_mode = self._hit_test(pos)
+        hover_rot = float(self.frames[hover_idx].rotation_deg) if 0 <= hover_idx < len(self.frames) else 0.0
+        self.setCursor(self._cursor_for_mode(hover_mode, hover_rot, bed.contains(pos)))
 
     def mouseReleaseEvent(self, event) -> None:
         if self._drag_mode == "new" and self._new_box_anchor_mm and self._new_box_curr_mm:
@@ -469,7 +530,13 @@ class FlatbedCanvasWidget(QWidget):
         self.update()
 
     def mouseDoubleClickEvent(self, event) -> None:
-        idx, _ = self._hit_test(QPointF(event.pos()))
+        idx, mode = self._hit_test(QPointF(event.pos()))
+        if idx >= 0 and mode == "rotate":
+            self.frames[idx].rotation_deg = 0.0
+            self.select_frame(idx)
+            self.framesChanged.emit()
+            self.update()
+            return
         if idx >= 0:
             self.select_frame(idx)
             self.frameDoubleClicked.emit(idx)

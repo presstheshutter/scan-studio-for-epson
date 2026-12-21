@@ -14,6 +14,7 @@ from PyQt5.QtCore import QThread, pyqtSignal
 from PyQt5.QtWidgets import QWidget
 
 from ..esci2 import resolve_option_unit_optics
+from ..frame_geometry import compute_rotated_aabb_mm, extract_rotated_scan_result
 from ..ir_preview import (
     build_preview_proxy,
     compute_proxy_ir_entry,
@@ -122,19 +123,38 @@ class FlatbedScanWorker(QThread):
                             f"[F{fnum} ({i + 1}/{total})] {lens_hint} {msg}",
                         )
 
-                    res = self.scanner.scan_window(
-                        x_mm=box.x_mm,
-                        y_mm=box.y_mm,
-                        w_mm=box.w_mm,
-                        h_mm=box.h_mm,
-                        dpi=dpi,
-                        bit_depth=16,
-                        include_ir=include_ir,
-                        film_type=film_type,
-                        cancel_event=self.cancel_event,
-                        progress_cb=sub_cb,
-                        option_unit=optics.option_unit,
-                    )
+                    rot_deg = float(getattr(box, "rotation_deg", 0.0) or 0.0)
+                    if abs(rot_deg) < 1e-4:
+                        res = self.scanner.scan_window(
+                            x_mm=box.x_mm,
+                            y_mm=box.y_mm,
+                            w_mm=box.w_mm,
+                            h_mm=box.h_mm,
+                            dpi=dpi,
+                            bit_depth=16,
+                            include_ir=include_ir,
+                            film_type=film_type,
+                            cancel_event=self.cancel_event,
+                            progress_cb=sub_cb,
+                            option_unit=optics.option_unit,
+                        )
+                    else:
+                        area_w_mm, area_h_mm = self.scanner.area_bounds_mm(optics.option_unit)
+                        sx, sy, sw, sh = compute_rotated_aabb_mm(box, area_w_mm, area_h_mm, dpi)
+                        res = self.scanner.scan_window(
+                            x_mm=sx,
+                            y_mm=sy,
+                            w_mm=sw,
+                            h_mm=sh,
+                            dpi=dpi,
+                            bit_depth=16,
+                            include_ir=include_ir,
+                            film_type=film_type,
+                            cancel_event=self.cancel_event,
+                            progress_cb=sub_cb,
+                            option_unit=optics.option_unit,
+                        )
+                        res = extract_rotated_scan_result(res, box)
                     self.frameScanned.emit(box.index, res)
                 self._emit_prog(1.0, f"스캔 완료 {lens_hint}")
                 self.finishedTask.emit(self.action, True, f"{total}개 프레임 스캔 완료 {lens_hint}")
