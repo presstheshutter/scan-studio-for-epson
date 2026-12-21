@@ -440,20 +440,26 @@ class ExportWorker(QThread):
                         save_image(img16, str(p_tif), dpi=res.dpi)
                         saved_paths.append(str(p_tif))
 
-                append_scan_debug_log(
-                    "export_ir_diag",
-                    {
-                        "frame": frame_idx,
-                        "stem": stem,
-                        "dpi": res.dpi,
-                        "film_type": params.film_type,
-                        "rotation_deg": int(params.rotation_deg),
-                        "fine_rotation_deg": float(params.fine_rotation_deg),
-                        "ir_dust_removal": params.ir_dust_removal,
-                        "raw_ir_stats": compute_raw_ir_stats(res.ir),
-                        "ir_diag": ir_diag,
-                    },
-                )
+                lock_cfg = params.locked_calibration if isinstance(params.locked_calibration, dict) else None
+                log_payload: dict[str, Any] = {
+                    "frame": frame_idx,
+                    "stem": stem,
+                    "dpi": res.dpi,
+                    "film_type": params.film_type,
+                    "rotation_deg": int(params.rotation_deg),
+                    "fine_rotation_deg": float(params.fine_rotation_deg),
+                    "color_lock": lock_cfg is not None,
+                    "ir_dust_removal": params.ir_dust_removal,
+                    "raw_ir_stats": compute_raw_ir_stats(res.ir),
+                    "ir_diag": ir_diag,
+                }
+                if lock_cfg is not None:
+                    log_payload["lock_cal"] = {
+                        k: [round(float(v), 4) for v in lock_cfg[k]]
+                        for k in ("base_rgb_norm", "d_low", "d_high")
+                        if k in lock_cfg
+                    }
+                append_scan_debug_log("export_ir_diag", log_payload)
                 if dump_raw_ir:
                     dump_dir = out_dir / "ir_raw_dumps"
                     dumped = save_raw_ir_dump(

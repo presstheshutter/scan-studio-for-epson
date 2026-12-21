@@ -25,6 +25,7 @@ from PyQt5.QtWidgets import (
 )
 
 from ..esci2 import EpsonOpticsInfo
+from ..frame_geometry import extract_overview_frame_crop
 from ..models import FrameBox, ScanResult
 from ..processing import RenderParams, develop_overview_preview, extract_strip_calibration
 from .export_controls import ExportSettingsGroup
@@ -320,28 +321,47 @@ def extract_holder_calibration(
     frames: list[FrameBox],
     film_type: str,
 ) -> tuple[Optional[dict[str, Any]], int]:
-    """Compute holder-wide locked color/exposure calibration from overview or scanned frame crops."""
+    """Compute holder-wide locked color/exposure calibration from pre-trimmed, film-filtered frame crops."""
     crops: list[np.ndarray] = []
     if overview is not None and overview.rgb is not None and overview.rgb.size > 0:
-        h_px, w_px = overview.rgb.shape[:2]
         bw, bh = max(1.0, float(overview.w_mm)), max(1.0, float(overview.h_mm))
         targets = [b for b in frames if b.enabled] or list(frames)
         for b in targets:
-            c0 = max(0, min(w_px - 1, int(round(b.x_mm / bw * w_px))))
-            c1 = max(c0 + 1, min(w_px, int(round((b.x_mm + b.w_mm) / bw * w_px))))
-            r0 = max(0, min(h_px - 1, int(round(b.y_mm / bh * h_px))))
-            r1 = max(r0 + 1, min(h_px, int(round((b.y_mm + b.h_mm) / bh * h_px))))
-            if (r1 - r0) >= 4 and (c1 - c0) >= 4:
-                crops.append(cv2.resize(overview.rgb[r0:r1, c0:c1], (128, 128), interpolation=cv2.INTER_AREA))
+            crop = extract_overview_frame_crop(overview.rgb, b, bw, bh, inner_margin_frac=0.12, out_size=128)
+            if crop is not None:
+                crops.append(crop)
     elif scanned_frames:
         for res in scanned_frames.values():
             if res.rgb is not None and res.rgb.size > 0:
-                crops.append(cv2.resize(res.rgb, (128, 128), interpolation=cv2.INTER_AREA))
+                h_r, w_r = res.rgb.shape[:2]
+                r0, r1 = int(h_r * 0.12), max(int(h_r * 0.12) + 1, int(h_r * 0.88))
+                c0, c1 = int(w_r * 0.12), max(int(w_r * 0.12) + 1, int(w_r * 0.88))
+                crops.append(cv2.resize(res.rgb[r0:r1, c0:c1], (128, 128), interpolation=cv2.INTER_AREA))
 
     if not crops:
         return None, 0
-    composite = np.concatenate(crops, axis=1)
-    return extract_strip_calibration(composite, film_type=film_type), len(crops)
+
+    ft = str(film_type)
+    selected_crops = crops
+    if ft in ("color_negative", "bw_negative"):
+        film_crops: list[np.ndarray] = []
+        c41_crops: list[np.ndarray] = []
+        for crop in crops:
+            rgb3 = np.repeat(crop[..., None], 3, axis=2) if crop.ndim == 2 else crop[..., :3]
+            max_dn = 65535.0 if rgb3.dtype == np.uint16 else 255.0
+            cf = rgb3.astype(np.float32) / np.float32(max_dn)
+            lum = 0.299 * cf[..., 0] + 0.587 * cf[..., 1] + 0.114 * cf[..., 2]
+            in_film = (lum > 0.04) & (lum < 0.85)
+            if float(np.mean(in_film)) >= 0.25:
+                film_crops.append(crop)
+                if ft == "color_negative" and float(np.mean(in_film & (cf[..., 0] > cf[..., 2] * np.float32(1.12)))) >= 0.25:
+                    c41_crops.append(crop)
+        if c41_crops:
+            selected_crops = c41_crops
+        elif film_crops:
+            selected_crops = film_crops
+
+    return extract_strip_calibration(selected_crops, film_type=film_type), len(selected_crops)
 
 
 def format_frame_list_label(box: FrameBox, scanned: bool, params: Optional[RenderParams]) -> str:

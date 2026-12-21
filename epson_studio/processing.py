@@ -1909,49 +1909,68 @@ def apply_unsharp_mask(pos: np.ndarray, amount: float, in_place: bool = False) -
 
 
 def extract_strip_calibration(
-    raw_rgb: np.ndarray,
+    raw_rgb: np.ndarray | list[np.ndarray] | tuple[np.ndarray, ...],
     film_type: str = "color_negative",
     black_clip_pct: float = 0.1,
     white_clip_pct: float = 0.1,
 ) -> dict[str, Any]:
     """Extract roll/strip-wide film base, density bounds, and neutral WB gamma for color/exposure locking."""
-    rgb_src = np.repeat(raw_rgb[..., None], 3, axis=2) if raw_rgb.ndim == 2 else raw_rgb
-    H, W = rgb_src.shape[:2]
-    y0, y1 = int(H * 0.10), max(int(H * 0.10) + 1, int(H * 0.90))
-    x0, x1 = int(W * 0.08), max(int(W * 0.08) + 1, int(W * 0.92))
-    stride = 4 if min(H, W) >= 1000 else 1
-    is_u16 = rgb_src.dtype == np.uint16
-    max_dn = 65535.0 if is_u16 else 255.0
     ft = str(film_type)
+    samples: list[np.ndarray] = []
+
+    if isinstance(raw_rgb, (list, tuple)):
+        for crop in raw_rgb:
+            if crop is None or crop.size == 0:
+                continue
+            rgb_src = np.repeat(crop[..., None], 3, axis=2) if crop.ndim == 2 else crop[..., :3]
+            h_c, w_c = rgb_src.shape[:2]
+            if h_c < 2 or w_c < 2:
+                continue
+            y0, y1 = int(h_c * 0.04), max(int(h_c * 0.04) + 1, int(h_c * 0.96))
+            x0, x1 = int(w_c * 0.04), max(int(w_c * 0.04) + 1, int(w_c * 0.96))
+            stride = 4 if min(h_c, w_c) >= 1000 else 1
+            max_dn = 65535.0 if rgb_src.dtype == np.uint16 else 255.0
+            part = np.clip(rgb_src[y0:y1:stride, x0:x1:stride].astype(np.float32) / np.float32(max_dn), 1e-5, 1.0)
+            samples.append(part.reshape(-1, 3))
+        if not samples:
+            raise ValueError("No valid frame crops provided for strip calibration.")
+        roi_flat = np.concatenate(samples, axis=0)
+    else:
+        rgb_src = np.repeat(raw_rgb[..., None], 3, axis=2) if raw_rgb.ndim == 2 else raw_rgb[..., :3]
+        H, W = rgb_src.shape[:2]
+        y0, y1 = int(H * 0.10), max(int(H * 0.10) + 1, int(H * 0.90))
+        x0, x1 = int(W * 0.08), max(int(W * 0.08) + 1, int(W * 0.92))
+        stride = 4 if min(H, W) >= 1000 else 1
+        max_dn = 65535.0 if rgb_src.dtype == np.uint16 else 255.0
+        roi_s = np.clip(rgb_src[y0:y1:stride, x0:x1:stride].astype(np.float32) / np.float32(max_dn), 1e-5, 1.0)
+        roi_flat = roi_s.reshape(-1, 3)
+
+    roi_lum = 0.299 * roi_flat[:, 0] + 0.587 * roi_flat[:, 1] + 0.114 * roi_flat[:, 2]
+    total_px = int(roi_lum.size)
+    min_valid = max(64, int(total_px * 0.05))
 
     if ft in ("color_negative", "bw_negative"):
-        roi_s = np.clip(rgb_src[y0:y1:stride, x0:x1:stride].astype(np.float32) / np.float32(max_dn), 1e-5, 1.0)
-        roi_lum = 0.299 * roi_s[..., 0] + 0.587 * roi_s[..., 1] + 0.114 * roi_s[..., 2]
-        vm = roi_lum > 0.015
-        has_valid = np.count_nonzero(vm) > max(64, int(roi_lum.size * 0.05))
-        roi_valid = roi_s[vm] if has_valid else roi_s.reshape(-1, 3)
-        base_rgb_norm = np.maximum(np.percentile(roi_valid, 99.6, axis=0), 0.03).astype(np.float32)
+        vm_strict = (roi_lum > 0.035) & (roi_lum < 0.88)
+        vm_c41 = vm_strict & (roi_flat[:, 0] > roi_flat[:, 2] * np.float32(1.12))
+        if ft == "color_negative" and int(np.count_nonzero(vm_c41)) >= min_valid:
+            roi_valid = roi_flat[vm_c41]
+        elif int(np.count_nonzero(vm_strict)) >= min_valid:
+            roi_valid = roi_flat[vm_strict]
+        else:
+            vm_loose = roi_lum > 0.015
+            roi_valid = roi_flat[vm_loose] if int(np.count_nonzero(vm_loose)) >= min_valid else roi_flat
 
-        n_lut = 65536 if is_u16 else 256
-        dn_grid = np.arange(n_lut, dtype=np.float32)
-        roi_raw = rgb_src[y0:y1:stride, x0:x1:stride]
-        roi_d_full = np.empty(roi_raw.shape, dtype=np.float32)
-        for ch in range(3):
-            lut_ch = (-np.log10(np.clip((dn_grid / np.float32(max_dn)) / base_rgb_norm[ch], 1e-4, 1.0))).astype(
-                np.float32
-            )
-            roi_d_full[..., ch] = lut_ch[roi_raw[..., ch]]
+        base_rgb_norm = np.maximum(np.percentile(roi_valid, 99.6, axis=0), 0.03).astype(np.float32)
+        roi_d_full = (-np.log10(np.clip(roi_valid / base_rgb_norm[None, :], 1e-4, 1.0))).astype(np.float32)
         d_mean = roi_d_full.mean(axis=-1)
         d_max = roi_d_full.max(axis=-1)
-        non_gap = vm & ~((d_mean < np.float32(0.045)) & (d_max < np.float32(0.075)))
-        has_non_gap = np.count_nonzero(non_gap) > max(64, int(roi_lum.size * 0.15))
-        roi_d = (
-            roi_d_full[non_gap]
-            if has_non_gap
-            else (roi_d_full[vm] if has_valid else roi_d_full.reshape(-1, 3))
-        )
+        non_gap = ~((d_mean < np.float32(0.045)) & (d_max < np.float32(0.075)))
+        has_non_gap = int(np.count_nonzero(non_gap)) > max(64, int(len(roi_valid) * 0.15))
+        roi_d = roi_d_full[non_gap] if has_non_gap else roi_d_full
+
         lo_pct = max(float(black_clip_pct), 0.5) if has_non_gap else float(black_clip_pct)
-        pcts = np.percentile(roi_d, [lo_pct, 100.0 - float(white_clip_pct)], axis=0).astype(np.float32)
+        hi_pct = 100.0 - max(float(white_clip_pct), 0.5)
+        pcts = np.percentile(roi_d, [lo_pct, hi_pct], axis=0).astype(np.float32)
         d_low, d_high = pcts[0], pcts[1]
         span = np.maximum(d_high - d_low, np.float32(0.14)).astype(np.float32)
 
@@ -1975,11 +1994,8 @@ def extract_strip_calibration(
             "gamma_blend": [float(x) for x in gamma_blend],
         }
 
-    roi = np.clip(rgb_src[y0:y1:stride, x0:x1:stride].astype(np.float32) / np.float32(max_dn), 1e-5, 1.0)
-    roi_lum = 0.299 * roi[..., 0] + 0.587 * roi[..., 1] + 0.114 * roi[..., 2]
     vm = roi_lum > 0.015
-    has_valid = np.count_nonzero(vm) > max(64, int(roi_lum.size * 0.05))
-    roi_valid = roi[vm] if has_valid else roi.reshape(-1, 3)
+    roi_valid = roi_flat[vm] if int(np.count_nonzero(vm)) >= min_valid else roi_flat
     pcts = np.percentile(roi_valid, [float(black_clip_pct), 100.0 - float(white_clip_pct)])
     return {
         "film_type": ft,

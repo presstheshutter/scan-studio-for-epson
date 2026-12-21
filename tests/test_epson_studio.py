@@ -2373,6 +2373,93 @@ class TestEpsonStudioGui(unittest.TestCase):
             panel.stop_worker()
             QCoreApplication.processEvents()
 
+    def test_holder_color_lock_excludes_borders_empty_slots_and_rotated_frames(self) -> None:
+        from epson_studio.frame_geometry import extract_overview_frame_crop
+        from epson_studio.gui.scan_controls_panel import extract_holder_calibration
+        from epson_studio.models import ScanResult
+        from epson_studio.processing import develop_film_frame, extract_strip_calibration
+
+        # Build 16-bit synthetic C-41 overview (150 DPI approx 880x1453 for 149x246 mm)
+        bed_w_mm, bed_h_mm = 149.0, 246.0
+        oh, ow = 738, 447
+        ov_rgb = np.full((oh, ow, 3), 1200, dtype=np.uint16)  # dark holder border (lum ~ 0.018 > 0.015!)
+
+        def _paint_mm_rect(arr, x0, y0, w, h, rgb_val):
+            c0 = max(0, int(round(x0 / bed_w_mm * ow)))
+            c1 = min(ow, int(round((x0 + w) / bed_w_mm * ow)))
+            r0 = max(0, int(round(y0 / bed_h_mm * oh)))
+            r1 = min(oh, int(round((y0 + h) / bed_h_mm * oh)))
+            arr[r0:r1, c0:c1] = rgb_val
+
+        # Frame 1: real C-41 frame with thick black holder border inside box (border ~ 8% each side)
+        b1 = FrameBox(1, 20.0, 20.0, 56.0, 56.0, True, 0.0)
+        grad_y = np.linspace(0.22, 0.92, 120, dtype=np.float32)[:, None]
+        grad_x = np.linspace(0.85, 0.40, 120, dtype=np.float32)[None, :]
+        base_c41 = np.array([0.66, 0.40, 0.29], dtype=np.float32)
+        tone = np.clip(grad_y * 0.75 + grad_x * 0.25, 0.18, 1.0)
+        c1_in, c1_out = (20.0 + 4.5, 20.0 + 4.5), (56.0 - 9.0, 56.0 - 9.0)
+        r0 = int(round(c1_in[1] / bed_h_mm * oh))
+        r1 = int(round((c1_in[1] + c1_out[1]) / bed_h_mm * oh))
+        c0 = int(round(c1_in[0] / bed_w_mm * ow))
+        c1 = int(round((c1_in[0] + c1_out[0]) / bed_w_mm * ow))
+        patch = cv2.resize(tone, (c1 - c0, r1 - r0), interpolation=cv2.INTER_LINEAR)
+        film_u16 = np.clip(patch[..., None] * base_c41[None, None, :] * 65535.0, 0, 65535).astype(np.uint16)
+        ov_rgb[r0:r1, c0:c1] = film_u16
+
+        # Frame 2: rotated C-41 frame (15 deg) sitting inside dark holder plastic
+        b2 = FrameBox(2, 20.0, 100.0, 56.0, 56.0, True, 15.0)
+        cx_px = (20.0 + 28.0) / bed_w_mm * ow
+        cy_px = (100.0 + 28.0) / bed_h_mm * oh
+        rad = np.deg2rad(15.0)
+        hw_p = 23.0 / bed_w_mm * ow
+        hh_p = 23.0 / bed_h_mm * oh
+        pts = np.array([
+            [cx_px + lx * np.cos(rad) - ly * np.sin(rad), cy_px + lx * np.sin(rad) + ly * np.cos(rad)]
+            for lx, ly in ((-hw_p, -hh_p), (hw_p, -hh_p), (hw_p, hh_p), (-hw_p, hh_p))
+        ], dtype=np.int32)
+        cv2.fillConvexPoly(ov_rgb, pts, (int(0.60 * 65535), int(0.36 * 65535), int(0.26 * 65535)))
+
+        # Frame 3: unloaded black holder slot
+        b3 = FrameBox(3, 82.0, 20.0, 56.0, 56.0, True, 0.0)
+        # Frame 4: unloaded bare TPU backlight glass slot (lum ~ 0.99)
+        b4 = FrameBox(4, 82.0, 100.0, 56.0, 56.0, True, 0.0)
+        _paint_mm_rect(ov_rgb, 82.0, 100.0, 56.0, 56.0, (65000, 65000, 65000))
+
+        # Verify rotated overview crop excludes dark holder corners
+        rot_crop = extract_overview_frame_crop(ov_rgb, b2, bed_w_mm, bed_h_mm, inner_margin_frac=0.12, out_size=64)
+        self.assertIsNotNone(rot_crop)
+        assert rot_crop is not None
+        self.assertGreater(float(rot_crop[..., 0].min()) / 65535.0, 0.50)
+
+        ov = ScanResult(ov_rgb, None, 150, 16, ow, oh, 0.0, 0.0, bed_w_mm, bed_h_mm)
+        cal, used_cnt = extract_holder_calibration(ov, {}, [b1, b2, b3, b4], "color_negative")
+        self.assertIsNotNone(cal)
+        assert cal is not None
+        self.assertEqual(used_cnt, 2)  # excludes unloaded black & bare glass slots
+        self.assertLess(cal["base_rgb_norm"][0], 0.75)
+        self.assertLess(cal["base_rgb_norm"][2], 0.40)  # not pulled toward bare glass B=1.0
+        self.assertLess(max(cal["d_high"]), 1.30)       # not inflated by black holder borders
+
+        # Compare locked develop on bordered frame vs unlocked develop on clean border-free film interior
+        full_frame = np.full((300, 300, 3), 1200, dtype=np.uint16)
+        full_inner = cv2.resize(film_u16, (260, 260), interpolation=cv2.INTER_LINEAR)
+        full_frame[20:280, 20:280] = full_inner
+        res_locked = develop_film_frame(full_frame, RenderParams(film_type="color_negative", locked_calibration=cal))
+        res_clean_unlock = develop_film_frame(full_inner, RenderParams(film_type="color_negative", locked_calibration=None))
+        mid_locked = float(np.median(res_locked[60:240, 60:240]))
+        mid_clean_unlock = float(np.median(res_clean_unlock[40:220, 40:220]))
+        self.assertLess(abs(mid_locked - mid_clean_unlock), 25.0)
+        self.assertGreater(mid_locked, 80.0)
+
+        # Backwards compatibility: single ndarray extract_strip_calibration for negative & positive
+        cal_neg_single = extract_strip_calibration(full_frame, film_type="color_negative")
+        self.assertIn("base_rgb_norm", cal_neg_single)
+        self.assertLess(max(cal_neg_single["d_high"]), 1.30)
+        pos_img = np.full((64, 64, 3), 30000, dtype=np.uint16)
+        cal_pos_single = extract_strip_calibration(pos_img, film_type="positive")
+        self.assertIn("pos_lo", cal_pos_single)
+        self.assertIn("pos_hi", cal_pos_single)
+
 
 if __name__ == "__main__":
     unittest.main()

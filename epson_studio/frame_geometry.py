@@ -418,3 +418,66 @@ def compute_rotated_resize_box(
         round(new_w, 2),
         round(new_h, 2),
     )
+
+
+def extract_overview_frame_crop(
+    overview_rgb: np.ndarray,
+    box: FrameBox,
+    bed_w_mm: float,
+    bed_h_mm: float,
+    *,
+    inner_margin_frac: float = 0.12,
+    out_size: int = 128,
+) -> Optional[np.ndarray]:
+    """Extract a pre-trimmed, optionally un-rotated interior crop of a FrameBox from an overview image."""
+    if overview_rgb is None or overview_rgb.size == 0 or overview_rgb.ndim < 2:
+        return None
+    h_px, w_px = overview_rgb.shape[:2]
+    bw = max(1.0, float(bed_w_mm))
+    bh = max(1.0, float(bed_h_mm))
+    m_frac = max(0.0, min(0.35, float(inner_margin_frac)))
+    target_sz = max(16, int(out_size))
+
+    rot = float(getattr(box, "rotation_deg", 0.0) or 0.0)
+    if abs(rot) >= 0.05:
+        cx_mm, cy_mm = frame_center_mm(box)
+        inner_w_mm = max(0.0, float(box.w_mm) * (1.0 - 2.0 * m_frac))
+        inner_h_mm = max(0.0, float(box.h_mm) * (1.0 - 2.0 * m_frac))
+        dst_w = int(round(inner_w_mm / bw * w_px))
+        dst_h = int(round(inner_h_mm / bh * h_px))
+        if dst_w < 4 or dst_h < 4:
+            return None
+        px = cx_mm / bw * w_px - 0.5
+        py = cy_mm / bh * h_px - 0.5
+        mat = cv2.getRotationMatrix2D((px, py), rot, 1.0)
+        mat[0, 2] += (dst_w - 1) * 0.5 - px
+        mat[1, 2] += (dst_h - 1) * 0.5 - py
+        src = np.ascontiguousarray(overview_rgb)
+        if src.dtype == np.uint16:
+            warped = cv2.warpAffine(
+                src.astype(np.float32),
+                mat,
+                (dst_w, dst_h),
+                flags=cv2.INTER_LINEAR,
+                borderMode=cv2.BORDER_REPLICATE,
+            )
+            crop = np.clip(np.rint(warped), 0.0, 65535.0).astype(np.uint16)
+        else:
+            crop = cv2.warpAffine(
+                src,
+                mat,
+                (dst_w, dst_h),
+                flags=cv2.INTER_LINEAR,
+                borderMode=cv2.BORDER_REPLICATE,
+            )
+        return cv2.resize(crop, (target_sz, target_sz), interpolation=cv2.INTER_AREA)
+
+    mx = float(box.w_mm) * m_frac
+    my = float(box.h_mm) * m_frac
+    c0 = max(0, min(w_px - 1, int(round((float(box.x_mm) + mx) / bw * w_px))))
+    c1 = max(c0 + 1, min(w_px, int(round((float(box.x_mm) + float(box.w_mm) - mx) / bw * w_px))))
+    r0 = max(0, min(h_px - 1, int(round((float(box.y_mm) + my) / bh * h_px))))
+    r1 = max(r0 + 1, min(h_px, int(round((float(box.y_mm) + float(box.h_mm) - my) / bh * h_px))))
+    if (r1 - r0) < 4 or (c1 - c0) < 4:
+        return None
+    return cv2.resize(overview_rgb[r0:r1, c0:c1], (target_sz, target_sz), interpolation=cv2.INTER_AREA)
