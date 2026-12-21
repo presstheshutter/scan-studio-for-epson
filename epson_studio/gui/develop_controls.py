@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Callable
 
-from PyQt5.QtCore import Qt
+from PyQt5.QtCore import Qt, pyqtSignal
 from PyQt5.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -23,6 +23,30 @@ from .theme import MONO_FONT
 CONTRAST_UI_MIN = -80    # internal RenderParams.contrast = 1.80 (lower contrast)
 CONTRAST_UI_MAX = 50     # internal RenderParams.contrast = 0.50 (higher contrast)
 CONTRAST_UI_DEFAULT = 0  # internal RenderParams.contrast = 1.00 (neutral)
+
+
+class ResettableSlider(QSlider):
+    """Horizontal/vertical QSlider that resets to its default value on left double-click."""
+
+    resetTriggered = pyqtSignal()
+
+    def __init__(self, orientation: Qt.Orientation, default_value: int = 0, parent=None) -> None:
+        super().__init__(orientation, parent)
+        self._default_value = int(default_value)
+        self.setToolTip("더블클릭: 기본값으로 초기화")
+
+    def default_value(self) -> int:
+        return self._default_value
+
+    def mouseDoubleClickEvent(self, event) -> None:
+        if event.button() == Qt.LeftButton:
+            self.setSliderDown(False)
+            target = max(self.minimum(), min(self.maximum(), self._default_value))
+            self.setValue(target)
+            self.resetTriggered.emit()
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
 
 
 def contrast_slider_to_param(slider_val: int) -> float:
@@ -64,9 +88,10 @@ def build_orient_group(
 
     row_fine = QHBoxLayout()
     row_fine.setSpacing(4)
-    sld_fine = QSlider(Qt.Horizontal)
+    sld_fine = ResettableSlider(Qt.Horizontal, default_value=0)
     sld_fine.setRange(-150, 150)
     sld_fine.valueChanged.connect(on_fine_slider)
+    sld_fine.resetTriggered.connect(on_fine_reset)
     spin_fine = QDoubleSpinBox()
     spin_fine.setRange(-15.0, 15.0)
     spin_fine.setSingleStep(0.1)
@@ -115,7 +140,7 @@ def build_develop_group(
     def _make_slider(
         lo: int, hi: int, val: int, formatter: Callable[[int], str]
     ) -> tuple[QSlider, QLabel, QHBoxLayout]:
-        s = QSlider(Qt.Horizontal)
+        s = ResettableSlider(Qt.Horizontal, default_value=val)
         s.setRange(lo, hi)
         s.setValue(val)
         lbl_val = QLabel(formatter(val))
@@ -129,7 +154,12 @@ def build_develop_group(
             lbl_val.setText(formatter(v))
             on_edited_debounced()
 
+        def _on_reset() -> None:
+            lbl_val.setText(formatter(s.value()))
+            on_edited_immediate()
+
         s.valueChanged.connect(_on_val)
+        s.resetTriggered.connect(_on_reset)
         row = QHBoxLayout()
         row.setContentsMargins(0, 0, 0, 0)
         row.setSpacing(6)

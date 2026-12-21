@@ -2299,6 +2299,80 @@ class TestEpsonStudioGui(unittest.TestCase):
                 win.close()
                 QCoreApplication.processEvents()
 
+    def test_develop_slider_double_click_reset(self) -> None:
+        from PyQt5.QtCore import QPointF
+        from PyQt5.QtGui import QMouseEvent
+        from epson_studio.gui.develop_panel import DevelopPanel
+        from epson_studio.models import ScanResult
+
+        def _dbl(widget, button=Qt.LeftButton) -> QMouseEvent:
+            pt = QPointF(widget.width() * 0.5, widget.height() * 0.5)
+            return QMouseEvent(QEvent.MouseButtonDblClick, pt, button, button, Qt.NoModifier)
+
+        panel = DevelopPanel()
+        try:
+            rgb = np.full((32, 32, 3), 32000, dtype=np.uint16)
+            res = ScanResult(rgb, None, 300, 16, 32, 32, 0.0, 0.0, 24.0, 24.0)
+            panel.set_frame_result(1, res)
+            QCoreApplication.processEvents()
+
+            specs = [
+                (panel._sld_exp, panel._lbl_exp, 125, 0, "+0.00", lambda p: p.exposure_ev, 0.0),
+                (panel._sld_con, panel._lbl_con, 30, 0, "0", lambda p: p.contrast, 1.0),
+                (panel._sld_temp, panel._lbl_temp, 25, 0, "0", lambda p: p.temperature, 0.0),
+                (panel._sld_tint, panel._lbl_tint, -20, 0, "0", lambda p: p.tint, 0.0),
+                (panel._sld_sat, panel._lbl_sat, 165, 100, "1.00", lambda p: p.saturation, 1.0),
+                (panel._sld_sharp, panel._lbl_sharp, 85, 0, "0.00", lambda p: p.sharpness, 0.0),
+                (panel._sld_ir, panel._lbl_ir, 90, 55, "0.55", lambda p: p.ir_sensitivity, 0.55),
+            ]
+
+            # Right double-click must NOT reset slider
+            panel._sld_exp.setValue(125)
+            panel._sld_exp.mouseDoubleClickEvent(_dbl(panel._sld_exp, Qt.RightButton))
+            self.assertEqual(panel._sld_exp.value(), 125)
+
+            for sld, lbl, non_def, def_val, def_txt, getter, param_def in specs:
+                sibling = panel._sld_temp if sld is not panel._sld_temp else panel._sld_exp
+                sibling.setValue(33)
+                sld.setValue(non_def)
+                QCoreApplication.processEvents()
+                gen_before = panel._preview_gen
+
+                sld.mouseDoubleClickEvent(_dbl(sld, Qt.LeftButton))
+                self.assertEqual(sld.value(), def_val)
+                self.assertEqual(lbl.text(), def_txt)
+                self.assertAlmostEqual(float(getter(panel.get_params(1))), param_def, places=2)
+                self.assertGreater(panel._preview_gen, gen_before)
+                self.assertEqual(sibling.value(), 33)
+
+            # Fine rotation slider double-click reset
+            panel._sld_fine.setValue(45)
+            panel._sld_exp.setValue(50)
+            gen_before = panel._preview_gen
+            panel._sld_fine.mouseDoubleClickEvent(_dbl(panel._sld_fine, Qt.LeftButton))
+            self.assertEqual(panel._sld_fine.value(), 0)
+            self.assertAlmostEqual(panel._spin_fine.value(), 0.0, places=1)
+            self.assertAlmostEqual(panel.get_params(1).fine_rotation_deg, 0.0, places=1)
+            self.assertGreater(panel._preview_gen, gen_before)
+            self.assertEqual(panel._sld_exp.value(), 50)
+
+            # '보정값 초기화' button still resets all controls together
+            panel._sld_exp.setValue(75)
+            panel._sld_con.setValue(20)
+            panel._sld_sat.setValue(140)
+            panel._sld_ir.setValue(80)
+            panel._reset_current()
+            self.assertEqual(panel._sld_exp.value(), 0)
+            self.assertEqual(panel._sld_con.value(), 0)
+            self.assertEqual(panel._sld_sat.value(), 100)
+            self.assertEqual(panel._sld_ir.value(), 55)
+            self.assertEqual(panel._lbl_exp.text(), "+0.00")
+            self.assertEqual(panel._lbl_sat.text(), "1.00")
+            self.assertEqual(panel._lbl_ir.text(), "0.55")
+        finally:
+            panel.stop_worker()
+            QCoreApplication.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main()
