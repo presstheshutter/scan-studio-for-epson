@@ -13,6 +13,143 @@ from .esci2 import mm_to_epson_px
 from .models import FrameBox, ScanResult
 
 
+class ScanCoordinateError(ValueError):
+    """Raised when a requested scan window or rotated frame AABB violates hardware bounds."""
+
+
+def validate_scan_window_mm(
+    x_mm: float,
+    y_mm: float,
+    w_mm: float,
+    h_mm: float,
+    area_w_mm: float,
+    area_h_mm: float,
+    *,
+    option_unit: str = "tpu",
+    edge_tol_mm: float = 0.05,
+) -> tuple[float, float, float, float]:
+    """Validate an axis-aligned scan window (x, y, w, h) against physical unit bounds."""
+    vals = (float(x_mm), float(y_mm), float(w_mm), float(h_mm), float(area_w_mm), float(area_h_mm))
+    if not all(math.isfinite(v) for v in vals):
+        raise ScanCoordinateError(
+            f"비정상 좌표값(NaN/Inf): unit={option_unit}, req=({x_mm}, {y_mm}, {w_mm}, {h_mm}), "
+            f"bounds=({area_w_mm}, {area_h_mm})"
+        )
+    x, y, w, h, aw, ah = vals
+    if x == 0.0:
+        x = 0.0
+    if y == 0.0:
+        y = 0.0
+    tol = max(0.0, float(edge_tol_mm))
+    if x < -tol or y < -tol or w <= 0.0 or h <= 0.0:
+        raise ScanCoordinateError(
+            f"스캔 좌표 범위 오류: unit={option_unit}, req=({x:.2f}, {y:.2f}, {w:.2f}, {h:.2f}) mm "
+            f"(조건: x>=0, y>=0, w>0, h>0, bounds={aw:.2f}×{ah:.2f} mm)"
+        )
+    if x + w > aw + tol or y + h > ah + tol:
+        raise ScanCoordinateError(
+            f"스캔 영역이 {option_unit.upper()} 물리 경계를 벗어남: "
+            f"req=({x:.2f}, {y:.2f}, {w:.2f}, {h:.2f}) mm, "
+            f"end=({x + w:.2f}, {y + h:.2f}) mm > bounds={aw:.2f}×{ah:.2f} mm"
+        )
+    bx = max(0.0, x)
+    by = max(0.0, y)
+    bw = min(w, max(0.0, aw - bx))
+    bh = min(h, max(0.0, ah - by))
+    if bw <= 0.0 or bh <= 0.0:
+        raise ScanCoordinateError(
+            f"스캔 영역 유효 크기 부족: unit={option_unit}, req=({x:.2f}, {y:.2f}, {w:.2f}, {h:.2f}) mm, "
+            f"bounds={aw:.2f}×{ah:.2f} mm"
+        )
+    return (bx, by, bw, bh)
+
+
+def validate_rotated_frame_scan_window(
+    box: FrameBox,
+    area_w_mm: float,
+    area_h_mm: float,
+    dpi: int,
+    *,
+    option_unit: str = "tpu",
+    margin_mm: Optional[float] = None,
+    max_aabb_ratio: float = 2.0,
+    edge_tol_mm: float = 0.05,
+) -> tuple[float, float, float, float]:
+    """Validate a FrameBox (and its rotated AABB when rotation_deg != 0) before sending FS W."""
+    vals = (float(box.x_mm), float(box.y_mm), float(box.w_mm), float(box.h_mm), float(area_w_mm), float(area_h_mm))
+    if not all(math.isfinite(v) for v in vals) or box.w_mm <= 0.0 or box.h_mm <= 0.0:
+        raise ScanCoordinateError(
+            f"F{box.index} 비정상 프레임 크기/좌표: "
+            f"({box.x_mm}, {box.y_mm}, {box.w_mm}, {box.h_mm}), unit={option_unit}, "
+            f"bounds=({area_w_mm}, {area_h_mm})"
+        )
+
+    rot = float(getattr(box, "rotation_deg", 0.0) or 0.0)
+    if abs(rot) < 1e-4:
+        return validate_scan_window_mm(
+            box.x_mm,
+            box.y_mm,
+            box.w_mm,
+            box.h_mm,
+            area_w_mm,
+            area_h_mm,
+            option_unit=option_unit,
+            edge_tol_mm=edge_tol_mm,
+        )
+
+    tol = max(0.0, float(edge_tol_mm))
+    corners = frame_corners_mm(box)
+    bad_corners = [
+        (round(cx_k, 2), round(cy_k, 2))
+        for cx_k, cy_k in corners
+        if cx_k < -tol or cy_k < -tol or cx_k > area_w_mm + tol or cy_k > area_h_mm + tol
+    ]
+    if bad_corners:
+        raise ScanCoordinateError(
+            f"F{box.index} 회전 프레임(∠{rot:+.1f}°)이 {option_unit.upper()} 경계를 벗어나 잘림: "
+            f"이탈 꼭짓점={bad_corners}, bounds={area_w_mm:.2f}×{area_h_mm:.2f} mm"
+        )
+
+    ax, ay, aw, ah = compute_rotated_aabb_mm(box, area_w_mm, area_h_mm, dpi, margin_mm=margin_mm)
+    rad = math.radians(rot)
+    abs_cos = abs(math.cos(rad))
+    abs_sin = abs(math.sin(rad))
+    tight_w = float(box.w_mm) * abs_cos + float(box.h_mm) * abs_sin
+    tight_h = float(box.w_mm) * abs_sin + float(box.h_mm) * abs_cos
+    if aw < tight_w - tol or ah < tight_h - tol:
+        raise ScanCoordinateError(
+            f"F{box.index} 회전 AABB 클램핑 잘림 감지(∠{rot:+.1f}°): "
+            f"AABB={aw:.2f}×{ah:.2f} mm < 필요={tight_w:.2f}×{tight_h:.2f} mm, "
+            f"bounds={area_w_mm:.2f}×{area_h_mm:.2f} mm"
+        )
+
+    orig_area = float(box.w_mm) * float(box.h_mm)
+    aabb_area = aw * ah
+    max_orig_side = max(float(box.w_mm), float(box.h_mm))
+    ratio_limit = float(max_aabb_ratio)
+    if (
+        aabb_area > orig_area * ratio_limit
+        or aw > max_orig_side * ratio_limit
+        or ah > max_orig_side * ratio_limit
+    ):
+        raise ScanCoordinateError(
+            f"F{box.index} 회전 AABB 비정상 확대(∠{rot:+.1f}°): "
+            f"원본={box.w_mm:.2f}×{box.h_mm:.2f} mm, AABB={aw:.2f}×{ah:.2f} mm "
+            f"(면적비={aabb_area / max(1e-6, orig_area):.2f}x > 한도 {ratio_limit:.2f}x)"
+        )
+
+    return validate_scan_window_mm(
+        ax,
+        ay,
+        aw,
+        ah,
+        area_w_mm,
+        area_h_mm,
+        option_unit=option_unit,
+        edge_tol_mm=edge_tol_mm,
+    )
+
+
 def normalize_angle_deg(deg: float) -> float:
     """Normalize an angle into (-180.0, 180.0], converting -0.0 to 0.0."""
     val = (float(deg) + 180.0) % 360.0 - 180.0

@@ -33,6 +33,7 @@ from .esci2 import (
     unpack_epson_16bit_ir,
     unpack_epson_16bit_rgb,
 )
+from .frame_geometry import ScanCoordinateError, validate_scan_window_mm
 from .models import EpsonDiagnostic, ScanResult
 from .processing import append_scan_debug_log, compute_raw_ir_stats
 from .transport import (
@@ -167,6 +168,21 @@ class EpsonScannerBase:
 
 class EpsonScanner(EpsonScannerBase):
     """Real Epson Perfection V700/V750/V800/V850 ESC/I-2 scanner controller."""
+
+    IR_MODE_PRE_UNLOCK_DELAY_S: float = 0.5
+    IR_MODE_POST_UNLOCK_DELAY_S: float = 0.5
+    IR_STATUS_146_RETRY_DELAY_S: float = 0.75
+
+    @staticmethod
+    def _settle_delay(seconds: float, cancel_event: Optional[threading.Event] = None) -> None:
+        dur = float(seconds)
+        if dur <= 0.0:
+            return
+        if cancel_event is not None:
+            if cancel_event.wait(dur):
+                raise InterruptedError("사용자 요청으로 Epson 스캔이 중단되었습니다.")
+        else:
+            time.sleep(dur)
 
     def __init__(self, transport: Optional[EpsonTransport] = None) -> None:
         super().__init__(profile=EPSON_PROFILES["V700"])
@@ -691,7 +707,9 @@ class EpsonScanner(EpsonScannerBase):
 
             try:
                 if color_mode == "ir":
+                    self._settle_delay(self.IR_MODE_PRE_UNLOCK_DELAY_S, cancel_event)
                     self.enable_infrared()
+                    self._settle_delay(self.IR_MODE_POST_UNLOCK_DELAY_S, cancel_event)
 
                 self.transport.write(CMD_FS_SET_PARAMS)
                 ack = self.transport.read(1, exact=True)
@@ -774,8 +792,25 @@ class EpsonScanner(EpsonScannerBase):
                     if attempt >= 3:
                         raise EpsonTransportError(f"Epson 램프 예열 재시도 초과(status=0x{hdr.status:02x}): {label}")
                     self.wait_until_warm(cancel_event=cancel_event, progress_cb=progress_cb)
+                    if color_mode == "ir" and hdr.status == 146:
+                        self._settle_delay(self.IR_STATUS_146_RETRY_DELAY_S, cancel_event)
                     attempt += 1
                     continue
+                if color_mode == "ir" and hdr.status == 146 and not st.fatal_error:
+                    append_scan_debug_log(
+                        "epson_fsg_ir_status146_retry",
+                        {
+                            "label": label,
+                            "attempt": attempt,
+                            "status": hdr.status,
+                            "hex": hdr_raw.hex(" "),
+                            "fs_f": st.raw.hex(" "),
+                        },
+                    )
+                    if attempt < 3:
+                        self._settle_delay(self.IR_STATUS_146_RETRY_DELAY_S, cancel_event)
+                        attempt += 1
+                        continue
                 raise EpsonTransportError(
                     f"ESC/I-2 스캔 시작 오류(FS G status=0x{hdr.status:02x}, FS F={st.raw.hex(' ')}): {label}"
                 )
@@ -1002,10 +1037,33 @@ class EpsonScanner(EpsonScannerBase):
         optics = resolve_option_unit_optics(str(kwargs.get("option_unit", "tpu")))
         area_w_mm, area_h_mm = self.area_bounds_mm(optics.option_unit)
 
-        bx = max(0.0, min(area_w_mm - 1.0, float(x_mm)))
-        by = max(0.0, min(area_h_mm - 1.0, float(y_mm)))
-        bw = max(1.0, min(area_w_mm - bx, float(w_mm)))
-        bh = max(1.0, min(area_h_mm - by, float(h_mm)))
+        try:
+            bx, by, bw, bh = validate_scan_window_mm(
+                x_mm,
+                y_mm,
+                w_mm,
+                h_mm,
+                area_w_mm,
+                area_h_mm,
+                option_unit=optics.option_unit,
+            )
+        except ScanCoordinateError as exc:
+            append_scan_debug_log(
+                "epson_scan_coord_interlock",
+                {
+                    "stage": "scanner.scan_window",
+                    "option_unit": optics.option_unit,
+                    "area_w_mm": area_w_mm,
+                    "area_h_mm": area_h_mm,
+                    "x_mm": x_mm,
+                    "y_mm": y_mm,
+                    "w_mm": w_mm,
+                    "h_mm": h_mm,
+                    "dpi": dpi,
+                    "error": str(exc),
+                },
+            )
+            raise
         use_dpi = max(100, int(dpi))
 
         x_px = mm_to_epson_px(bx, use_dpi)
@@ -1035,6 +1093,7 @@ class EpsonScanner(EpsonScannerBase):
 
         ir: Optional[np.ndarray] = None
         if run_ir:
+            self._settle_delay(self.IR_MODE_PRE_UNLOCK_DELAY_S, cancel_event)
             req_ir_dpi = kwargs.get("ir_dpi")
             ir_dpi = max(100, int(req_ir_dpi)) if req_ir_dpi is not None else (1200 if use_dpi >= 2400 else use_dpi)
             if ir_dpi != use_dpi:

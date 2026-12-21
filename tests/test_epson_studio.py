@@ -1036,6 +1036,209 @@ class TestEpsonStudioCore(unittest.TestCase):
             self.assertLess(int(out.rgb[exp_sy, exp_sx, 0]), 15000)
             self.assertLess(int(out.ir[exp_sy, exp_sx]), 20000)
 
+    def test_scan_window_coordinate_interlock(self) -> None:
+        from epson_studio.frame_geometry import (
+            ScanCoordinateError,
+            validate_rotated_frame_scan_window,
+            validate_scan_window_mm,
+        )
+        from epson_studio.gui.workers import FlatbedScanWorker
+
+        # 1. validate_scan_window_mm unit checks
+        self.assertEqual(
+            validate_scan_window_mm(10.0, 20.0, 24.0, 36.0, 149.0, 246.0, option_unit="tpu"),
+            (10.0, 20.0, 24.0, 36.0),
+        )
+        for bad in (
+            (-1.0, 10.0, 24.0, 36.0),
+            (10.0, -0.5, 24.0, 36.0),
+            (10.0, 10.0, 0.0, 36.0),
+            (10.0, 10.0, 24.0, -5.0),
+            (130.0, 10.0, 24.0, 36.0),
+            (10.0, 220.0, 24.0, 36.0),
+            (float("nan"), 10.0, 24.0, 36.0),
+        ):
+            with self.assertRaises(ScanCoordinateError):
+                validate_scan_window_mm(*bad, 149.0, 246.0, option_unit="tpu")
+
+        # 2. EpsonScanner.scan_window blocks invalid coordinates before ANY transport write / FS W
+        class _WriteSpyTransport(EpsonTransport):
+            def __init__(self) -> None:
+                super().__init__()
+                self._open = False
+                self.writes: list[bytes] = []
+
+            @property
+            def is_open(self) -> bool:
+                return self._open
+
+            def open(self) -> EpsonDeviceSummary:
+                self._open = True
+                self.summary = EpsonDeviceSummary(device_path="mock://v700", model_name="GT-X900", product_code="V700")
+                return self.summary
+
+            def close(self) -> None:
+                self._open = False
+
+            def write(self, data: bytes) -> int:
+                self.writes.append(bytes(data))
+                return len(data)
+
+            def read(self, size: int, exact: bool = False) -> bytes:
+                return b""
+
+        tr = _WriteSpyTransport()
+        sc = EpsonScanner(tr)
+        sc.open()
+        sc.query_identity = lambda: None  # type: ignore[method-assign]
+        for bad_unit, bx, by, bw, bh in (
+            ("tpu", -2.0, 10.0, 24.0, 36.0),
+            ("tpu", 140.0, 10.0, 24.0, 36.0),
+            ("tpu2", 190.0, 10.0, 24.0, 36.0),
+            ("flatbed", 10.0, 290.0, 24.0, 20.0),
+        ):
+            with self.assertRaises(ScanCoordinateError):
+                sc.scan_window(bx, by, bw, bh, dpi=300, include_ir=False, option_unit=bad_unit)
+        self.assertEqual(tr.writes, [])
+
+        # 3. Rotated frame interlock rejects edge-clipped & oversized AABBs before calling scan_window
+        edge_box = FrameBox(1, 2.0, 4.0, 24.0, 36.0, True, rotation_deg=-25.0)
+        with self.assertRaises(ScanCoordinateError):
+            validate_rotated_frame_scan_window(edge_box, 149.0, 246.0, 300, option_unit="tpu")
+
+        oversize_box = FrameBox(2, 60.0, 80.0, 10.0, 60.0, True, rotation_deg=45.0)
+        with self.assertRaises(ScanCoordinateError):
+            validate_rotated_frame_scan_window(oversize_box, 149.0, 246.0, 300, option_unit="tpu")
+
+        scan_calls: list = []
+
+        class _NoCallSim(SimulatedEpsonScanner):
+            def scan_window(self, *args, **kwargs):
+                scan_calls.append((args, kwargs))
+                return super().scan_window(*args, **kwargs)
+
+        _ensure_qapp()
+        finished_events: list[tuple[str, bool, str]] = []
+        worker = FlatbedScanWorker(
+            _NoCallSim(),
+            "scan_frames",
+            frames=[edge_box],
+            scan_cfg={"dpi": 300, "include_ir": False, "option_unit": "tpu"},
+        )
+        worker.finishedTask.connect(lambda act, ok, msg: finished_events.append((act, ok, msg)))
+        worker.run()
+        QCoreApplication.processEvents()
+
+        self.assertEqual(scan_calls, [])
+        self.assertEqual(len(finished_events), 1)
+        self.assertFalse(finished_events[0][1])
+        self.assertIn("[좌표 안전차단]", finished_events[0][2])
+
+    def test_ir_mode_transition_settle_delays_and_status_146_retry(self) -> None:
+        w_px = mm_to_epson_px(2.0, 300)
+        h_px = mm_to_epson_px(2.0, 300)
+        expected_rgb = np.zeros((h_px, w_px, 3), dtype="<u2")
+        expected_ir = np.full((h_px, w_px), 50000, dtype="<u2")
+        fss_params = bytes(64)
+        hdr_rgb = struct.pack("<BBIII", STX, 0x12, w_px * h_px * 3 * 2, 1, 0)
+        blk_rgb = expected_rgb.tobytes() + b"\x00"
+        hdr_146 = bytes.fromhex("0292000000000000000000000000")
+        hdr_ir = struct.pack("<BBIII", STX, 0x12, w_px * h_px * 2, 1, 0)
+        blk_ir = expected_ir.tobytes() + b"\x00"
+        fsf_ready = bytes.fromhex("0100c000000000000080000000000000")
+        fsf_warm = bytes.fromhex("0300c000000000000080000000000000")
+
+        for warm_flag in (False, True):
+            timeline: list[tuple[str, object]] = []
+
+            class _IrSettleTransport(EpsonTransport):
+                def __init__(self) -> None:
+                    super().__init__()
+                    self._open = False
+                    self._rx = bytearray()
+                    self._fsg_count = 0
+                    self._fsf_count = 0
+
+                @property
+                def is_open(self) -> bool:
+                    return self._open
+
+                def open(self) -> EpsonDeviceSummary:
+                    self._open = True
+                    self.summary = EpsonDeviceSummary(device_path="mock://v700", model_name="GT-X900", product_code="V700")
+                    return self.summary
+
+                def close(self) -> None:
+                    self._open = False
+
+                def write(self, data: bytes) -> int:
+                    payload = bytes(data)
+                    if payload == CMD_FS_GET_PARAMS:
+                        timeline.append(("FS_S", None))
+                        self._rx.extend(fss_params)
+                    elif payload == CMD_ESC_ENABLE_IR:
+                        timeline.append(("ESC_HASH", None))
+                        self._rx.append(ACK)
+                    elif payload == CMD_FS_SET_PARAMS:
+                        timeline.append(("FS_W", None))
+                        self._rx.append(ACK)
+                    elif len(payload) in (32, 64):
+                        self._rx.append(ACK)
+                    elif payload == CMD_FS_STATUS:
+                        self._fsf_count += 1
+                        if warm_flag and self._fsf_count == 1:
+                            self._rx.extend(fsf_warm)
+                        else:
+                            self._rx.extend(fsf_ready)
+                    elif payload == CMD_FS_SCAN:
+                        self._fsg_count += 1
+                        if self._fsg_count == 1:
+                            timeline.append(("FS_G_RGB", None))
+                            self._rx.extend(hdr_rgb)
+                            self._rx.extend(blk_rgb)
+                        elif self._fsg_count == 2:
+                            timeline.append(("FS_G_IR_146", None))
+                            self._rx.extend(hdr_146)
+                        else:
+                            timeline.append(("FS_G_IR_OK", None))
+                            self._rx.extend(hdr_ir)
+                            self._rx.extend(blk_ir)
+                    return len(payload)
+
+                def read(self, size: int, exact: bool = False) -> bytes:
+                    out = bytes(self._rx[:size])
+                    del self._rx[:size]
+                    return out
+
+            tr = _IrSettleTransport()
+            sc = EpsonScanner(tr)
+            sc.open()
+            sc.query_identity = lambda: None  # type: ignore[method-assign]
+            sc._settle_delay = lambda secs, cancel_event=None: timeline.append(("DELAY", float(secs)))  # type: ignore[method-assign]
+            orig_wait = sc.wait_until_warm
+            sc.wait_until_warm = lambda **kw: orig_wait(poll_interval_s=0.001, **kw)  # type: ignore[method-assign]
+
+            res = sc.scan_window(10.0, 20.0, 2.0, 2.0, dpi=300, include_ir=True, option_unit="tpu")
+            self.assertIsNotNone(res.ir)
+            assert res.ir is not None
+            self.assertEqual(res.rgb.shape, (h_px, w_px, 3))
+            self.assertEqual(res.ir.shape, (h_px, w_px))
+
+            # Verify >= 0.5s settle before ESC #, >= 0.5s settle after ESC # before IR FS W, and 0.5..1.0s on status=146 retry
+            idx_rgb_done = next(i for i, e in enumerate(timeline) if e[0] == "FS_G_RGB")
+            idx_esc_hash = next(i for i, e in enumerate(timeline) if e[0] == "ESC_HASH")
+            idx_ir_fsw = next(i for i in range(idx_esc_hash + 1, len(timeline)) if timeline[i][0] == "FS_W")
+            idx_ir_146 = next(i for i, e in enumerate(timeline) if e[0] == "FS_G_IR_146")
+            idx_ir_retry_esc = next(i for i in range(idx_ir_146 + 1, len(timeline)) if timeline[i][0] == "ESC_HASH")
+
+            pre_delays = [float(v) for k, v in timeline[idx_rgb_done:idx_esc_hash] if k == "DELAY"]
+            post_delays = [float(v) for k, v in timeline[idx_esc_hash:idx_ir_fsw] if k == "DELAY"]
+            retry_delays = [float(v) for k, v in timeline[idx_ir_146:idx_ir_retry_esc] if k == "DELAY"]
+
+            self.assertTrue(any(d >= 0.5 for d in pre_delays), f"Expected >=0.5s pre-unlock delay, got {pre_delays}")
+            self.assertTrue(any(d >= 0.5 for d in post_delays), f"Expected >=0.5s post-unlock delay, got {post_delays}")
+            self.assertTrue(any(0.5 <= d <= 1.0 for d in retry_delays), f"Expected 0.5..1.0s status=146 retry delay, got {retry_delays}")
+
 
 class TestEpsonStudioGui(unittest.TestCase):
     @classmethod
