@@ -23,10 +23,16 @@ def build_epson_holder_preset(preset_key: str, bed_w_mm: float = 149.0, bed_h_mm
 
     if key == "v700_35mm_12":
         _add_grid(cols=2, rows=6, fw=24.0, fh=36.0, x0=24.0, y0=10.0, dx=60.0, dy=38.5)
+    elif key in ("v700_120_6x45", "v700_120_645"):
+        _add_grid(cols=1, rows=4, fw=56.0, fh=41.5, x0=46.0, y0=35.0, dx=66.0, dy=45.0)
     elif key == "v700_120_6x6":
         _add_grid(cols=1, rows=3, fw=56.0, fh=56.0, x0=46.0, y0=42.0, dx=66.0, dy=62.0)
     elif key == "v700_120_6x7":
         _add_grid(cols=1, rows=3, fw=56.0, fh=70.0, x0=46.0, y0=12.0, dx=66.0, dy=78.0)
+    elif key == "v700_120_6x9":
+        _add_grid(cols=1, rows=2, fw=56.0, fh=83.0, x0=46.0, y0=38.0, dx=66.0, dy=87.0)
+    elif key == "v700_120_6x10":
+        _add_grid(cols=1, rows=2, fw=56.0, fh=98.0, x0=46.0, y0=23.0, dx=66.0, dy=102.0)
     elif key == "v700_4x5_2":
         _add_grid(cols=1, rows=2, fw=100.0, fh=118.0, x0=24.0, y0=5.0, dx=110.0, dy=120.0)
     elif key == "v700_slide_12":

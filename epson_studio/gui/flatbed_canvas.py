@@ -10,6 +10,7 @@ from PyQt5.QtCore import QPointF, QRectF, Qt, pyqtSignal
 from PyQt5.QtGui import QImage, QPainter, QPixmap
 from PyQt5.QtWidgets import QScrollArea, QSizePolicy, QWidget
 
+from ..frame_autofit import AutoFitResult, auto_fit_frames as run_auto_fit_frames
 from ..frame_geometry import (
     clamp_rotated_move_mm,
     compute_rotated_resize_box,
@@ -119,6 +120,41 @@ class FlatbedCanvasWidget(QWidget):
         self.framesChanged.emit()
         self.frameSelected.emit(self.selected_idx)
         self.selectionChanged.emit(self.get_selected_indices())
+
+    def auto_fit_frames(
+        self,
+        overview_rgb: np.ndarray,
+        *,
+        target_indices: Optional[Iterable[int]] = None,
+        film_type: str = "color_negative",
+        inset_mm: float = 0.4,
+        option_unit: str = "tpu",
+    ) -> list[AutoFitResult]:
+        """Auto-fit all or selected frames to detected film borders on overview_rgb."""
+        prev_sel = self.get_selected_indices()
+        prev_primary = self.selected_idx
+        fitted_boxes, results = run_auto_fit_frames(
+            overview_rgb,
+            self.frames,
+            self.bed_width_mm,
+            self.bed_height_mm,
+            target_indices=target_indices,
+            film_type=film_type,
+            inset_mm=inset_mm,
+            option_unit=option_unit,
+        )
+        self.frames = fitted_boxes
+        self.selected_indices = {i for i in prev_sel if 0 <= i < len(self.frames)}
+        if 0 <= prev_primary < len(self.frames):
+            self.selected_idx = prev_primary
+        elif self.selected_indices:
+            self.selected_idx = max(self.selected_indices)
+        else:
+            self.selected_idx = -1
+        if any(r.changed for r in results):
+            self.framesChanged.emit()
+        self.update()
+        return results
 
     def set_frame_annotations(self, annotations: dict[int, str]) -> None:
         self._frame_annotations = dict(annotations or {})

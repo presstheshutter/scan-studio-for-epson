@@ -11,6 +11,7 @@ from PyQt5.QtGui import QFont, QTextOption
 from PyQt5.QtWidgets import (
     QCheckBox,
     QComboBox,
+    QDoubleSpinBox,
     QFormLayout,
     QFrame,
     QGroupBox,
@@ -78,21 +79,42 @@ class FlatbedActionBarWidget(QWidget):
 
     PRESETS: tuple[tuple[str, str], ...] = (
         ("35mm 12컷", "v700_35mm_12"),
+        ("120 6×4.5", "v700_120_6x45"),
         ("120 6×6", "v700_120_6x6"),
         ("120 6×7", "v700_120_6x7"),
+        ("120 6×9", "v700_120_6x9"),
+        ("120 6×10", "v700_120_6x10"),
         ("4×5 2매", "v700_4x5_2"),
         ("슬라이드 12컷", "v700_slide_12"),
     )
 
     def __init__(self, on_preset, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
-        row = QHBoxLayout(self)
-        row.setContentsMargins(0, 0, 0, 0)
-        row.setSpacing(6)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(4)
 
+        row1 = QHBoxLayout()
+        row1.setContentsMargins(0, 0, 0, 0)
+        row1.setSpacing(6)
         self.btn_overview = QPushButton("평판 전체 프리뷰 스캔 (150 DPI)")
         self.btn_overview.setObjectName("primaryBtn")
         self.btn_focus_cal = QPushButton("포커스 캘리브레이션")
+        self.btn_auto_fit = QPushButton("프레임 경계 자동 맞춤")
+        self.btn_auto_fit.setToolTip(
+            "프리뷰의 어두운 홀더/필름 경계를 감지해 프레임 크기를 자동으로 맞춥니다.\n"
+            "기본: 전체 프레임(다중 선택 시 선택 프레임만) · Shift+클릭: 선택 프레임만 맞춤"
+        )
+        lbl_inset = QLabel("여백:")
+        lbl_inset.setStyleSheet("color: #94a3b8; border: none;")
+        self.spin_auto_fit_inset = QDoubleSpinBox()
+        self.spin_auto_fit_inset.setRange(0.0, 3.0)
+        self.spin_auto_fit_inset.setSingleStep(0.1)
+        self.spin_auto_fit_inset.setDecimals(1)
+        self.spin_auto_fit_inset.setValue(0.4)
+        self.spin_auto_fit_inset.setSuffix(" mm")
+        self.spin_auto_fit_inset.setFixedWidth(74)
+        self.spin_auto_fit_inset.setToolTip("감지된 경계에서 안쪽으로 들어와 맞추는 안전 여백(mm)")
         self.btn_landscape = QPushButton("가로 보기")
         self.btn_landscape.setCheckable(True)
         self.btn_landscape.setChecked(True)
@@ -101,8 +123,16 @@ class FlatbedActionBarWidget(QWidget):
         )
         self.chk_overview_dev = QCheckBox("네거티브 반전 프리뷰")
         self.chk_overview_dev.setChecked(True)
-        for w in (self.btn_overview, self.btn_focus_cal, self.btn_landscape, self.chk_overview_dev):
-            row.addWidget(w)
+        for w in (
+            self.btn_overview,
+            self.btn_focus_cal,
+            self.btn_auto_fit,
+            lbl_inset,
+            self.spin_auto_fit_inset,
+            self.btn_landscape,
+            self.chk_overview_dev,
+        ):
+            row1.addWidget(w)
         self.btn_zoom_out = QPushButton("-")
         self.btn_zoom_out.setFixedWidth(28)
         self.btn_zoom_out.setToolTip("축소 (Ctrl+휠)")
@@ -113,16 +143,31 @@ class FlatbedActionBarWidget(QWidget):
         self.btn_zoom_in.setFixedWidth(28)
         self.btn_zoom_in.setToolTip("확대 (Ctrl+휠)")
         for w in (self.btn_zoom_out, self.btn_zoom_reset, self.btn_zoom_in):
-            row.addWidget(w)
-        row.addStretch(1)
+            row1.addWidget(w)
+        row1.addStretch(1)
+        outer.addLayout(row1)
+
+        row2 = QHBoxLayout()
+        row2.setContentsMargins(0, 0, 0, 0)
+        row2.setSpacing(6)
+        lbl_preset = QLabel("홀더 프리셋:")
+        lbl_preset.setStyleSheet("color: #94a3b8; border: none;")
+        row2.addWidget(lbl_preset)
+        self.preset_buttons: dict[str, QPushButton] = {}
         for lbl, key in self.PRESETS:
             btn = QPushButton(lbl)
+            btn.setToolTip(f"{lbl} 홀더 프레임 배치 불러오기")
             btn.clicked.connect(lambda _=False, k=key: on_preset(k))
-            row.addWidget(btn)
+            self.preset_buttons[key] = btn
+            row2.addWidget(btn)
+        row2.addStretch(1)
+        outer.addLayout(row2)
 
     def set_busy(self, busy: bool) -> None:
         self.btn_overview.setEnabled(not busy)
         self.btn_focus_cal.setEnabled(not busy)
+        self.btn_auto_fit.setEnabled(not busy)
+        self.spin_auto_fit_inset.setEnabled(not busy)
 
 
 class ElidedLabel(QLabel):

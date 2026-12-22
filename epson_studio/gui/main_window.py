@@ -161,6 +161,7 @@ class EpsonMainWindow(QMainWindow):
         self._btn_overview, self._btn_focus_cal, self._btn_landscape, self._chk_overview_dev = a.btn_overview, a.btn_focus_cal, a.btn_landscape, a.chk_overview_dev
         self._btn_overview.clicked.connect(lambda: self._start_worker("overview"))
         self._btn_focus_cal.clicked.connect(self._open_focus_calibration)
+        a.btn_auto_fit.clicked.connect(self._on_auto_fit_clicked)
         self._btn_landscape.toggled.connect(self._on_landscape_toggled)
         self._chk_overview_dev.toggled.connect(lambda _: self._rebuild_base_overview())
         a.btn_zoom_out.clicked.connect(lambda: self._canvas.set_zoom(self._canvas.zoom_level() / 1.2))
@@ -419,6 +420,57 @@ class EpsonMainWindow(QMainWindow):
     def _apply_preset(self, key: str) -> None:
         boxes = build_epson_holder_preset(key, self._canvas.bed_width_mm, self._canvas.bed_height_mm)
         self._canvas.set_frames(boxes, select_idx=0 if boxes else -1)
+
+    def _on_auto_fit_clicked(self) -> None:
+        shift_held = bool(QApplication.keyboardModifiers() & Qt.ShiftModifier)
+        self._auto_fit_frames(selected_only=shift_held)
+
+    def _auto_fit_frames(self, selected_only: bool = False) -> list[Any]:
+        if self._is_busy:
+            return []
+        if self._last_overview is None or self._last_overview.rgb is None or self._last_overview.rgb.size == 0:
+            msg = "[자동 맞춤] 먼저 평판 전체 프리뷰 스캔을 실행하세요."
+            self._lbl_prog.setText(msg)
+            self._log(msg)
+            return []
+        if not self._canvas.frames:
+            msg = "[자동 맞춤] 보정할 프레임이 없습니다."
+            self._lbl_prog.setText(msg)
+            self._log(msg)
+            return []
+
+        sel = self._canvas.get_selected_indices()
+        if (selected_only or len(sel) > 1) and sel:
+            target_indices: Optional[list[int]] = sel
+            n_target = len(sel)
+        else:
+            target_indices = None
+            n_target = len(self._canvas.frames)
+
+        inset_mm = float(self._action_bar.spin_auto_fit_inset.value())
+        ft = str(self._combo_film.currentData() or "color_negative")
+        opt = str(getattr(self._last_overview, "option_unit", None) or self._combo_source.currentData() or "tpu")
+        results = self._canvas.auto_fit_frames(
+            self._last_overview.rgb,
+            target_indices=target_indices,
+            film_type=ft,
+            inset_mm=inset_mm,
+            option_unit=opt,
+        )
+        n_changed = sum(1 for r in results if r.changed)
+        if n_changed > 0 and self._locked_calibration is not None:
+            cal, count = extract_holder_calibration(self._last_overview, self._scanned_frames, self._canvas.frames, ft)
+            if cal is not None:
+                self._locked_calibration = cal
+                self._develop_panel.set_locked_calibration(cal)
+                self._log(f"[컬러 잠금] 자동 맞춤 후 기준 갱신됨 ({count}컷 기준)")
+            self._sync_grade_bar()
+            self._apply_overview_grading()
+
+        summary = f"[자동 맞춤] {n_target}개 대상 중 {n_changed}개 프레임 경계 보정 (안쪽 여백 {inset_mm:.1f}mm)"
+        self._lbl_prog.setText(summary)
+        self._log(summary)
+        return results
 
     def _add_frame(self) -> None:
         if self._is_busy:

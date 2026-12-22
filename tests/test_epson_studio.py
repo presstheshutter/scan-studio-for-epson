@@ -4219,5 +4219,261 @@ class TestEpsonStudioGui(unittest.TestCase):
         self.assertEqual(tr2.reset_device_calls, 1)
 
 
+class TestPresetsAndFrameAutoFit(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.app = _ensure_qapp()
+
+    @staticmethod
+    def _make_overview_150dpi(bed_w_mm: float = 149.0, bed_h_mm: float = 246.0) -> tuple[np.ndarray, float, float]:
+        dpi = 150.0
+        w_px = int(round(bed_w_mm * dpi / 25.4))
+        h_px = int(round(bed_h_mm * dpi / 25.4))
+        img = np.zeros((h_px, w_px, 3), dtype=np.uint16)
+        return img, bed_w_mm, bed_h_mm
+
+    def test_120_holder_presets_added_and_existing_presets_unchanged(self) -> None:
+        from epson_studio.gui.scan_controls_panel import FlatbedActionBarWidget
+
+        # Existing 5 presets must remain unchanged.
+        p35 = build_epson_holder_preset("v700_35mm_12")
+        self.assertEqual(len(p35), 12)
+        self.assertEqual((p35[0].x_mm, p35[0].y_mm, p35[0].w_mm, p35[0].h_mm), (24.0, 10.0, 24.0, 36.0))
+        self.assertEqual((p35[1].x_mm, p35[1].y_mm), (24.0, 48.5))
+        self.assertEqual((p35[6].x_mm, p35[6].y_mm), (84.0, 10.0))
+
+        p66 = build_epson_holder_preset("v700_120_6x6")
+        self.assertEqual(len(p66), 3)
+        self.assertEqual((p66[0].x_mm, p66[0].y_mm, p66[0].w_mm, p66[0].h_mm), (46.0, 42.0, 56.0, 56.0))
+        self.assertEqual((p66[2].x_mm, p66[2].y_mm), (46.0, 166.0))
+
+        p67 = build_epson_holder_preset("v700_120_6x7")
+        self.assertEqual(len(p67), 3)
+        self.assertEqual((p67[0].x_mm, p67[0].y_mm, p67[0].w_mm, p67[0].h_mm), (46.0, 12.0, 56.0, 70.0))
+        self.assertEqual((p67[2].x_mm, p67[2].y_mm), (46.0, 168.0))
+
+        p45 = build_epson_holder_preset("v700_4x5_2")
+        self.assertEqual(len(p45), 2)
+        self.assertEqual((p45[0].x_mm, p45[0].y_mm, p45[0].w_mm, p45[0].h_mm), (24.0, 5.0, 100.0, 118.0))
+        self.assertEqual((p45[1].x_mm, p45[1].y_mm), (24.0, 125.0))
+
+        psl = build_epson_holder_preset("v700_slide_12")
+        self.assertEqual(len(psl), 12)
+        self.assertEqual((psl[0].x_mm, psl[0].y_mm, psl[0].w_mm, psl[0].h_mm), (14.0, 20.0, 36.0, 24.0))
+
+        # New 120 presets.
+        p645 = build_epson_holder_preset("v700_120_6x45")
+        p645_alias = build_epson_holder_preset("v700_120_645")
+        self.assertEqual(p645, p645_alias)
+        self.assertEqual(len(p645), 4)
+        for i, b in enumerate(p645):
+            self.assertEqual((b.x_mm, b.w_mm, b.h_mm), (46.0, 56.0, 41.5))
+            self.assertGreaterEqual(b.y_mm, 0.0)
+            self.assertLessEqual(b.y_mm + b.h_mm, 246.0)
+            if i > 0:
+                self.assertAlmostEqual(b.y_mm - (p645[i - 1].y_mm + p645[i - 1].h_mm), 3.5, places=2)
+
+        p69 = build_epson_holder_preset("v700_120_6x9")
+        self.assertEqual(len(p69), 2)
+        for i, b in enumerate(p69):
+            self.assertEqual((b.x_mm, b.w_mm, b.h_mm), (46.0, 56.0, 83.0))
+            self.assertLessEqual(b.y_mm + b.h_mm, 246.0)
+        self.assertAlmostEqual(p69[1].y_mm - (p69[0].y_mm + p69[0].h_mm), 4.0, places=2)
+
+        p610 = build_epson_holder_preset("v700_120_6x10")
+        self.assertEqual(len(p610), 2)
+        for i, b in enumerate(p610):
+            self.assertEqual((b.x_mm, b.w_mm, b.h_mm), (46.0, 56.0, 98.0))
+            self.assertLessEqual(b.y_mm + b.h_mm, 246.0)
+        self.assertAlmostEqual(p610[1].y_mm - (p610[0].y_mm + p610[0].h_mm), 4.0, places=2)
+
+        preset_keys = [k for _, k in FlatbedActionBarWidget.PRESETS]
+        self.assertEqual(len(preset_keys), 8)
+        for k in ("v700_120_6x45", "v700_120_6x9", "v700_120_6x10"):
+            self.assertIn(k, preset_keys)
+
+    def test_autofit_c41_120_strip_snaps_holder_and_rebate_without_neighbor_jump(self) -> None:
+        from epson_studio.frame_autofit import auto_fit_frames
+
+        img, bw, bh = self._make_overview_150dpi()
+        h_px, w_px = img.shape[:2]
+        # Bare glass light leak outside plastic holder (X < 38 or X > 110).
+        img[:, : int(round(38.0 / bw * w_px))] = (62000, 62000, 62000)
+        img[:, int(round(110.0 / bw * w_px)) :] = (62000, 62000, 62000)
+        # Black plastic holder spans X in [38, 110].
+        true_boxes = build_epson_holder_preset("v700_120_6x45", bw, bh)
+        # Orange unexposed C-41 strip spans Y in [28, 220], X in [46, 102].
+        sx0 = int(round(46.0 / bw * w_px))
+        sx1 = int(round(102.0 / bw * w_px))
+        sy0 = int(round(28.0 / bh * h_px))
+        sy1 = int(round(220.0 / bh * h_px))
+        img[sy0:sy1, sx0:sx1] = (46000, 26000, 15000)
+
+        rng = np.random.default_rng(42)
+        for b in true_boxes:
+            r0 = int(round(b.y_mm / bh * h_px))
+            r1 = int(round((b.y_mm + b.h_mm) / bh * h_px))
+            fh, fw = r1 - r0, sx1 - sx0
+            yy = np.linspace(0.0, 1.0, fh, dtype=np.float32)[:, None]
+            xx = np.linspace(0.0, 1.0, fw, dtype=np.float32)[None, :]
+            tex = 0.08 * np.sin(2.0 * np.pi * xx * 5.0) * np.cos(2.0 * np.pi * yy * 4.0)
+            noise = rng.normal(0.0, 0.02, size=(fh, fw)).astype(np.float32)
+            tone_r = np.clip(0.32 + 0.14 * yy + tex + noise, 0.08, 0.56)
+            tone_g = np.clip(0.18 + 0.09 * (1.0 - yy) + tex + noise, 0.06, 0.36)
+            tone_b = np.clip(0.11 + 0.06 * xx + tex + noise, 0.04, 0.24)
+            img[r0:r1, sx0:sx1, 0] = np.clip(np.rint(tone_r * 65535.0), 0, 65535).astype(np.uint16)
+            img[r0:r1, sx0:sx1, 1] = np.clip(np.rint(tone_g * 65535.0), 0, 65535).astype(np.uint16)
+            img[r0:r1, sx0:sx1, 2] = np.clip(np.rint(tone_b * 65535.0), 0, 65535).astype(np.uint16)
+
+        shifted = [
+            FrameBox(b.index, b.x_mm + 3.5, b.y_mm - 2.5, b.w_mm + 4.0, b.h_mm + 4.0, True, 0.0)
+            for b in true_boxes
+        ]
+        inset = 0.4
+        fitted, results = auto_fit_frames(img, shifted, bw, bh, film_type="color_negative", inset_mm=inset, option_unit="tpu")
+        for tb, fb, res in zip(true_boxes, fitted, results):
+            self.assertTrue(res.changed, f"F{tb.index} should change, got {res.reason}")
+            self.assertAlmostEqual(fb.x_mm, tb.x_mm + inset, delta=0.8)
+            self.assertAlmostEqual(fb.y_mm, tb.y_mm + inset, delta=0.8)
+            self.assertAlmostEqual(fb.w_mm, tb.w_mm - 2.0 * inset, delta=1.1)
+            self.assertAlmostEqual(fb.h_mm, tb.h_mm - 2.0 * inset, delta=1.1)
+
+    def test_autofit_positive_slide_and_rotated_frame_with_bounds_validation(self) -> None:
+        from epson_studio.frame_autofit import auto_fit_frame_box
+        from epson_studio.frame_geometry import frame_corners_mm, validate_rotated_frame_scan_window
+
+        img, bw, bh = self._make_overview_150dpi()
+        h_px, w_px = img.shape[:2]
+        # 1. Positive slide on dark mount.
+        tx, ty, tw, th = 30.0, 40.0, 36.0, 24.0
+        c0, c1 = int(round(tx / bw * w_px)), int(round((tx + tw) / bw * w_px))
+        r0, r1 = int(round(ty / bh * h_px)), int(round((ty + th) / bh * h_px))
+        yy = np.linspace(0.25, 0.72, r1 - r0, dtype=np.float32)[:, None]
+        xx = np.linspace(0.20, 0.68, c1 - c0, dtype=np.float32)[None, :]
+        img[r0:r1, c0:c1, 0] = (np.clip(yy, 0.2, 0.8) * 65535.0).astype(np.uint16)
+        img[r0:r1, c0:c1, 1] = (np.clip(0.5 * (xx + yy), 0.2, 0.8) * 65535.0).astype(np.uint16)
+        img[r0:r1, c0:c1, 2] = (np.clip(xx, 0.2, 0.8) * 65535.0).astype(np.uint16)
+
+        init_slide = FrameBox(1, tx - 2.0, ty - 1.5, tw + 4.0, th + 3.0, True, 0.0)
+        res_slide = auto_fit_frame_box(img, init_slide, bw, bh, film_type="positive", inset_mm=0.4, option_unit="tpu")
+        self.assertTrue(res_slide.changed)
+        self.assertAlmostEqual(res_slide.box.x_mm, tx + 0.4, delta=0.8)
+        self.assertAlmostEqual(res_slide.box.y_mm, ty + 0.4, delta=0.8)
+        self.assertAlmostEqual(res_slide.box.w_mm, tw - 0.8, delta=1.1)
+        self.assertAlmostEqual(res_slide.box.h_mm, th - 0.8, delta=1.1)
+
+        # 2. Tilted frame (rotation_deg = 8.0°) on tilted synthetic strip.
+        img2, bw, bh = self._make_overview_150dpi()
+        rot_deg = 8.0
+        rcx, rcy, rw, rh = 75.0, 130.0, 56.0, 41.5
+        true_rot_box = FrameBox(2, rcx - rw * 0.5, rcy - rh * 0.5, rw, rh, True, rot_deg)
+        pts_mm = frame_corners_mm(true_rot_box)
+        pts_px = np.array([[px / bw * w_px, py / bh * h_px] for px, py in pts_mm], dtype=np.int32)
+        cv2.fillConvexPoly(img2, pts_px, (32000, 30000, 28000))
+
+        init_rot = FrameBox(2, rcx - (rw + 5.0) * 0.5 + 1.5, rcy - (rh + 4.0) * 0.5 - 1.2, rw + 5.0, rh + 4.0, True, rot_deg)
+        res_rot = auto_fit_frame_box(img2, init_rot, bw, bh, film_type="positive", inset_mm=0.4, option_unit="tpu")
+        self.assertTrue(res_rot.changed)
+        self.assertAlmostEqual(res_rot.box.rotation_deg, rot_deg, places=4)
+        self.assertAlmostEqual(res_rot.box.w_mm, rw - 0.8, delta=1.2)
+        self.assertAlmostEqual(res_rot.box.h_mm, rh - 0.8, delta=1.2)
+        # Must remain valid for hardware scan window validation.
+        win = validate_rotated_frame_scan_window(res_rot.box, bw, bh, 2400, option_unit="tpu")
+        self.assertGreater(win[2], 0.0)
+        self.assertGreater(win[3], 0.0)
+
+    def test_autofit_defensive_clamping_guards(self) -> None:
+        from epson_studio.frame_autofit import auto_fit_frame_box
+
+        img, bw, bh = self._make_overview_150dpi()
+        h_px, w_px = img.shape[:2]
+        orig = FrameBox(1, 46.0, 60.0, 56.0, 41.5, True, 0.0)
+
+        # 1. Uniform blank overview -> unchanged.
+        blank = np.full((h_px, w_px, 3), 24000, dtype=np.uint16)
+        res_blank = auto_fit_frame_box(blank, orig, bw, bh, film_type="positive", inset_mm=0.4)
+        self.assertFalse(res_blank.changed)
+        self.assertEqual(res_blank.box, orig)
+
+        # 2. Tiny bright patch (~40% of original frame size) -> rejected by 50% min-scale guard.
+        tiny = img.copy()
+        cx_px, cy_px = int(round(74.0 / bw * w_px)), int(round(80.75 / bh * h_px))
+        hw_px = int(round((orig.w_mm * 0.20) / bw * w_px))
+        hh_px = int(round((orig.h_mm * 0.20) / bh * h_px))
+        tiny[cy_px - hh_px : cy_px + hh_px, cx_px - hw_px : cx_px + hw_px] = (36000, 34000, 32000)
+        res_tiny = auto_fit_frame_box(tiny, orig, bw, bh, film_type="positive", inset_mm=0.4)
+        self.assertFalse(res_tiny.changed)
+        self.assertEqual(res_tiny.reason, "clamped_rejected")
+        self.assertEqual(res_tiny.box, orig)
+
+        # 3. Huge film sheet (~138% of original frame size, visible inside search pad) -> rejected by 130% max-scale guard.
+        huge = img.copy()
+        hw_huge = orig.w_mm * 0.69
+        hh_huge = orig.h_mm * 0.69
+        cx_mm, cy_mm = orig.x_mm + orig.w_mm * 0.5, orig.y_mm + orig.h_mm * 0.5
+        r0, r1 = int(round((cy_mm - hh_huge) / bh * h_px)), int(round((cy_mm + hh_huge) / bh * h_px))
+        c0, c1 = int(round((cx_mm - hw_huge) / bw * w_px)), int(round((cx_mm + hw_huge) / bw * w_px))
+        huge[r0:r1, c0:c1] = (36000, 34000, 32000)
+        res_huge = auto_fit_frame_box(huge, orig, bw, bh, film_type="positive", inset_mm=0.4)
+        self.assertFalse(res_huge.changed)
+        self.assertEqual(res_huge.reason, "clamped_rejected")
+        self.assertEqual(res_huge.box, orig)
+
+    def test_main_window_auto_fit_button_and_new_presets(self) -> None:
+        from epson_studio.models import ScanResult
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            s = QSettings(os.path.join(tmpdir, "epson.ini"), QSettings.IniFormat)
+            win = EpsonMainWindow(initial_simulation=False, auto_connect=False, settings=s)
+            try:
+                win._chk_sim.setChecked(True)
+                # Clicking new preset buttons loads 4 / 2 / 2 frames.
+                win._action_bar.preset_buttons["v700_120_6x45"].click()
+                self.assertEqual(len(win._canvas.frames), 4)
+                win._action_bar.preset_buttons["v700_120_6x9"].click()
+                self.assertEqual(len(win._canvas.frames), 2)
+                win._action_bar.preset_buttons["v700_120_6x10"].click()
+                self.assertEqual(len(win._canvas.frames), 2)
+
+                # Clicking Auto Fit before overview logs guidance without error.
+                win._action_bar.btn_auto_fit.click()
+                self.assertIn("먼저 평판 전체 프리뷰", win._lbl_prog.fullText())
+
+                # Load synthetic overview and run Auto Fit (all frames + multi-select subset).
+                img, bw, bh = self._make_overview_150dpi()
+                h_px, w_px = img.shape[:2]
+                win._combo_film.setCurrentIndex(win._combo_film.findData("positive"))
+                win._action_bar.preset_buttons["v700_120_6x9"].click()
+                for b in win._canvas.frames:
+                    c0, c1 = int(round((b.x_mm + 1.5) / bw * w_px)), int(round((b.x_mm + b.w_mm - 1.5) / bw * w_px))
+                    r0, r1 = int(round((b.y_mm + 1.5) / bh * h_px)), int(round((b.y_mm + b.h_mm - 1.5) / bh * h_px))
+                    img[r0:r1, c0:c1] = (34000, 32000, 30000)
+                ov = ScanResult(
+                    rgb=img, ir=None, dpi=150, bit_depth=16,
+                    width_px=w_px, height_px=h_px, x_mm=0.0, y_mm=0.0, w_mm=bw, h_mm=bh,
+                    tpu_mode=True, option_unit="tpu",
+                )
+                win._on_overview_ready(ov)
+                win._action_bar.spin_auto_fit_inset.setValue(0.4)
+                win._action_bar.btn_auto_fit.click()
+                self.assertIn("2개 대상 중 2개 프레임 경계 보정", win._lbl_prog.fullText())
+                for b in win._canvas.frames:
+                    self.assertAlmostEqual(b.w_mm, 52.2, delta=1.1)
+
+                # Multi-select subset mode leaves unselected frame untouched.
+                win._canvas.set_frames([
+                    FrameBox(1, 46.0, 38.0, 56.0, 83.0, True, 0.0),
+                    FrameBox(2, 46.0, 125.0, 56.0, 83.0, True, 0.0),
+                ], select_idx=0)
+                res_sub = win._auto_fit_frames(selected_only=True)
+                self.assertEqual(len(res_sub), 2)
+                self.assertTrue(res_sub[0].changed)
+                self.assertFalse(res_sub[1].changed)
+                self.assertEqual(win._canvas.frames[1].w_mm, 56.0)
+            finally:
+                win.close()
+                QCoreApplication.processEvents()
+
+
 if __name__ == "__main__":
     unittest.main()
