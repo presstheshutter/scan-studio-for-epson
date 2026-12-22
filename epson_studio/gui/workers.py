@@ -773,11 +773,15 @@ class ExportWorker(QThread):
                     "ir_diag": ir_diag,
                 }
                 if lock_cfg is not None:
-                    log_payload["lock_cal"] = {
+                    lock_cal_log: dict[str, Any] = {
                         k: [round(float(v), 4) for v in lock_cfg[k]]
                         for k in ("base_rgb_norm", "d_low", "d_high")
                         if k in lock_cfg
                     }
+                    for k in ("pos_lo", "pos_hi"):
+                        if k in lock_cfg:
+                            lock_cal_log[k] = round(float(lock_cfg[k]), 4)
+                    log_payload["lock_cal"] = lock_cal_log
                 append_scan_debug_log("export_ir_diag", log_payload)
                 if dump_raw_ir:
                     dump_dir = out_dir / "ir_raw_dumps"

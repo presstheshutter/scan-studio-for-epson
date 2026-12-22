@@ -435,6 +435,7 @@ def _compute_valid_film_mask(
 
 
 SAFE_STATS_BORDER_MARGIN_FRAC: float = 0.10
+SLIDE_STATS_BORDER_MARGIN_FRAC: float = 0.05
 
 
 def _compute_film_stats_mask(
@@ -487,14 +488,18 @@ def _compute_film_stats_mask(
                     vm_loose = (lum > np.float32(0.015)) & (lum < np.float32(0.96))
                     mask = vm_loose if int(np.count_nonzero(vm_loose)) >= 16 else np.ones(lum.shape, dtype=bool)
     else:
-        vm_pos = vm_base & (lum > np.float32(0.015)) & (lum < np.float32(0.98))
-        if int(np.count_nonzero(vm_pos)) >= min_valid:
-            mask = vm_pos
-        elif valid_film_mask is not None and int(np.count_nonzero(vm_base)) >= 16:
-            mask = vm_base
+        vm_strict = vm_base & (lum > np.float32(0.025)) & (lum < np.float32(0.92))
+        if int(np.count_nonzero(vm_strict)) >= min_valid:
+            mask = vm_strict
         else:
-            vm_loose = (lum > np.float32(0.015)) & (lum < np.float32(0.98))
-            mask = vm_loose if int(np.count_nonzero(vm_loose)) >= 16 else np.ones(lum.shape, dtype=bool)
+            vm_mid = vm_base & (lum > np.float32(0.015)) & (lum < np.float32(0.96))
+            if int(np.count_nonzero(vm_mid)) >= min_valid:
+                mask = vm_mid
+            elif valid_film_mask is not None and int(np.count_nonzero(vm_base)) >= 16:
+                mask = vm_base
+            else:
+                vm_loose = (lum > np.float32(0.015)) & (lum < np.float32(0.96))
+                mask = vm_loose if int(np.count_nonzero(vm_loose)) >= 16 else np.ones(lum.shape, dtype=bool)
 
     return mask, float(np.count_nonzero(mask)) / float(max(1, total_px))
 
@@ -521,6 +526,58 @@ def _compute_stats_roi_bounds(
     base_x0 = int(W * m_frac)
     base_x1 = max(base_x0 + 1, int(W * (1.0 - m_frac)))
     if film_type not in ("color_negative", "bw_negative") or min(H, W) < 64:
+        if _is_positive_film(film_type) and src_rgb is not None and min(H, W) >= 64:
+            rgb_3 = np.repeat(src_rgb[..., None], 3, axis=2) if src_rgb.ndim == 2 else src_rgb[..., :3]
+            max_dn = 65535.0 if rgb_3.dtype == np.uint16 else (255.0 if rgb_3.dtype == np.uint8 else 1.0)
+            cx0, cx1 = int(W * 0.15), max(int(W * 0.15) + 1, int(W * 0.85))
+            cy0, cy1 = int(H * 0.15), max(int(H * 0.15) + 1, int(H * 0.85))
+            c_step = 4 if min(H, W) >= 1000 else 1
+
+            def _is_slide_border_slice(blk: np.ndarray, axis: int) -> np.ndarray:
+                bf = blk.astype(np.float32) / np.float32(max_dn)
+                lum_b = 0.299 * bf[..., 0] + 0.587 * bf[..., 1] + 0.114 * bf[..., 2]
+                med = np.median(lum_b, axis=axis)
+                std = np.std(lum_b, axis=axis)
+                is_dark = (med <= 0.030) & (std < 0.030)
+                is_glass = (med >= 0.90) & (std < 0.035)
+                return is_dark | is_glass
+
+            def _lead(flags: np.ndarray) -> int:
+                cnt = 0
+                for flag in flags:
+                    if not bool(flag):
+                        break
+                    cnt += 1
+                return cnt
+
+            max_y0 = min(base_y1 - 16, int(H * mb_frac))
+            min_y1 = max(base_y0 + 16, int(H * (1.0 - mb_frac)))
+            max_x0 = min(base_x1 - 16, int(W * mb_frac))
+            min_x1 = max(base_x0 + 16, int(W * (1.0 - mb_frac)))
+            y0, y1, x0, x1 = base_y0, base_y1, base_x0, base_x1
+            pad_y = max(2, int(H * 0.003))
+            pad_x = max(2, int(W * 0.003))
+
+            if max_y0 > base_y0:
+                n_top = _lead(_is_slide_border_slice(rgb_3[base_y0:max_y0, cx0:cx1:c_step], axis=1))
+                if n_top > 0:
+                    y0 = min(max_y0, base_y0 + n_top + pad_y)
+            if base_y1 > min_y1:
+                n_bot = _lead(_is_slide_border_slice(rgb_3[min_y1:base_y1, cx0:cx1:c_step], axis=1)[::-1])
+                if n_bot > 0:
+                    y1 = max(min_y1, base_y1 - n_bot - pad_y)
+            if max_x0 > base_x0:
+                n_left = _lead(_is_slide_border_slice(rgb_3[cy0:cy1:c_step, base_x0:max_x0], axis=0))
+                if n_left > 0:
+                    x0 = min(max_x0, base_x0 + n_left + pad_x)
+            if base_x1 > min_x1:
+                n_right = _lead(_is_slide_border_slice(rgb_3[cy0:cy1:c_step, min_x1:base_x1], axis=0)[::-1])
+                if n_right > 0:
+                    x1 = max(min_x1, base_x1 - n_right - pad_x)
+
+            if (y1 - y0) < max(16, int(H * 0.50)) or (x1 - x0) < max(16, int(W * 0.50)):
+                return base_y0, base_y1, base_x0, base_x1
+            return y0, y1, x0, x1
         return base_y0, base_y1, base_x0, base_x1
 
     cx0, cx1 = int(W * 0.15), max(int(W * 0.15) + 1, int(W * 0.85))
@@ -2018,19 +2075,26 @@ def extract_strip_calibration(
     film_type: str = "color_negative",
     black_clip_pct: float = 0.1,
     white_clip_pct: float = 0.1,
-    border_margin_frac: float = SAFE_STATS_BORDER_MARGIN_FRAC,
+    border_margin_frac: Optional[float] = None,
     reported_border_margin: Optional[float] = None,
 ) -> dict[str, Any]:
     """Extract roll/strip-wide film base, density bounds, and neutral WB gamma for color/exposure locking."""
     ft = str(film_type)
-    m = max(0.0, min(0.25, float(border_margin_frac)))
+    is_pos = _is_positive_film(ft)
+    if border_margin_frac is None:
+        m = SLIDE_STATS_BORDER_MARGIN_FRAC if is_pos else SAFE_STATS_BORDER_MARGIN_FRAC
+    else:
+        m = max(0.0, min(0.25, float(border_margin_frac)))
     margin_out = round(float(m if reported_border_margin is None else reported_border_margin), 4)
     samples: list[np.ndarray] = []
 
     if isinstance(raw_rgb, (list, tuple)):
         per_crop_valid: list[np.ndarray] = []
+        genuine_crop_valid: list[np.ndarray] = []
         total_px = 0
         valid_px = 0
+        genuine_total_px = 0
+        genuine_valid_px = 0
         for crop in raw_rgb:
             if crop is None or crop.size == 0:
                 continue
@@ -2038,14 +2102,29 @@ def extract_strip_calibration(
             h_c, w_c = rgb_src.shape[:2]
             if h_c < 2 or w_c < 2:
                 continue
-            y0 = int(h_c * m)
-            y1 = max(y0 + 1, int(h_c * (1.0 - m)))
-            x0 = int(w_c * m)
-            x1 = max(x0 + 1, int(w_c * (1.0 - m)))
+            if is_pos and m > 0.0 and min(h_c, w_c) >= 64:
+                y0, y1, x0, x1 = _compute_stats_roi_bounds(rgb_src, None, film_type=ft, margin_frac=m)
+            else:
+                y0 = int(h_c * m)
+                y1 = max(y0 + 1, int(h_c * (1.0 - m)))
+                x0 = int(w_c * m)
+                x1 = max(x0 + 1, int(w_c * (1.0 - m)))
             stride = 4 if min(h_c, w_c) >= 1000 else 1
             max_dn = 65535.0 if rgb_src.dtype == np.uint16 else 255.0
             part = np.clip(rgb_src[y0:y1:stride, x0:x1:stride].astype(np.float32) / np.float32(max_dn), 1e-5, 1.0)
             part_flat = part.reshape(-1, 3)
+            if is_pos:
+                lum_c = (
+                    np.float32(0.299) * part_flat[:, 0]
+                    + np.float32(0.587) * part_flat[:, 1]
+                    + np.float32(0.114) * part_flat[:, 2]
+                )
+                in_slide = (lum_c > np.float32(0.025)) & (lum_c < np.float32(0.92))
+                n_in_slide = int(np.count_nonzero(in_slide))
+                genuine_total_px += int(part_flat.shape[0])
+                if float(n_in_slide) / float(max(1, part_flat.shape[0])) >= 0.20:
+                    genuine_crop_valid.append(part_flat[in_slide])
+                    genuine_valid_px += n_in_slide
             vm_c, _ = _compute_film_stats_mask(part_flat, film_type=ft)
             total_px += int(part_flat.shape[0])
             valid_px += int(np.count_nonzero(vm_c))
@@ -2053,8 +2132,13 @@ def extract_strip_calibration(
                 per_crop_valid.append(part_flat[vm_c])
         if not per_crop_valid:
             raise ValueError("No valid frame crops provided for strip calibration.")
-        roi_valid = np.concatenate(per_crop_valid, axis=0)
-        valid_ratio = float(valid_px) / float(max(1, total_px))
+        if is_pos and genuine_crop_valid:
+            active_crops = genuine_crop_valid
+            valid_ratio = float(genuine_valid_px) / float(max(1, genuine_total_px))
+        else:
+            active_crops = per_crop_valid
+            valid_ratio = float(valid_px) / float(max(1, total_px))
+        roi_valid = np.concatenate(active_crops, axis=0)
 
         if ft in ("color_negative", "bw_negative"):
             base_rgb_norm = np.maximum(np.percentile(roi_valid, 99.6, axis=0), 0.03).astype(np.float32)
@@ -2103,7 +2187,17 @@ def extract_strip_calibration(
                 "valid_film_ratio": round(float(valid_ratio), 6),
             }
 
-        pcts = np.percentile(roi_valid, [float(black_clip_pct), 100.0 - float(white_clip_pct)])
+        lo_p = float(black_clip_pct)
+        hi_p = 100.0 - float(white_clip_pct)
+        exposed_crops: list[np.ndarray] = []
+        for v in active_crops:
+            if len(v) < 32:
+                continue
+            fl, fh = np.percentile(v, [lo_p, hi_p])
+            if float(fh - fl) >= 0.04:
+                exposed_crops.append(v)
+        roi_exposed = np.concatenate(exposed_crops, axis=0) if exposed_crops else roi_valid
+        pcts = np.percentile(roi_exposed, [lo_p, hi_p])
         return {
             "film_type": ft,
             "pos_lo": float(pcts[0]),
@@ -2114,10 +2208,13 @@ def extract_strip_calibration(
     else:
         rgb_src = np.repeat(raw_rgb[..., None], 3, axis=2) if raw_rgb.ndim == 2 else raw_rgb[..., :3]
         H, W = rgb_src.shape[:2]
-        y0 = int(H * m)
-        y1 = max(y0 + 1, int(H * (1.0 - m)))
-        x0 = int(W * m)
-        x1 = max(x0 + 1, int(W * (1.0 - m)))
+        if is_pos and m > 0.0 and min(H, W) >= 64:
+            y0, y1, x0, x1 = _compute_stats_roi_bounds(rgb_src, None, film_type=ft, margin_frac=m)
+        else:
+            y0 = int(H * m)
+            y1 = max(y0 + 1, int(H * (1.0 - m)))
+            x0 = int(W * m)
+            x1 = max(x0 + 1, int(W * (1.0 - m)))
         stride = 4 if min(H, W) >= 1000 else 1
         max_dn = 65535.0 if rgb_src.dtype == np.uint16 else 255.0
         roi_s = np.clip(rgb_src[y0:y1:stride, x0:x1:stride].astype(np.float32) / np.float32(max_dn), 1e-5, 1.0)
@@ -2175,7 +2272,10 @@ def _develop_to_pos_f32(
 
     film_type = str(params.film_type)
     y0, y1, x0, x1 = _compute_stats_roi_bounds(
-        raw_rgb, density_f32, film_type=film_type, margin_frac=SAFE_STATS_BORDER_MARGIN_FRAC
+        raw_rgb,
+        density_f32,
+        film_type=film_type,
+        margin_frac=(SLIDE_STATS_BORDER_MARGIN_FRAC if _is_positive_film(film_type) else SAFE_STATS_BORDER_MARGIN_FRAC),
     )
     stride = 4 if min(H, W) >= 1000 else 1
     roi_vm = (
@@ -2475,7 +2575,7 @@ def _develop_to_pos_f32(
             elif use_lock and "pos_lo" in lock and "pos_hi" in lock:
                 lo, hi = float(lock["pos_lo"]), float(lock["pos_hi"])
                 exposure_cal_mode = "locked_reused"
-                used_border_margin = float(lock.get("border_margin", SAFE_STATS_BORDER_MARGIN_FRAC))
+                used_border_margin = float(lock.get("border_margin", SLIDE_STATS_BORDER_MARGIN_FRAC))
                 lock_vfr = lock.get("valid_film_ratio")
                 if lock_vfr is not None:
                     stats_valid_film_ratio = float(lock_vfr)
@@ -2498,7 +2598,8 @@ def _develop_to_pos_f32(
                 develop_diag["applied_pos_lo"] = round(float(lo), 4)
                 develop_diag["applied_pos_hi"] = round(float(hi), 4)
             pos = np.clip((img - np.float32(lo)) / np.float32(max(hi - lo, 0.05)), np.float32(0.0), np.float32(1.0))
-            pos = np.power(pos, np.float32(1.0 / 2.2))
+            # Epson ESC/I-2 FS W (gamma_byte=0x00) already returns gamma-encoded 16-bit RGB;
+            # applying another 1/2.2 gamma causes double-gamma washout on E-6 slides.
 
         if abs(eff_ev) > 1e-3:
             pos = np.clip(pos * np.float32(2.0 ** eff_ev), np.float32(0.0), np.float32(1.0))
@@ -2833,7 +2934,7 @@ def develop_overview_preview(raw_rgb: np.ndarray, film_type: str = "color_negati
         f = np.clip(arr.astype(np.float32), 0.0, 1.0)
 
     if _is_positive_film(film_type):
-        return np.clip(np.power(np.clip(f, 0.0, 1.0), np.float32(1.0 / 2.2)) * 255.0, 0.0, 255.0).astype(np.uint8)
+        return np.clip(f * np.float32(255.0) + np.float32(0.5), 0.0, 255.0).astype(np.uint8)
 
     h, w = f.shape[:2]
     lum = f.mean(axis=2)

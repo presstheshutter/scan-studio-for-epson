@@ -2040,10 +2040,10 @@ class TestEpsonStudioGui(unittest.TestCase):
             self.assertEqual(contrast_param_to_slider(p_val), s_val)
 
         # 3. Empirical contrast direction: right (+) increases separation, left (-) decreases it
-        # Use positive film with slide_auto_levels=False and midtone patches (~0.25 and ~0.75 after 1/2.2 gamma)
+        # Use positive film with slide_auto_levels=False and midtone patches (~0.25 and ~0.75 in Epson gamma space)
         img = np.empty((64, 64, 3), dtype=np.uint16)
-        low_dn = int(round((0.25 ** 2.2) * 65535))
-        high_dn = int(round((0.75 ** 2.2) * 65535))
+        low_dn = int(round(0.25 * 65535))
+        high_dn = int(round(0.75 * 65535))
         img[:, :32, :] = low_dn
         img[:, 32:, :] = high_dn
 
@@ -4473,6 +4473,150 @@ class TestPresetsAndFrameAutoFit(unittest.TestCase):
             finally:
                 win.close()
                 QCoreApplication.processEvents()
+
+    def test_positive_slide_pos_lo_hi_excludes_holder_glass_and_preserves_edge_sky(self) -> None:
+        from epson_studio.processing import RenderParams, develop_film_frame, extract_strip_calibration
+
+        def _make_slide(lo: float, hi: float, sky_top_frac: float = 0.0, border_dark: float = 0.0, border_glass: float = 0.0) -> np.ndarray:
+            h, w = 200, 200
+            yy = np.linspace(0.0, 1.0, h, dtype=np.float32)[:, None]
+            xx = np.linspace(0.0, 1.0, w, dtype=np.float32)[None, :]
+            base = lo + (hi - lo) * (0.2 + 0.6 * yy + 0.2 * xx)
+            img = np.stack([base, base * 0.95, base * 0.90], axis=-1)
+            if sky_top_frac > 0.0:
+                img[: int(h * sky_top_frac), :] = 0.78
+            if border_dark > 0.0:
+                b = int(h * border_dark)
+                img[:b, :] = 0.008
+                img[-b:, :] = 0.008
+                img[:, :b] = 0.008
+                img[:, -b:] = 0.008
+            if border_glass > 0.0:
+                b = int(h * border_glass)
+                img[:b, :] = 0.95
+            return np.clip(np.rint(img * 65535.0), 0, 65535).astype(np.uint16)
+
+        # 1. Bright sky in top 8% must not be trimmed away by an overly wide fixed border margin.
+        s_sky = _make_slide(0.02, 0.35, sky_top_frac=0.08)
+        d_sky: dict = {}
+        develop_film_frame(s_sky, RenderParams(film_type="positive"), ir_diag=d_sky)
+        self.assertGreaterEqual(float(d_sky["applied_pos_hi"]), 0.72)
+
+        # 2. Loosely framed slide with 14% dark holder + 14% bare glass leak must exclude both borders.
+        s_dirty = _make_slide(0.04, 0.50)
+        s_dirty[:28, :] = int(0.95 * 65535)
+        s_dirty[-28:, :] = int(0.008 * 65535)
+        d_dirty: dict = {}
+        develop_film_frame(s_dirty, RenderParams(film_type="positive"), ir_diag=d_dirty)
+        self.assertGreater(float(d_dirty["applied_pos_lo"]), 0.025)
+        self.assertLess(float(d_dirty["applied_pos_hi"]), 0.85)
+
+        # 3. Single-frame extract_strip_calibration must match per-frame _develop_to_pos_f32.
+        cal_single = extract_strip_calibration(s_dirty, film_type="positive")
+        self.assertAlmostEqual(float(cal_single["pos_lo"]), float(d_dirty["applied_pos_lo"]), delta=0.005)
+        self.assertAlmostEqual(float(cal_single["pos_hi"]), float(d_dirty["applied_pos_hi"]), delta=0.005)
+
+    def test_positive_slide_color_lock_excludes_empty_dark_and_glass_slots(self) -> None:
+        from unittest.mock import patch
+
+        from epson_studio.gui.scan_controls_panel import extract_holder_calibration
+        from epson_studio.gui.workers import ExportWorker
+        from epson_studio.models import ScanResult
+        from epson_studio.processing import RenderParams, extract_strip_calibration
+
+        def _make_slide(lo: float, hi: float) -> np.ndarray:
+            h, w = 128, 128
+            yy = np.linspace(0.0, 1.0, h, dtype=np.float32)[:, None]
+            xx = np.linspace(0.0, 1.0, w, dtype=np.float32)[None, :]
+            base = lo + (hi - lo) * (0.2 + 0.6 * yy + 0.2 * xx)
+            img = np.stack([base, base * 0.95, base * 0.90], axis=-1)
+            return np.clip(np.rint(img * 65535.0), 0, 65535).astype(np.uint16)
+
+        slides = [_make_slide(0.02, 0.72), _make_slide(0.02, 0.55), _make_slide(0.02, 0.42)]
+        empty_dark = [np.full((128, 128, 3), int(0.008 * 65535), dtype=np.uint16) for _ in range(9)]
+        empty_glass = [np.full((128, 128, 3), int(0.99 * 65535), dtype=np.uint16) for _ in range(9)]
+
+        c_clean = extract_strip_calibration(slides, film_type="positive", border_margin_frac=0.0)
+        c_dark = extract_strip_calibration(slides + empty_dark, film_type="positive", border_margin_frac=0.0)
+        c_glass = extract_strip_calibration(slides + empty_glass, film_type="positive", border_margin_frac=0.0)
+
+        self.assertAlmostEqual(c_dark["pos_lo"], c_clean["pos_lo"], delta=0.005)
+        self.assertAlmostEqual(c_dark["pos_hi"], c_clean["pos_hi"], delta=0.005)
+        self.assertAlmostEqual(c_glass["pos_lo"], c_clean["pos_lo"], delta=0.005)
+        self.assertAlmostEqual(c_glass["pos_hi"], c_clean["pos_hi"], delta=0.005)
+        self.assertLess(c_dark["valid_film_ratio"], 0.6)
+        self.assertLess(c_glass["valid_film_ratio"], 0.6)
+
+        # Also verify extract_holder_calibration filters empty slots in a 12-frame slide holder.
+        scanned = {
+            i + 1: ScanResult(
+                rgb=arr, ir=None, dpi=300, bit_depth=16,
+                width_px=128, height_px=128, x_mm=0.0, y_mm=0.0, w_mm=36.0, h_mm=24.0,
+            )
+            for i, arr in enumerate(slides + empty_dark)
+        }
+        cal_holder, n_used = extract_holder_calibration(None, scanned, [], film_type="positive")
+        self.assertIsNotNone(cal_holder)
+        self.assertEqual(n_used, 3)
+        assert cal_holder is not None
+        self.assertAlmostEqual(float(cal_holder["border_margin"]), 0.06, places=4)
+
+        # Verify ExportWorker logs pos_lo and pos_hi inside lock_cal for positive slides.
+        logged: list[tuple[str, dict]] = []
+        with tempfile.TemporaryDirectory() as tmpdir:
+            worker = ExportWorker()
+            worker.enqueue({
+                "frame_index": 1,
+                "save_num": 1,
+                "result": scanned[1],
+                "params": RenderParams(film_type="positive", locked_calibration=cal_holder),
+                "out_dir": tmpdir,
+                "prefix": "slide_test",
+                "fmt": "tif",
+            })
+            worker.stop()
+            with patch("epson_studio.gui.workers.append_scan_debug_log", side_effect=lambda ev, pl: logged.append((ev, pl))):
+                worker.run()
+        diag_events = [pl for ev, pl in logged if ev == "export_ir_diag"]
+        self.assertEqual(len(diag_events), 1)
+        self.assertIn("lock_cal", diag_events[0])
+        self.assertIn("pos_lo", diag_events[0]["lock_cal"])
+        self.assertIn("pos_hi", diag_events[0]["lock_cal"])
+
+    def test_positive_slide_no_double_gamma_washout(self) -> None:
+        from epson_studio.gui.scan_controls_panel import render_base_overview_u8
+        from epson_studio.models import ScanResult
+        from epson_studio.processing import RenderParams, develop_film_frame, develop_overview_preview
+
+        # Synthetic GT-X900 gamma-encoded E-6 slide matching measured screenshot distribution:
+        # shadow ~0.13, midtone ~0.43, highlight ~0.86
+        h, w = 120, 120
+        yy = np.linspace(0.13, 0.86, h, dtype=np.float32)[:, None]
+        img_f = np.repeat(yy[..., None], w, axis=1)
+        img_f = np.repeat(img_f, 3, axis=2)
+        raw = np.clip(np.rint(img_f * 65535.0), 0, 65535).astype(np.uint16)
+
+        ov = develop_overview_preview(raw, film_type="positive")
+        self.assertLess(float(ov[:10].mean()), 45.0)
+        self.assertAlmostEqual(float(ov[h // 2 - 2 : h // 2 + 2].mean()), 126.0, delta=6.0)
+
+        out_no_al = develop_film_frame(raw, RenderParams(film_type="positive", slide_auto_levels=False), output_16bit=False)
+        self.assertLess(float(out_no_al[:10].mean()), 45.0)
+        self.assertAlmostEqual(float(out_no_al[h // 2 - 2 : h // 2 + 2].mean()), 126.0, delta=6.0)
+
+        out_al = develop_film_frame(raw, RenderParams(film_type="positive", slide_auto_levels=True), output_16bit=False)
+        self.assertLess(float(out_al[:10].mean()), 30.0)
+        self.assertAlmostEqual(float(out_al[h // 2 - 2 : h // 2 + 2].mean()), 128.0, delta=8.0)
+
+        res = ScanResult(
+            rgb=raw, ir=None, dpi=150, bit_depth=16,
+            width_px=w, height_px=h, x_mm=0.0, y_mm=0.0, w_mm=56.0, h_mm=70.0,
+        )
+        base_u8 = render_base_overview_u8(res, film_type="positive", develop_negative=False)
+        self.assertIsNotNone(base_u8)
+        assert base_u8 is not None
+        self.assertLess(float(base_u8[:10].mean()), 45.0)
+        self.assertAlmostEqual(float(base_u8[h // 2 - 2 : h // 2 + 2].mean()), 126.0, delta=6.0)
 
 
 if __name__ == "__main__":
