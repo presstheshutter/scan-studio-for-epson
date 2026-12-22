@@ -60,9 +60,45 @@ jobs:
           }
 
       - name: Run unit & headless GUI tests
-        env:
-          QT_QPA_PLATFORM: offscreen
-        run: python -m unittest discover -s tests -v
+        run: |
+          $qtPaths = @(python -c "import os, PyQt5; d = os.path.join(os.path.dirname(PyQt5.__file__), 'Qt5'); print(os.path.join(d, 'bin')); print(os.path.join(d, 'plugins')); print(os.path.join(d, 'plugins', 'platforms'))")
+          $qtBin = $qtPaths[0].Trim()
+          $qtPlugins = $qtPaths[1].Trim()
+          $qtPlatforms = $qtPaths[2].Trim()
+          if (Test-Path $qtBin) {
+            $env:PATH = "$qtBin;$env:PATH"
+          }
+          $env:QT_PLUGIN_PATH = $qtPlugins
+          $env:QT_QPA_PLATFORM_PLUGIN_PATH = $qtPlatforms
+          $env:QT_OPENGL = "software"
+          $env:QT_ASSUME_STDERR_HAS_CONSOLE = "1"
+          Write-Host "QT bin: $qtBin"
+          Write-Host "QT plugins: $qtPlugins"
+          Write-Host "QT platforms: $qtPlatforms"
+          if (Test-Path $qtPlatforms) {
+            Get-ChildItem $qtPlatforms | Select-Object -ExpandProperty Name | Write-Host
+          }
+          $probe = 'import sys, cv2, numpy; from PyQt5.QtCore import qInstallMessageHandler; from PyQt5.QtWidgets import QApplication; h = lambda m, c, msg: print("QT[" + str(m) + "]: " + msg, file=sys.stderr, flush=True); qInstallMessageHandler(h); app = QApplication([]); print("QT_PROBE_OK", app.platformName()); qInstallMessageHandler(None); del app'
+          $selectedPlatform = $null
+          $env:QT_DEBUG_PLUGINS = "1"
+          foreach ($plat in @('offscreen', 'windows', 'minimal')) {
+            $env:QT_QPA_PLATFORM = $plat
+            Write-Host "Probing Qt platform: $plat"
+            $probe | python -X faulthandler -
+            if ($LASTEXITCODE -eq 0) {
+              $selectedPlatform = $plat
+              break
+            }
+            Write-Warning "Qt platform '$plat' failed probe with exit code $LASTEXITCODE"
+          }
+          Remove-Item Env:QT_DEBUG_PLUGINS -ErrorAction SilentlyContinue
+          if (-not $selectedPlatform) {
+            throw "No Qt platform plugin could be initialized."
+          }
+          $env:QT_QPA_PLATFORM = $selectedPlatform
+          Write-Host "Using QT_QPA_PLATFORM=$selectedPlatform"
+          python -X faulthandler -m unittest discover -s tests -v
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Generate Windows PE version info
         run: python build_version_info.py --output build/version_info.txt
@@ -193,7 +229,7 @@ jobs:
       - name: Run unit & headless GUI tests
         env:
           QT_QPA_PLATFORM: offscreen
-        run: python -m unittest discover -s tests -v
+        run: python -X faulthandler -m unittest discover -s tests -v
 
       - name: Build ScanStudioForEpson.app with PyInstaller
         run: |
