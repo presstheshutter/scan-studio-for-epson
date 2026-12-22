@@ -188,8 +188,8 @@ class EpsonScanner(EpsonScannerBase):
     IR_MODE_POST_UNLOCK_DELAY_S: float = 0.1
     HANDSHAKE_READ_TIMEOUT_S: int = 25
     HANDSHAKE_WRITE_TIMEOUT_S: int = 10
-    WARMUP_POLL_READ_TIMEOUT_S: int = 5
-    WARMUP_POLL_WRITE_TIMEOUT_S: int = 5
+    WARMUP_POLL_READ_TIMEOUT_S: int = 25
+    WARMUP_POLL_WRITE_TIMEOUT_S: int = 10
     WARMUP_MAX_CONSECUTIVE_IO_ERRORS: int = 3
     POST_IR_COOLDOWN_DELAY_S: float = 2.0
     STATUS_146_RETRY_DELAY_S: float = 2.5
@@ -586,9 +586,16 @@ class EpsonScanner(EpsonScannerBase):
         progress_cb: Optional[Callable[[float, str], None]] = None,
         timeout_s: float = 90.0,
         poll_interval_s: float = 3.0,
+        initial_delay: bool = False,
     ) -> EpsonStatus:
         """Poll FS F until the scanner's lamp warm-up finishes or raises on fatal error/timeout."""
         t0 = time.monotonic()
+        if initial_delay and poll_interval_s > 0.0:
+            if cancel_event is not None and cancel_event.is_set():
+                raise InterruptedError("사용자 요청으로 Epson 예열 대기가 중단되었습니다.")
+            if progress_cb is not None:
+                progress_cb(0.0, "Epson 램프 예열 중... (0s)")
+            self._settle_delay(poll_interval_s, cancel_event)
         consecutive_transient = 0
         consecutive_io_errors = 0
         while True:
@@ -1083,7 +1090,11 @@ class EpsonScanner(EpsonScannerBase):
                     )
                     if attempt >= 3:
                         raise EpsonTransportError(f"Epson 램프 예열 재시도 초과(status=0x{hdr.status:02x}): {label}")
-                    self.wait_until_warm(cancel_event=cancel_event, progress_cb=progress_cb)
+                    self.wait_until_warm(
+                        cancel_event=cancel_event,
+                        progress_cb=progress_cb,
+                        initial_delay=True,
+                    )
                     if color_mode == "ir" and hdr.status == 146:
                         retry_delay = max(self.STATUS_146_RETRY_DELAY_S, self.IR_STATUS_146_RETRY_DELAY_S)
                         self._settle_delay(retry_delay, cancel_event)

@@ -2838,7 +2838,103 @@ class TestEpsonStudioGui(unittest.TestCase):
         self.assertEqual(tr.reset_pipe_calls, 0)
         self.assertEqual(tr.can_calls, 0)
         self.assertEqual((tr._read_timeout_s, tr._write_timeout_s), (120, 15))
+        self.assertGreaterEqual(EpsonScanner.WARMUP_POLL_READ_TIMEOUT_S, 25)
+        self.assertGreaterEqual(EpsonScanner.WARMUP_POLL_WRITE_TIMEOUT_S, 10)
         self.assertIn((EpsonScanner.WARMUP_POLL_READ_TIMEOUT_S, EpsonScanner.WARMUP_POLL_WRITE_TIMEOUT_S), tr.timeout_history)
+
+        # Verify initial_delay=True waits before the first FS F and respects cancel_event
+        order: list[tuple[str, float]] = []
+        tr_init = _TransientWarmTransport()
+        tr_init.fsf_calls = 3  # next call returns fsf_ready
+        orig_write = tr_init.write
+
+        def _spy_write(data: bytes) -> int:
+            if data == CMD_FS_STATUS:
+                order.append(("FS_F", 0.0))
+            return orig_write(data)
+
+        tr_init.write = _spy_write  # type: ignore[method-assign]
+        sc_init = EpsonScanner(tr_init)
+        sc_init.open()
+        sc_init._settle_delay = lambda secs, cancel_event=None: order.append(("DELAY", float(secs)))  # type: ignore[method-assign]
+        st_init = sc_init.wait_until_warm(poll_interval_s=3.0, initial_delay=True)
+        self.assertFalse(st_init.warming_up)
+        self.assertEqual(order[0], ("DELAY", 3.0))
+        self.assertEqual(order[1], ("FS_F", 0.0))
+
+        order.clear()
+        cancel_ev = threading.Event()
+        cancel_ev.set()
+        with self.assertRaises(InterruptedError):
+            sc_init.wait_until_warm(cancel_event=cancel_ev, poll_interval_s=3.0, initial_delay=True)
+        self.assertEqual(order, [])
+
+        # Verify _run_esci2_pass_once() calls wait_until_warm(..., initial_delay=True) on status=146 + warming_up
+        w_px = mm_to_epson_px(2.0, 300)
+        h_px = mm_to_epson_px(2.0, 300)
+        hdr_146 = bytes.fromhex("0292000000000000000000000000")
+        hdr_ok = struct.pack("<BBIII", STX, 0x12, w_px * h_px * 3 * 2, 1, 0)
+        blk_ok = np.zeros((h_px, w_px, 3), dtype="<u2").tobytes() + b"\x00"
+
+        class _InitDelaySpyTransport(EpsonTransport):
+            def __init__(self) -> None:
+                super().__init__()
+                self._open = False
+                self._rx = bytearray()
+                self.fsg_calls = 0
+
+            @property
+            def is_open(self) -> bool:
+                return self._open
+
+            def open(self) -> EpsonDeviceSummary:
+                self._open = True
+                self.summary = EpsonDeviceSummary(device_path="mock://v700", model_name="GT-X900", product_code="V700")
+                return self.summary
+
+            def close(self) -> None:
+                self._open = False
+
+            def set_timeouts(self, read_s: int, write_s: int, event_s: int = 5) -> None:
+                return
+
+            def write(self, data: bytes) -> int:
+                payload = bytes(data)
+                if payload == CMD_FS_SET_PARAMS or len(payload) == 64:
+                    self._rx.append(ACK)
+                elif payload == CMD_FS_SCAN:
+                    self.fsg_calls += 1
+                    if self.fsg_calls == 1:
+                        self._rx.extend(hdr_146)
+                    else:
+                        self._rx.extend(hdr_ok)
+                        self._rx.extend(blk_ok)
+                elif payload == CMD_FS_STATUS:
+                    self._rx.extend(fsf_warm)
+                return len(payload)
+
+            def read(self, size: int, exact: bool = False) -> bytes:
+                out = bytes(self._rx[:size])
+                del self._rx[:size]
+                return out
+
+        tr_pass = _InitDelaySpyTransport()
+        sc_pass = EpsonScanner(tr_pass)
+        sc_pass.open()
+        seen_initial_delay: list[bool] = []
+
+        def _fake_wait(**kw):
+            seen_initial_delay.append(bool(kw.get("initial_delay", False)))
+            return parse_fs_status(fsf_ready)
+
+        sc_pass.wait_until_warm = _fake_wait  # type: ignore[method-assign]
+        raw_pass = sc_pass._run_esci2_pass(
+            x_px=0, y_px=0, w_px=w_px, h_px=h_px, dpi=300,
+            color_mode="rgb", film_type="color_negative",
+            cancel_event=None, progress_cb=None, label="mock-init-delay",
+        )
+        self.assertEqual(len(raw_pass), w_px * h_px * 3 * 2)
+        self.assertEqual(seen_initial_delay, [True])
 
     def test_handshake_uses_short_timeout_and_restores_before_block_read(self) -> None:
         w_px = mm_to_epson_px(2.0, 300)
