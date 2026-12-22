@@ -2,7 +2,7 @@
 """Pure geometry, AABB calculation, and rotated RGB/IR crop helpers for FrameBox."""
 from __future__ import annotations
 
-from dataclasses import replace
+from dataclasses import dataclass, replace
 import math
 from typing import Optional, Sequence
 
@@ -519,3 +519,153 @@ def plan_two_phase_ir_chunks(
     if cur:
         chunks.append(cur)
     return chunks
+
+
+DEFAULT_STRIP_ONESHOT_BUDGET_BYTES: int = 800 * 1024 * 1024  # 800 MiB
+MAX_ESCI2_PASS_BYTES: int = 0xE000_0000
+DEFAULT_STRIP_MIN_FILL_RATIO: float = 0.60
+DEFAULT_STRIP_MIN_X_OVERLAP: float = 0.65
+DEFAULT_STRIP_MAX_WIDTH_GROWTH: float = 1.25
+
+
+@dataclass(frozen=True)
+class StripScanGroup:
+    """One vertical-strip scan pass covering 1 or more X-aligned frame windows."""
+
+    frame_positions: list[int]
+    union_window_mm: tuple[float, float, float, float]
+
+
+def plan_vertical_strip_groups(
+    windows_mm: Sequence[tuple[float, float, float, float]],
+    dpi: int,
+    area_w_mm: float,
+    area_h_mm: float,
+    *,
+    option_unit: str = "tpu",
+    budget_bytes: int = DEFAULT_STRIP_ONESHOT_BUDGET_BYTES,
+    min_fill_ratio: float = DEFAULT_STRIP_MIN_FILL_RATIO,
+) -> list[StripScanGroup]:
+    """Group X-aligned consecutive frames into RAM-budgeted vertical one-shot strip passes."""
+    if not windows_mm:
+        return []
+    eff_budget = max(1, min(int(budget_bytes), MAX_ESCI2_PASS_BYTES))
+
+    # 1. Bucket frames into X-aligned vertical columns preserving first-seen order.
+    columns: list[list[object]] = []  # [col_x0, col_x1, list[int]]
+    for idx, (x, _y, w, _h) in enumerate(windows_mm):
+        x0 = float(x)
+        x1 = x0 + float(w)
+        matched = False
+        for col in columns:
+            cx0 = float(col[0])  # type: ignore[arg-type]
+            cx1 = float(col[1])  # type: ignore[arg-type]
+            col_w = max(1e-6, cx1 - cx0)
+            ov_x = min(cx1, x1) - max(cx0, x0)
+            merged_w = max(cx1, x1) - min(cx0, x0)
+            if (
+                ov_x >= min(col_w, float(w)) * DEFAULT_STRIP_MIN_X_OVERLAP
+                and merged_w <= max(col_w, float(w)) * DEFAULT_STRIP_MAX_WIDTH_GROWTH
+            ):
+                col[0] = min(cx0, x0)
+                col[1] = max(cx1, x1)
+                col[2].append(idx)  # type: ignore[union-attr]
+                matched = True
+                break
+        if not matched:
+            columns.append([x0, x1, [idx]])
+
+    # 2. Within each column (sorted top-to-bottom), greedily merge within RAM/fill/bounds limits.
+    groups: list[StripScanGroup] = []
+    for _cx0, _cx1, pos_list in columns:
+        sorted_pos = sorted(pos_list, key=lambda i: float(windows_mm[i][1]))  # type: ignore[arg-type]
+        cur_pos: list[int] = []
+        cur_area = 0.0
+        cur_win: Optional[tuple[float, float, float, float]] = None
+
+        for pos in sorted_pos:
+            fx, fy, fw, fh = (float(v) for v in windows_mm[pos])
+            f_area = max(0.0, fw * fh)
+            if not cur_pos or cur_win is None:
+                cur_pos = [pos]
+                cur_area = f_area
+                cur_win = (fx, fy, fw, fh)
+                continue
+
+            ux0 = min(cur_win[0], fx)
+            uy0 = min(cur_win[1], fy)
+            ux1 = max(cur_win[0] + cur_win[2], fx + fw)
+            uy1 = max(cur_win[1] + cur_win[3], fy + fh)
+            uw = ux1 - ux0
+            uh = uy1 - uy0
+            union_area = max(1e-6, uw * uh)
+            est_bytes = estimate_rgb_frame_bytes(uw, uh, dpi)
+            fill_ok = ((cur_area + f_area) / union_area) >= float(min_fill_ratio)
+
+            valid_win: Optional[tuple[float, float, float, float]] = None
+            if est_bytes <= eff_budget and fill_ok:
+                try:
+                    valid_win = validate_scan_window_mm(
+                        ux0, uy0, uw, uh, area_w_mm, area_h_mm, option_unit=option_unit
+                    )
+                except ScanCoordinateError:
+                    valid_win = None
+
+            if valid_win is not None:
+                cur_pos.append(pos)
+                cur_area += f_area
+                cur_win = valid_win
+            else:
+                groups.append(StripScanGroup(frame_positions=cur_pos, union_window_mm=cur_win))
+                cur_pos = [pos]
+                cur_area = f_area
+                cur_win = (fx, fy, fw, fh)
+
+        if cur_pos and cur_win is not None:
+            groups.append(StripScanGroup(frame_positions=cur_pos, union_window_mm=cur_win))
+
+    return groups
+
+
+def slice_scan_result_from_strip(
+    strip_res: ScanResult,
+    child_window_mm: tuple[float, float, float, float],
+) -> ScanResult:
+    """Slice an owned contiguous child ScanResult (RGB + optional IR) from a vertical strip scan."""
+    fx, fy, fw, fh = (float(v) for v in child_window_mm)
+    strip_h, strip_w = strip_res.rgb.shape[:2]
+    px_per_mm_x = strip_w / max(1e-6, float(strip_res.w_mm))
+    px_per_mm_y = strip_h / max(1e-6, float(strip_res.h_mm))
+
+    c0 = max(0, min(strip_w - 2, int(round((fx - float(strip_res.x_mm)) * px_per_mm_x))))
+    r0 = max(0, min(strip_h - 1, int(round((fy - float(strip_res.y_mm)) * px_per_mm_y))))
+    target_w = max(2, mm_to_epson_px(fw, strip_res.dpi) & ~1)
+    target_h = max(1, mm_to_epson_px(fh, strip_res.dpi))
+
+    c1 = min(strip_w, c0 + target_w)
+    if c1 - c0 < 2:
+        c0 = max(0, c1 - 2)
+    r1 = min(strip_h, r0 + target_h)
+    if r1 <= r0:
+        r0 = max(0, r1 - 1)
+
+    sub_rgb = np.ascontiguousarray(strip_res.rgb[r0:r1, c0:c1].copy())
+    sub_ir: Optional[np.ndarray] = None
+    if strip_res.ir is not None and strip_res.ir.size > 0:
+        sub_ir = np.ascontiguousarray(strip_res.ir[r0:r1, c0:c1].copy())
+
+    ax = float(strip_res.x_mm) + c0 / px_per_mm_x
+    ay = float(strip_res.y_mm) + r0 / px_per_mm_y
+    aw = (c1 - c0) / px_per_mm_x
+    ah = (r1 - r0) / px_per_mm_y
+    return replace(
+        strip_res,
+        rgb=sub_rgb,
+        ir=sub_ir,
+        width_px=int(c1 - c0),
+        height_px=int(r1 - r0),
+        x_mm=ax,
+        y_mm=ay,
+        w_mm=aw,
+        h_mm=ah,
+    )

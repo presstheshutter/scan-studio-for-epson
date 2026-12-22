@@ -2751,6 +2751,7 @@ class TestEpsonStudioGui(unittest.TestCase):
             export_worker=exp,
             export_sync_event=sync_ev,
             inter_frame_delay_s=0.05,
+            strip_oneshot=False,
         )
 
         def _on_frame(fidx: int, _res) -> None:
@@ -3258,6 +3259,7 @@ class TestEpsonStudioGui(unittest.TestCase):
             export_worker=exp,
             export_sync_event=sync_ev,
             inter_frame_delay_s=0.0,
+            strip_oneshot=False,
         )
 
         def _on_frame(fidx: int, res) -> None:
@@ -3304,6 +3306,7 @@ class TestEpsonStudioGui(unittest.TestCase):
             scan_cfg={"dpi": 300, "include_ir": True},
             inter_frame_delay_s=0.0,
             rgb_budget_bytes=int(one_frame_bytes * 2.5),
+            strip_oneshot=False,
         )
         worker2.start()
         worker2.wait(5000)
@@ -3506,6 +3509,193 @@ class TestEpsonStudioGui(unittest.TestCase):
                 color_mode="rgb", film_type="color_negative",
                 cancel_event=cancel_ev, progress_cb=None, label="mock-nak-cancel",
             )
+
+    def test_zero_copy_preallocated_bytearray_unpack(self) -> None:
+        rgb_src = np.arange(2 * 3 * 3, dtype="<u2").reshape((2, 3, 3))
+        rgb_buf = bytearray(rgb_src.tobytes())
+        rgb_out = unpack_epson_16bit_rgb(rgb_buf, 3, 2)
+        self.assertTrue(np.shares_memory(rgb_out, rgb_buf))
+        self.assertTrue(rgb_out.flags.writeable)
+        np.testing.assert_array_equal(rgb_out, rgb_src)
+
+        ir_src = np.arange(2 * 3, dtype="<u2").reshape((2, 3))
+        ir_buf = bytearray(ir_src.tobytes())
+        ir_out = unpack_epson_16bit_ir(ir_buf, 3, 2)
+        self.assertTrue(np.shares_memory(ir_out, ir_buf))
+        self.assertTrue(ir_out.flags.writeable)
+        np.testing.assert_array_equal(ir_out, ir_src)
+
+        # Verify EpsonScanner._run_esci2_pass() returns pre-allocated bytearray across multiple blocks
+        w_px, h_px = 4, 2
+        expected = np.arange(h_px * w_px * 3, dtype="<u2").reshape((h_px, w_px, 3))
+        raw_exp = expected.tobytes()
+        blk_sz = 24
+        hdr = struct.pack("<BBIII", STX, 0x12, blk_sz, 2, 0)
+
+        class _MultiBlockTransport(EpsonTransport):
+            def __init__(self) -> None:
+                super().__init__()
+                self._open = False
+                self._rx = bytearray()
+                self._acks = 0
+
+            @property
+            def is_open(self) -> bool:
+                return self._open
+
+            def open(self) -> EpsonDeviceSummary:
+                self._open = True
+                self.summary = EpsonDeviceSummary(device_path="mock://v700", model_name="GT-X900", product_code="V700")
+                return self.summary
+
+            def close(self) -> None:
+                self._open = False
+
+            def set_timeouts(self, read_s: int, write_s: int, event_s: int = 5) -> None:
+                return
+
+            def write(self, data: bytes) -> int:
+                payload = bytes(data)
+                if payload == CMD_FS_SET_PARAMS or len(payload) == 64:
+                    self._rx.append(ACK)
+                elif payload == CMD_FS_SCAN:
+                    self._rx.extend(hdr)
+                    self._rx.extend(raw_exp[:blk_sz] + b"\x00")
+                elif payload == bytes([ACK]):
+                    self._acks += 1
+                    self._rx.extend(raw_exp[blk_sz:] + b"\x00")
+                return len(payload)
+
+            def read(self, size: int, exact: bool = False) -> bytes:
+                out = bytes(self._rx[:size])
+                del self._rx[:size]
+                return out
+
+        sc = EpsonScanner(_MultiBlockTransport())
+        sc.open()
+        raw = sc._run_esci2_pass(
+            x_px=0, y_px=0, w_px=w_px, h_px=h_px, dpi=300,
+            color_mode="rgb", film_type="color_negative",
+            cancel_event=None, progress_cb=None, label="mock-prealloc",
+        )
+        self.assertIsInstance(raw, bytearray)
+        got = unpack_epson_16bit_rgb(raw, w_px, h_px)
+        self.assertTrue(np.shares_memory(got, raw))
+        np.testing.assert_array_equal(got, expected)
+
+    def test_plan_vertical_strip_groups_layouts_and_guards(self) -> None:
+        from epson_studio.frame_geometry import plan_vertical_strip_groups
+
+        # 1. 120 6x4.5 4 cuts (1 column) @ 2400 DPI -> 1 single strip of 4 (<= 800 MiB)
+        f120 = [(57.0, 49.0 + i * 47.0, 59.0, 45.0) for i in range(4)]
+        g120 = plan_vertical_strip_groups(f120, 2400, 149.0, 246.0)
+        self.assertEqual([g.frame_positions for g in g120], [[0, 1, 2, 3]])
+
+        # 2. 135 24 cuts (4 columns x 6 cuts, passed in row-major order!) @ 2400 DPI -> 4 strips of 6
+        f135_rowmajor = [
+            (10.0 + col * 30.0, 10.0 + row * 38.0, 24.0, 36.0)
+            for row in range(6)
+            for col in range(4)
+        ]
+        g135_2400 = plan_vertical_strip_groups(f135_rowmajor, 2400, 149.0, 246.0)
+        self.assertEqual(len(g135_2400), 4)
+        self.assertTrue(all(len(g.frame_positions) == 6 for g in g135_2400))
+
+        # 3. 135 24 cuts @ 4800 DPI -> 8 strips (4+2 per column, each <= 800 MiB)
+        from epson_studio.frame_geometry import DEFAULT_STRIP_ONESHOT_BUDGET_BYTES, estimate_rgb_frame_bytes
+
+        g135_4800 = plan_vertical_strip_groups(f135_rowmajor, 4800, 149.0, 246.0)
+        self.assertEqual(len(g135_4800), 8)
+        self.assertEqual([len(g.frame_positions) for g in g135_4800], [4, 2] * 4)
+        self.assertTrue(
+            all(
+                estimate_rgb_frame_bytes(g.union_window_mm[2], g.union_window_mm[3], 4800)
+                <= DEFAULT_STRIP_ONESHOT_BUDGET_BYTES
+                for g in g135_4800
+            )
+        )
+
+        # 4. Sparse frames (Cut 1 at y=10 + Cut 6 at y=202) -> fill ratio < 0.60 -> NOT merged
+        sparse = [(20.0, 10.0, 24.0, 36.0), (20.0, 202.0, 24.0, 36.0)]
+        g_sparse = plan_vertical_strip_groups(sparse, 2400, 149.0, 246.0)
+        self.assertEqual([g.frame_positions for g in g_sparse], [[0], [1]])
+
+    def test_vertical_strip_oneshot_worker_crop_rotation_and_multistrip_ir(self) -> None:
+        from epson_studio.gui.workers import FlatbedScanWorker
+
+        calls: list[tuple[str, float, float, float, float]] = []
+        last_strip_rgb: list[np.ndarray] = []
+
+        class _StripSpySim(SimulatedEpsonScanner):
+            def scan_window(self, x_mm, y_mm, w_mm, h_mm, dpi=300, include_ir=True, **kw):
+                tag = "rgb_ir" if include_ir else "rgb"
+                calls.append((tag, float(x_mm), float(y_mm), float(w_mm), float(h_mm)))
+                res = super().scan_window(x_mm, y_mm, w_mm, h_mm, dpi=dpi, include_ir=include_ir, **kw)
+                last_strip_rgb.append(res.rgb)
+                return res
+
+            def scan_window_ir_only(self, x_mm, y_mm, w_mm, h_mm, dpi=300, target_shape=None, **kw):
+                calls.append(("ir", float(x_mm), float(y_mm), float(w_mm), float(h_mm)))
+                return super().scan_window_ir_only(
+                    x_mm, y_mm, w_mm, h_mm, dpi=dpi, target_shape=target_shape, **kw
+                )
+
+        # Case 1: 4 cuts in 1 column (with 1 rotated frame at 12 deg) -> 1 single RGB+IR strip pass!
+        frames_1col = [
+            FrameBox(1, 50.0, 20.0, 30.0, 24.0, True, 0.0),
+            FrameBox(2, 50.0, 46.0, 30.0, 24.0, True, 12.0),
+            FrameBox(3, 50.0, 74.0, 30.0, 24.0, True, 0.0),
+            FrameBox(4, 50.0, 100.0, 30.0, 24.0, True, 0.0),
+        ]
+        emitted: list[tuple[int, ScanResult]] = []
+        w1 = FlatbedScanWorker(
+            _StripSpySim(),
+            "scan_frames",
+            frames=frames_1col,
+            scan_cfg={"dpi": 300, "include_ir": True},
+            inter_frame_delay_s=0.0,
+        )
+        w1.frameScanned.connect(lambda fidx, res: emitted.append((fidx, res)))
+        w1.start()
+        w1.wait(5000)
+        QCoreApplication.processEvents()
+
+        self.assertEqual([c[0] for c in calls], ["rgb_ir"])
+        self.assertEqual([f for f, _ in emitted], [1, 2, 3, 4])
+        parent_rgb = last_strip_rgb[0]
+        for fidx, res in emitted:
+            self.assertFalse(np.shares_memory(res.rgb, parent_rgb))
+            self.assertIsNotNone(res.ir)
+            assert res.ir is not None
+            self.assertEqual(res.ir.shape[:2], res.rgb.shape[:2])
+        # Frame 2 (rotated 12 deg) straightened to exact upright size
+        rot_res = emitted[1][1]
+        self.assertEqual(rot_res.rgb.shape[:2], (mm_to_epson_px(24.0, 300), mm_to_epson_px(30.0, 300)))
+        self.assertAlmostEqual(float(rot_res.stitch_info["pre_rotated_deg"]), 12.0, places=2)
+
+        # Case 2: 2 columns x 2 cuts = 4 frames -> 2 strips executed in 2-phase IR order (4 passes instead of 8!)
+        calls.clear()
+        emitted.clear()
+        frames_2col = [
+            FrameBox(1, 20.0, 20.0, 24.0, 36.0, True, 0.0),
+            FrameBox(2, 20.0, 58.0, 24.0, 36.0, True, 0.0),
+            FrameBox(3, 80.0, 20.0, 24.0, 36.0, True, 0.0),
+            FrameBox(4, 80.0, 58.0, 24.0, 36.0, True, 0.0),
+        ]
+        w2 = FlatbedScanWorker(
+            _StripSpySim(),
+            "scan_frames",
+            frames=frames_2col,
+            scan_cfg={"dpi": 300, "include_ir": True},
+            inter_frame_delay_s=0.0,
+        )
+        w2.frameScanned.connect(lambda fidx, res: emitted.append((fidx, res)))
+        w2.start()
+        w2.wait(5000)
+        QCoreApplication.processEvents()
+
+        self.assertEqual([c[0] for c in calls], ["rgb", "rgb", "ir", "ir"])
+        self.assertEqual([f for f, _ in emitted], [1, 2, 3, 4])
 
 
 if __name__ == "__main__":

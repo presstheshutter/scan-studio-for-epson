@@ -798,7 +798,7 @@ class EpsonScanner(EpsonScannerBase):
         progress_cb: Optional[Callable[[float, str], None]],
         label: str,
         option_unit: str = "tpu",
-    ) -> bytes:
+    ) -> bytes | bytearray:
         for pass_attempt in range(2):
             try:
                 return self._run_esci2_pass_once(
@@ -874,7 +874,7 @@ class EpsonScanner(EpsonScannerBase):
         progress_cb: Optional[Callable[[float, str], None]],
         label: str,
         option_unit: str = "tpu",
-    ) -> bytes:
+    ) -> bytes | bytearray:
         self._ensure_open(verify=True)
         if color_mode == "rgb" and self._last_ir_finished_mono is not None:
             rem = self.POST_IR_COOLDOWN_DELAY_S - (time.monotonic() - self._last_ir_finished_mono)
@@ -1171,9 +1171,10 @@ class EpsonScanner(EpsonScannerBase):
             break
 
         assert hdr is not None
-        chunks: list[bytes] = []
         total_blocks = hdr.total_blocks
         total_bytes = max(1, hdr.total_bytes)
+        raw_buf = bytearray(hdr.total_bytes)
+        raw_view = memoryview(raw_buf)
         bytes_received = 0
         t_loop0 = time.monotonic()
         cur_bi = 0
@@ -1237,8 +1238,10 @@ class EpsonScanner(EpsonScannerBase):
                 if block_err != 0:
                     raise EpsonTransportError(f"ESC/I-2 블록 {bi} 오류 코드(0x{block_err:02x}): {label}")
 
-                chunks.append(block_data)
-                bytes_received += cur_data_len
+                end_off = bytes_received + cur_data_len
+                if end_off <= len(raw_buf):
+                    raw_view[bytes_received:end_off] = block_data
+                bytes_received = end_off
 
                 if progress_cb is not None:
                     frac = min(1.0, bytes_received / total_bytes)
@@ -1266,10 +1269,12 @@ class EpsonScanner(EpsonScannerBase):
             if cancel_event is not None and cancel_event.is_set():
                 raise InterruptedError("사용자 요청으로 Epson 스캔이 중단되었습니다.") from exc
             raise
+        finally:
+            raw_view.release()
 
         if color_mode == "ir":
             self._last_ir_finished_mono = time.monotonic()
-        return b"".join(chunks)
+        return raw_buf
 
     def _clamp_scan_rect_px(
         self,

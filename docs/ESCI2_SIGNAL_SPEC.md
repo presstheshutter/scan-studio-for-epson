@@ -35,6 +35,9 @@
 | `RGB_PHASE_INTER_FRAME_SETTLE_S` | `0.35 s` | 2단계 배치 1단계(RGB 연속 스캔) 컷 간 대기 | `workers.py:50` |
 | `TWO_PHASE_RGB_BUDGET_BYTES` | `700 MiB` | 2단계 배치 묶음당 RGB 캐시 메모리 상한 | `frame_geometry.py:485` |
 | `TWO_PHASE_MAX_CHUNK_FRAMES` | `12 프레임` | 2단계 배치 묶음당 최대 프레임 수 | `frame_geometry.py:486` |
+| `DEFAULT_STRIP_ONESHOT_BUDGET_BYTES` | `800 MiB` | 세로 스트립(열) 원샷 스캔 패스당 RGB 메모리 상한 (`MAX_ESCI2_PASS_BYTES=0xE000_0000`) | `frame_geometry.py` |
+| `DEFAULT_STRIP_MIN_FILL_RATIO` | `0.60` | 원샷 스트립 병합 시 최소 유효 면적 비율(드문 컷 사이 빈 여백 과다 스캔 방지) | `frame_geometry.py` |
+| `DEFAULT_STRIP_MIN_X_OVERLAP` | `0.65` | 동일 세로 열 판정 최소 X 겹침 비율 (`폭 증가 상한 1.25`) | `frame_geometry.py` |
 
 ---
 
@@ -72,7 +75,8 @@ flowchart TD
    - `status=146` 수신 시 비파괴 `FS F` 확인 → `warming_up=True`이면 `wait_until_warm(initial_delay=True)` 후 `2.5s` 추가 대기하고 재시도(최대 `attempt=0..3`).
    - 종료 시 `_last_ir_finished_mono = time.monotonic()` 기록.
 5. **컷 간 쿨다운 및 세션 복구**
-   - 2단계 배치(2컷 이상 + IR ON)는 묶음(`700 MiB`, 최대 `12프레임`) 안에서 **Phase 1 RGB 연속(`0.25s` 간격)** → **Phase 2 IR 연속(컷별 `pop()` + `ExportWorker` 유휴 대기 + `1.5s`)**으로 `IR → RGB` 40초 재예열 횟수를 최소화.
+   - 2단계 배치(2컷 이상 + IR ON)는 먼저 **`plan_vertical_strip_groups`**로 X 정렬된 세로 열을 `800 MiB` / 유효 면적 `>=60%` / X 겹침 `>=65%` 조건 안에서 원샷 스트립으로 병합합니다(예: 120 6×4.5 4컷 → **1스트립**, 135 24컷 4열 → **4스트립**). 스트립이 2개 이상이면 묶음(`700 MiB`, 최대 `12스트립`) 안에서 **Phase 1 RGB 연속(`0.35s` 간격)** → **Phase 2 IR 연속(컷별 슬라이스·즉시 `pop()` + `ExportWorker` 유휴 대기 + `1.5s`)**으로 `IR → RGB` 40초 재예열과 원점복귀를 모두 최소화합니다.
+   - `FS G` 수신 버퍼는 사전 할당 `bytearray(hdr.total_bytes)` + `memoryview` 직접 기록과 zero-copy `np.frombuffer(..., dtype=np.uint16)` 언패킹(`unpack_epson_16bit_rgb` / `ir`)을 사용해 피크 메모리 팽창을 방지합니다.
    - I/O 타임아웃/중단(`WinError=121/995`) 발생 시 `_run_esci2_pass()`에서 최대 1회 `recover_stuck_session()`(Stage 0~3) 후 전체 패스를 재시도.
 
 ---
