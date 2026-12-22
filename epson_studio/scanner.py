@@ -188,6 +188,7 @@ class EpsonScanner(EpsonScannerBase):
     IR_MODE_POST_UNLOCK_DELAY_S: float = 0.1
     HANDSHAKE_READ_TIMEOUT_S: int = 25
     HANDSHAKE_WRITE_TIMEOUT_S: int = 10
+    BLOCK_READ_TIMEOUT_S: int = 60
     WARMUP_POLL_READ_TIMEOUT_S: int = 25
     WARMUP_POLL_WRITE_TIMEOUT_S: int = 10
     WARMUP_MAX_CONSECUTIVE_IO_ERRORS: int = 3
@@ -1241,7 +1242,9 @@ class EpsonScanner(EpsonScannerBase):
         bytes_received = 0
         t_loop0 = time.monotonic()
         cur_bi = 0
+        blk_read = max(1, min(orig_read, self.BLOCK_READ_TIMEOUT_S))
         try:
+            self._set_transport_timeouts(blk_read, orig_write)
             for bi in range(total_blocks):
                 cur_bi = bi
                 cur_data_len = hdr.block_size if bi < hdr.block_count else hdr.last_block_size
@@ -1334,6 +1337,16 @@ class EpsonScanner(EpsonScannerBase):
             raise
         finally:
             raw_view.release()
+            try:
+                if self.transport.is_open:
+                    self._set_transport_timeouts(orig_read, orig_write)
+                else:
+                    if hasattr(self.transport, "_read_timeout_s"):
+                        self.transport._read_timeout_s = orig_read
+                    if hasattr(self.transport, "_write_timeout_s"):
+                        self.transport._write_timeout_s = orig_write
+            except Exception:
+                pass
 
         if color_mode == "ir":
             self._last_ir_finished_mono = time.monotonic()

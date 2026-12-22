@@ -3016,7 +3016,7 @@ class TestEpsonStudioGui(unittest.TestCase):
         self.assertEqual(tmap["ESC_HASH"], EpsonScanner.HANDSHAKE_READ_TIMEOUT_S)
         self.assertEqual(tmap["FS_W"], EpsonScanner.HANDSHAKE_READ_TIMEOUT_S)
         self.assertEqual(tmap["FS_G"], EpsonScanner.HANDSHAKE_READ_TIMEOUT_S)
-        self.assertEqual(tmap["BLOCK_READ"], 120)
+        self.assertEqual(tmap["BLOCK_READ"], EpsonScanner.BLOCK_READ_TIMEOUT_S)
         self.assertEqual((tr1._read_timeout_s, tr1._write_timeout_s), (120, 15))
 
         # Case 2: Timeout during IR FS G handshake triggers recover_stuck_session() and succeeds on retry
@@ -3586,10 +3586,15 @@ class TestEpsonStudioGui(unittest.TestCase):
     def test_plan_vertical_strip_groups_layouts_and_guards(self) -> None:
         from epson_studio.frame_geometry import plan_vertical_strip_groups
 
-        # 1. 120 6x4.5 4 cuts (1 column) @ 2400 DPI -> 1 single strip of 4 (<= 800 MiB)
+        # 1. 120 6x4.5 4 cuts (1 column) @ 2400 DPI -> 2 strips of 2 (each <= 350 MiB)
         f120 = [(57.0, 49.0 + i * 47.0, 59.0, 45.0) for i in range(4)]
         g120 = plan_vertical_strip_groups(f120, 2400, 149.0, 246.0)
-        self.assertEqual([g.frame_positions for g in g120], [[0, 1, 2, 3]])
+        self.assertEqual([g.frame_positions for g in g120], [[0, 1], [2, 3]])
+
+        # 1b. 120 6x7 2 cuts @ 2400 DPI (~456 MiB combined) -> 2 individual passes (<= 350 MiB each)
+        f67 = [(58.9, 50.6, 58.2, 72.8), (58.6, 126.5, 58.2, 72.8)]
+        g67 = plan_vertical_strip_groups(f67, 2400, 149.0, 246.0)
+        self.assertEqual([g.frame_positions for g in g67], [[0], [1]])
 
         # 2. 135 24 cuts (4 columns x 6 cuts, passed in row-major order!) @ 2400 DPI -> 4 strips of 6
         f135_rowmajor = [
@@ -3601,12 +3606,13 @@ class TestEpsonStudioGui(unittest.TestCase):
         self.assertEqual(len(g135_2400), 4)
         self.assertTrue(all(len(g.frame_positions) == 6 for g in g135_2400))
 
-        # 3. 135 24 cuts @ 4800 DPI -> 8 strips (4+2 per column, each <= 800 MiB)
+        # 3. 135 24 cuts @ 4800 DPI -> split within 350 MiB budget per strip, covering all 24 frames
         from epson_studio.frame_geometry import DEFAULT_STRIP_ONESHOT_BUDGET_BYTES, estimate_rgb_frame_bytes
 
         g135_4800 = plan_vertical_strip_groups(f135_rowmajor, 4800, 149.0, 246.0)
-        self.assertEqual(len(g135_4800), 8)
-        self.assertEqual([len(g.frame_positions) for g in g135_4800], [4, 2] * 4)
+        covered = sorted(i for g in g135_4800 for i in g.frame_positions)
+        self.assertEqual(covered, list(range(24)))
+        self.assertGreater(len(g135_4800), 4)
         self.assertTrue(
             all(
                 estimate_rgb_frame_bytes(g.union_window_mm[2], g.union_window_mm[3], 4800)

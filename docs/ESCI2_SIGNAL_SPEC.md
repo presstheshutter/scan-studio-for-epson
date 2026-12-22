@@ -20,6 +20,7 @@
 | `IR_MODE_POST_UNLOCK_DELAY_S` | `0.1 s` | IR 잠금 해제(`ESC #`) 후 `FS W` 전 대기 | `scanner.py:188` |
 | `HANDSHAKE_READ_TIMEOUT_S` | `25 s` | 명령 핸드셰이크(`ESC #`, `FS W`, `params`, `FS G` 헤더) 읽기 상한 | `scanner.py:189` |
 | `HANDSHAKE_WRITE_TIMEOUT_S` | `10 s` | 명령 핸드셰이크 쓰기 상한 | `scanner.py:190` |
+| `BLOCK_READ_TIMEOUT_S` | `60 s` | `FS G` 벌크 블록 스트리밍 읽기 상한 (종료 후 `120 s` 원복) | `scanner.py:191` |
 | `WARMUP_POLL_READ_TIMEOUT_S` | `25 s` | 비파괴 예열 폴링(`FS F`) 읽기 상한 | `scanner.py:191` |
 | `WARMUP_POLL_WRITE_TIMEOUT_S` | `10 s` | 비파괴 예열 폴링(`FS F`) 쓰기 상한 | `scanner.py:192` |
 | `WARMUP_MAX_CONSECUTIVE_IO_ERRORS` | `3 회` | 예열 폴링 중 연속 I/O 오류(`121`/`995`) 즉시 복구 승격 임계치 | `scanner.py:193` |
@@ -35,7 +36,7 @@
 | `RGB_PHASE_INTER_FRAME_SETTLE_S` | `0.35 s` | 2단계 배치 1단계(RGB 연속 스캔) 컷 간 대기 | `workers.py:50` |
 | `TWO_PHASE_RGB_BUDGET_BYTES` | `700 MiB` | 2단계 배치 묶음당 RGB 캐시 메모리 상한 | `frame_geometry.py:485` |
 | `TWO_PHASE_MAX_CHUNK_FRAMES` | `12 프레임` | 2단계 배치 묶음당 최대 프레임 수 | `frame_geometry.py:486` |
-| `DEFAULT_STRIP_ONESHOT_BUDGET_BYTES` | `800 MiB` | 세로 스트립(열) 원샷 스캔 패스당 RGB 메모리 상한 (`MAX_ESCI2_PASS_BYTES=0xE000_0000`) | `frame_geometry.py` |
+| `DEFAULT_STRIP_ONESHOT_BUDGET_BYTES` | `350 MiB` | 세로 스트립(열) 원샷 스캔 패스당 RGB 메모리 상한 (`MAX_ESCI2_PASS_BYTES=0xE000_0000`) | `frame_geometry.py` |
 | `DEFAULT_STRIP_MIN_FILL_RATIO` | `0.60` | 원샷 스트립 병합 시 최소 유효 면적 비율(드문 컷 사이 빈 여백 과다 스캔 방지) | `frame_geometry.py` |
 | `DEFAULT_STRIP_MIN_X_OVERLAP` | `0.65` | 동일 세로 열 판정 최소 X 겹침 비율 (`폭 증가 상한 1.25`) | `frame_geometry.py` |
 
@@ -68,14 +69,14 @@ flowchart TD
 3. **RGB 패스 (`_run_esci2_pass_once(color_mode="rgb")`)**
    - 직전 IR 종료 시각(`_last_ir_finished_mono`)이 있으면 `POST_IR_COOLDOWN_DELAY_S (2.0s)` 쿨다운 잔여 시간 대기.
    - 핸드셰이크 구간에 `(25s / 10s)` 타임아웃을 임시 적용하고 `FS W → ACK → 64B params → ACK → FS G → 14B 헤더` 수행.
-   - `finally:`에서 `(120s / 15s)` 원 타임아웃 복원(핸들 종료 상태에서도 저장값 복원) 후 블록 스트리밍.
+   - `finally:`에서 `(120s / 15s)` 원 타임아웃 복원 후, 블록 스트리밍 구간에는 `BLOCK_READ_TIMEOUT_S (60s)`를 적용하고 종료 시 다시 `(120s / 15s)`로 원복.
 4. **IR 잠금 해제 및 IR 패스 (`enable_infrared` + `_run_esci2_pass_once(color_mode="ir")`)**
    - 핸드셰이크 타임아웃 `(25s / 10s)` 적용 → `0.5s` 선행 대기 → `FS S (64B)` → `ESC # (ACK)` → `32B XOR 페이로드 (ACK)` → `0.1s` 후행 대기.
    - `FS W → ACK → 64B params` (`color=0x00`, `opt=0x03(TPU1)/0x06(TPU2)`, `buf[32]=0x01`, `buf[33]=0x00`, `block_lines=254`, `dpi>=2400`일 때 고속 IR `1200 DPI`) → `ACK` → `FS G → 14B 헤더`.
    - `status=146` 수신 시 비파괴 `FS F` 확인 → `warming_up=True`이면 `wait_until_warm(initial_delay=True)` 후 `2.5s` 추가 대기하고 재시도(최대 `attempt=0..3`).
    - 종료 시 `_last_ir_finished_mono = time.monotonic()` 기록.
 5. **컷 간 쿨다운 및 세션 복구**
-   - 2단계 배치(2컷 이상 + IR ON)는 먼저 **`plan_vertical_strip_groups`**로 X 정렬된 세로 열을 `800 MiB` / 유효 면적 `>=60%` / X 겹침 `>=65%` 조건 안에서 원샷 스트립으로 병합합니다(예: 120 6×4.5 4컷 → **1스트립**, 135 24컷 4열 → **4스트립**). 스트립이 2개 이상이면 묶음(`700 MiB`, 최대 `12스트립`) 안에서 **Phase 1 RGB 연속(`0.35s` 간격)** → **Phase 2 IR 연속(컷별 슬라이스·즉시 `pop()` + `ExportWorker` 유휴 대기 + `1.5s`)**으로 `IR → RGB` 40초 재예열과 원점복귀를 모두 최소화합니다.
+   - 2단계 배치(2컷 이상 + IR ON)는 먼저 **`plan_vertical_strip_groups`**로 X 정렬된 세로 열을 `350 MiB` / 유효 면적 `>=60%` / X 겹침 `>=65%` 조건 안에서 원샷 스트립으로 병합합니다(예: 135 24컷 4열 → **4스트립**, 120 6×4.5 4컷 → **2스트립**, 120 6×7 2컷 → **개별 1컷 패스**). 스트립이 2개 이상이면 묶음(`700 MiB`, 최대 `12스트립`) 안에서 **Phase 1 RGB 연속(`0.35s` 간격)** → **Phase 2 IR 연속(컷별 슬라이스·즉시 `pop()` + `ExportWorker` 유휴 대기 + `1.5s`)**으로 `IR → RGB` 40초 재예열과 원점복귀를 모두 최소화합니다.
    - `FS G` 수신 버퍼는 사전 할당 `bytearray(hdr.total_bytes)` + `memoryview` 직접 기록과 zero-copy `np.frombuffer(..., dtype=np.uint16)` 언패킹(`unpack_epson_16bit_rgb` / `ir`)을 사용해 피크 메모리 팽창을 방지합니다.
    - I/O 타임아웃/중단(`WinError=121/995`) 발생 시 `_run_esci2_pass()`에서 최대 1회 `recover_stuck_session()`(Stage 0~3) 후 전체 패스를 재시도.
 
@@ -93,7 +94,7 @@ flowchart TD
 | `ESC #` (`1B 23`) + `32B XOR 페이로드` | Host → Dev → Host | V700/V850 IR 램프 잠금 해제 (`FS S[:32] ^ ESCI2_IR_UNLOCK_KEY`) | `ESC #` → `ACK(0x06)`, `32B` → `ACK(0x06)` / 미응답 시 `disconnected=True` | 핸드셰이크 `10s` / `25s` | 후행 `0.1s` (`IR_MODE_POST_UNLOCK_DELAY_S`) | 상위 `_run_esci2_pass_once` 루프 (`attempt < 4`)에 포함 | `enable_infrared` (`scanner.py`), `build_ir_unlock_payload` (`esci2.py`) |
 | `FS W` (`1C 57`) + `64B params` | Host → Dev → Host | 해상도·좌표·색상·옵션유닛·블록라인·선형감마 설정 | `FS W` → `ACK(0x06)`, `64B` → `ACK(0x06)` / `NAK(0x15)` 거부 | 핸드셰이크 `10s` / `25s` | `NAK` 시 `CAN`+드레인 후 `0.5s` (`_settle_delay`, 취소 가능) | `FS W` `NAK` 전용 1회 (`recovered_nak`), 전체 `attempt < 4` | `_run_esci2_pass_once` (`scanner.py`), `build_fs_scan_params` (`esci2.py`) |
 | `FS G` (`1C 47`) 14B 헤더 | Host → Dev → Host | 스캔 시작 및 14B 블록 헤더(`<BBIII`) 원자적 수신 | `STX=0x02`, `status=0x12`, `total_bytes>=expected` / `NAK(0x15)`, `status=0x92(146)`, 짧은 헤더, `02 00 ... 02 12 01 00` | 핸드셰이크 `10s` / `25s` | `02 92` 첫 `FS F` 전 `0.3s`; `status=146`+예열완료 후 IR만 `2.5s`; `status=146`+비예열 시 RGB/IR `2.5s`; `FS F` 1차 실패 시 `1.0s`; 비동기 헤더 시 `1.5s`; `recover_stuck_session` 성공 후 `0.5s` | `while attempt < 4` (최대 4회 시도), 바깥 `_run_esci2_pass` `range(2)` (최대 2패스) | `_run_esci2_pass_once`, `_resync_after_desync_header` (`scanner.py`), `parse_fs_scan_header` (`esci2.py`) |
-| `FS G` 블록 데이터 + `ACK(0x06)` | Dev → Host → Dev | 블록당 `cur_data_len + 1B(err)` 수신(`65536B` 청크) 및 다음 블록 요청 | `block_err == 0` / `block_err != 0`, 빈 수신, `WinError=121/995/31` | 원복 타임아웃 `15s` / `120s` | 없음 (연속 스트리밍); 복구 성공 재시도 전 `0.5s` | 패스 단위 `recover_stuck_session()` 후 1회 재시도 (`pass_attempt` 0→1) | `_run_esci2_pass_once`, `_run_esci2_pass` (`scanner.py`) |
+| `FS G` 블록 데이터 + `ACK(0x06)` | Dev → Host → Dev | 블록당 `cur_data_len + 1B(err)` 수신(`65536B` 청크) 및 다음 블록 요청 | `block_err == 0` / `block_err != 0`, 빈 수신, `WinError=121/995/31` | 스트리밍 중 `15s` / `60s` (종료 후 `120s` 원복) | 없음 (연속 스트리밍); 복구 성공 재시도 전 `0.5s` | 패스 단위 `recover_stuck_session()` 후 1회 재시도 (`pass_attempt` 0→1) | `_run_esci2_pass_once`, `_run_esci2_pass` (`scanner.py`) |
 | 블록 경계 정상 중단 `CAN(0x18)` | Host → Dev → Host | 사용자 취소 시 현재 블록 완료 후 안전 중단 | `02 12 01 00` 드레인, 핸들 유지 (`cancel_io`/`reset_pipe` 미호출) | `3s` / `3s` (event `3s`) | `CAN` 드레인 후 `0.3s` (`time.sleep`) | 1회 (`max_chunks=4` 드레인) | `_run_esci2_pass_once` (`scanner.py`) |
 | 비동기 헤더 재동기화 | Host ↔ Dev | 짧은 헤더/잘못된 `STX`/`total_bytes` 불일치/`02 12 01 00` 에코 시 잔류 바이트 제거 | 드레인 후 `CAN` 재송신 | `2s` / `2s` (event `2s`) | `1.5s` (`REOPEN_RECOVERY_DELAY_S`) | 드레인 `max_chunks=4` (전/후 각 1회) | `_resync_after_desync_header` (`scanner.py`) |
 | 세션 복구 Stage 0 (선드레인) | Dev → Host | 미수신 512 KiB 블록 FIFO 배출로 Bulk-OUT 잠김 해제 | 드레인 성공 또는 타임아웃/중단 무시 | `2s` / `1s` (event `2s`) | 없음 | `max_chunks=16` (최대 1 MiB) | `recover_stuck_session` (`scanner.py`) |
