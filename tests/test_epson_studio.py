@@ -220,6 +220,8 @@ class TestEpsonStudioCore(unittest.TestCase):
 
         tr = _MockTransport()
         scanner = EpsonScanner(tr)
+        scanner.STATUS_146_RETRY_DELAY_S = 0.001
+        scanner.IR_STATUS_146_RETRY_DELAY_S = 0.001
         scanner.open()
         raw = scanner._run_esci2_pass(
             x_px=0,
@@ -290,6 +292,8 @@ class TestEpsonStudioCore(unittest.TestCase):
 
         tr = _IrUnlockMockTransport()
         scanner = EpsonScanner(tr)
+        scanner.STATUS_146_RETRY_DELAY_S = 0.001
+        scanner.IR_STATUS_146_RETRY_DELAY_S = 0.001
         scanner.open()
         raw = scanner._run_esci2_pass(
             x_px=0,
@@ -446,6 +450,8 @@ class TestEpsonStudioCore(unittest.TestCase):
 
         tr = _WarmupMockTransport()
         scanner = EpsonScanner(tr)
+        scanner.STATUS_146_RETRY_DELAY_S = 0.001
+        scanner.IR_STATUS_146_RETRY_DELAY_S = 0.001
         scanner.open()
         orig_wait = scanner.wait_until_warm
         scanner.wait_until_warm = lambda **kw: orig_wait(poll_interval_s=0.001, **kw)  # type: ignore[method-assign]
@@ -567,6 +573,7 @@ class TestEpsonStudioCore(unittest.TestCase):
         # 4. Permanently stuck NAK raises EpsonTransportError instead of silent bogus 6400 DPI / flatbed
         tr4 = _StuckMockTransport(permanent_stuck=True)
         sc4 = EpsonScanner(tr4)
+        sc4.REOPEN_RECOVERY_DELAY_S = 0.001
         sc4.open()
         with self.assertRaises(EpsonTransportError):
             sc4.query_identity()
@@ -646,6 +653,7 @@ class TestEpsonStudioCore(unittest.TestCase):
         # Case B: Hard-wedged firmware fails cleanly with explicit power-cycle guidance
         tr_hard = _WedgedTransport(unstick_on_reset=False)
         sc_hard = EpsonScanner(tr_hard)
+        sc_hard.REOPEN_RECOVERY_DELAY_S = 0.001
         with self.assertRaises(EpsonTransportError) as ctx:
             sc_hard.collect_diagnostics()
         self.assertGreaterEqual(tr_hard.reset_calls, 1)
@@ -937,6 +945,592 @@ class TestEpsonStudioCore(unittest.TestCase):
         self.assertFalse(np.array_equal(graded[30:60, 30:60], base[30:60, 30:60]))
         self.assertGreater(int(graded[45, 45, 1]), int(graded[45, 45, 0]))
 
+    def test_rotated_frame_aabb_and_crop_alignment(self) -> None:
+        from PyQt5.QtGui import QImage
+        from epson_studio.frame_geometry import (
+            compute_rotated_aabb_mm,
+            extract_rotated_scan_result,
+            frame_center_mm,
+            frame_corners_mm,
+        )
+        from epson_studio.models import ScanResult
+
+        # Default backwards compatibility
+        b0 = FrameBox(1, 10.0, 20.0, 24.0, 36.0, True)
+        self.assertEqual(b0.rotation_deg, 0.0)
+
+        bed_w, bed_h = 149.0, 246.0
+        dpi = 300
+        px_per_mm = dpi / 25.4
+
+        for rot_deg, bx, by in ((18.0, 60.0, 80.0), (-22.0, 4.0, 8.0)):
+            box = FrameBox(2, bx, by, 24.0, 36.0, True, rotation_deg=rot_deg)
+            ax, ay, aw, ah = compute_rotated_aabb_mm(box, bed_w, bed_h, dpi)
+            # Clamped inside bed bounds
+            self.assertGreaterEqual(ax, 0.0)
+            self.assertGreaterEqual(ay, 0.0)
+            self.assertLessEqual(ax + aw, bed_w + 1e-6)
+            self.assertLessEqual(ay + ah, bed_h + 1e-6)
+
+            # Interior frame AABB encloses all 4 rotated corners
+            if bx > 20.0 and by > 20.0:
+                for cx_k, cy_k in frame_corners_mm(box):
+                    self.assertGreaterEqual(cx_k, ax)
+                    self.assertLessEqual(cx_k, ax + aw)
+                    self.assertGreaterEqual(cy_k, ay)
+                    self.assertLessEqual(cy_k, ay + ah)
+
+            # Build synthetic 16-bit RGB + IR bed containing tilted asymmetric target
+            bed_w_px = mm_to_epson_px(bed_w, dpi)
+            bed_h_px = mm_to_epson_px(bed_h, dpi)
+            bed_rgb = np.zeros((bed_h_px, bed_w_px, 3), dtype=np.uint16)
+            bed_ir = np.full((bed_h_px, bed_w_px), 60000, dtype=np.uint16)
+
+            fcx, fcy = frame_center_mm(box)
+            rad = np.deg2rad(rot_deg)
+            cos_a, sin_a = float(np.cos(rad)), float(np.sin(rad))
+
+            def _to_bed_px(lx_mm: float, ly_mm: float) -> tuple[float, float]:
+                mx = fcx + lx_mm * cos_a - ly_mm * sin_a
+                my = fcy + lx_mm * sin_a + ly_mm * cos_a
+                return (mx * px_per_mm, my * px_per_mm)
+
+            # Top half bright (50000), bottom half dark (12000) in frame local coords
+            top_poly = np.array(
+                [_to_bed_px(-12, -18), _to_bed_px(12, -18), _to_bed_px(12, 0), _to_bed_px(-12, 0)],
+                dtype=np.int32,
+            )
+            bot_poly = np.array(
+                [_to_bed_px(-12, 0), _to_bed_px(12, 0), _to_bed_px(12, 18), _to_bed_px(-12, 18)],
+                dtype=np.int32,
+            )
+            cv2.fillConvexPoly(bed_rgb, top_poly, (50000, 48000, 46000))
+            cv2.fillConvexPoly(bed_rgb, bot_poly, (12000, 14000, 16000))
+
+            # Place a distinct RGB + IR dust speck at local (+6mm, -9mm) (upper-right quadrant)
+            sx_px, sy_px = _to_bed_px(6.0, -9.0)
+            cv2.circle(bed_rgb, (int(round(sx_px)), int(round(sy_px))), 5, (5000, 5000, 5000), -1)
+            cv2.circle(bed_ir, (int(round(sx_px)), int(round(sy_px))), 5, 10000, -1)
+
+            x0_p = mm_to_epson_px(ax, dpi)
+            y0_p = mm_to_epson_px(ay, dpi)
+            w_p = min(bed_w_px - x0_p, mm_to_epson_px(aw, dpi))
+            h_p = min(bed_h_px - y0_p, mm_to_epson_px(ah, dpi))
+            sub_rgb = bed_rgb[y0_p : y0_p + h_p, x0_p : x0_p + w_p].copy()
+            sub_ir = bed_ir[y0_p : y0_p + h_p, x0_p : x0_p + w_p].copy()
+
+            raw_res = ScanResult(
+                rgb=sub_rgb, ir=sub_ir, dpi=dpi, bit_depth=16,
+                width_px=w_p, height_px=h_p,
+                x_mm=ax, y_mm=ay, w_mm=w_p / px_per_mm, h_mm=h_p / px_per_mm,
+            )
+            out = extract_rotated_scan_result(raw_res, box)
+            exp_w = mm_to_epson_px(box.w_mm, dpi)
+            exp_h = mm_to_epson_px(box.h_mm, dpi)
+            self.assertEqual(out.rgb.shape[:2], (exp_h, exp_w))
+            self.assertEqual(out.rgb.dtype, np.uint16)
+            self.assertIsNotNone(out.ir)
+            assert out.ir is not None
+            self.assertEqual(out.ir.shape[:2], (exp_h, exp_w))
+            self.assertEqual(out.ir.dtype, np.uint16)
+            self.assertAlmostEqual(float(out.stitch_info["pre_rotated_deg"]), rot_deg, places=2)
+
+            # Top half must be bright and bottom half dark (verifies exact straightening sign)
+            self.assertGreater(float(out.rgb[exp_h // 4, exp_w // 4, 0]), 40000.0)
+            self.assertLess(float(out.rgb[(3 * exp_h) // 4, exp_w // 2, 0]), 22000.0)
+
+            # IR speck must align with upright RGB marker in upper-right quadrant (+6mm, -9mm)
+            exp_sx = int(round(exp_w * 0.5 + 6.0 * px_per_mm))
+            exp_sy = int(round(exp_h * 0.5 - 9.0 * px_per_mm))
+            self.assertLess(int(out.rgb[exp_sy, exp_sx, 0]), 15000)
+            self.assertLess(int(out.ir[exp_sy, exp_sx]), 20000)
+
+    def test_scan_window_coordinate_interlock(self) -> None:
+        from PyQt5.QtGui import QImage
+        from epson_studio.frame_geometry import (
+            ScanCoordinateError,
+            validate_rotated_frame_scan_window,
+            validate_scan_window_mm,
+        )
+        from epson_studio.gui.workers import FlatbedScanWorker
+
+        # 1. validate_scan_window_mm unit checks
+        self.assertEqual(
+            validate_scan_window_mm(10.0, 20.0, 24.0, 36.0, 149.0, 246.0, option_unit="tpu"),
+            (10.0, 20.0, 24.0, 36.0),
+        )
+        for bad in (
+            (-1.0, 10.0, 24.0, 36.0),
+            (10.0, -0.5, 24.0, 36.0),
+            (10.0, 10.0, 0.0, 36.0),
+            (10.0, 10.0, 24.0, -5.0),
+            (130.0, 10.0, 24.0, 36.0),
+            (10.0, 220.0, 24.0, 36.0),
+            (float("nan"), 10.0, 24.0, 36.0),
+        ):
+            with self.assertRaises(ScanCoordinateError):
+                validate_scan_window_mm(*bad, 149.0, 246.0, option_unit="tpu")
+
+        # 2. EpsonScanner.scan_window blocks invalid coordinates before ANY transport write / FS W
+        class _WriteSpyTransport(EpsonTransport):
+            def __init__(self) -> None:
+                super().__init__()
+                self._open = False
+                self.writes: list[bytes] = []
+
+            @property
+            def is_open(self) -> bool:
+                return self._open
+
+            def open(self) -> EpsonDeviceSummary:
+                self._open = True
+                self.summary = EpsonDeviceSummary(device_path="mock://v700", model_name="GT-X900", product_code="V700")
+                return self.summary
+
+            def close(self) -> None:
+                self._open = False
+
+            def write(self, data: bytes) -> int:
+                self.writes.append(bytes(data))
+                return len(data)
+
+            def read(self, size: int, exact: bool = False) -> bytes:
+                return b""
+
+        tr = _WriteSpyTransport()
+        sc = EpsonScanner(tr)
+        sc.open()
+        sc.query_identity = lambda: None  # type: ignore[method-assign]
+        for bad_unit, bx, by, bw, bh in (
+            ("tpu", -2.0, 10.0, 24.0, 36.0),
+            ("tpu", 140.0, 10.0, 24.0, 36.0),
+            ("tpu2", 190.0, 10.0, 24.0, 36.0),
+            ("flatbed", 10.0, 290.0, 24.0, 20.0),
+        ):
+            with self.assertRaises(ScanCoordinateError):
+                sc.scan_window(bx, by, bw, bh, dpi=300, include_ir=False, option_unit=bad_unit)
+        self.assertEqual(tr.writes, [])
+
+        # 3. Rotated frame interlock rejects edge-clipped & oversized AABBs before calling scan_window
+        edge_box = FrameBox(1, 2.0, 4.0, 24.0, 36.0, True, rotation_deg=-25.0)
+        with self.assertRaises(ScanCoordinateError):
+            validate_rotated_frame_scan_window(edge_box, 149.0, 246.0, 300, option_unit="tpu")
+
+        oversize_box = FrameBox(2, 60.0, 80.0, 10.0, 60.0, True, rotation_deg=45.0)
+        with self.assertRaises(ScanCoordinateError):
+            validate_rotated_frame_scan_window(oversize_box, 149.0, 246.0, 300, option_unit="tpu")
+
+        scan_calls: list = []
+
+        class _NoCallSim(SimulatedEpsonScanner):
+            def scan_window(self, *args, **kwargs):
+                scan_calls.append((args, kwargs))
+                return super().scan_window(*args, **kwargs)
+
+        _ensure_qapp()
+        finished_events: list[tuple[str, bool, str]] = []
+        worker = FlatbedScanWorker(
+            _NoCallSim(),
+            "scan_frames",
+            frames=[edge_box],
+            scan_cfg={"dpi": 300, "include_ir": False, "option_unit": "tpu"},
+        )
+        worker.finishedTask.connect(lambda act, ok, msg: finished_events.append((act, ok, msg)))
+        worker.run()
+        QCoreApplication.processEvents()
+
+        self.assertEqual(scan_calls, [])
+        self.assertEqual(len(finished_events), 1)
+        self.assertFalse(finished_events[0][1])
+        self.assertIn("[좌표 안전차단]", finished_events[0][2])
+
+    def test_ir_mode_transition_settle_delays_and_status_146_retry(self) -> None:
+        w_px = mm_to_epson_px(2.0, 300)
+        h_px = mm_to_epson_px(2.0, 300)
+        expected_rgb = np.zeros((h_px, w_px, 3), dtype="<u2")
+        expected_ir = np.full((h_px, w_px), 50000, dtype="<u2")
+        fss_params = bytes(64)
+        hdr_rgb = struct.pack("<BBIII", STX, 0x12, w_px * h_px * 3 * 2, 1, 0)
+        blk_rgb = expected_rgb.tobytes() + b"\x00"
+        hdr_146 = bytes.fromhex("0292000000000000000000000000")
+        hdr_ir = struct.pack("<BBIII", STX, 0x12, w_px * h_px * 2, 1, 0)
+        blk_ir = expected_ir.tobytes() + b"\x00"
+        fsf_ready = bytes.fromhex("0100c000000000000080000000000000")
+        fsf_warm = bytes.fromhex("0300c000000000000080000000000000")
+
+        for warm_flag in (False, True):
+            timeline: list[tuple[str, object]] = []
+
+            class _IrSettleTransport(EpsonTransport):
+                def __init__(self) -> None:
+                    super().__init__()
+                    self._open = False
+                    self._rx = bytearray()
+                    self._fsg_count = 0
+                    self._fsf_count = 0
+
+                @property
+                def is_open(self) -> bool:
+                    return self._open
+
+                def open(self) -> EpsonDeviceSummary:
+                    self._open = True
+                    self.summary = EpsonDeviceSummary(device_path="mock://v700", model_name="GT-X900", product_code="V700")
+                    return self.summary
+
+                def close(self) -> None:
+                    self._open = False
+
+                def write(self, data: bytes) -> int:
+                    payload = bytes(data)
+                    if payload == CMD_FS_GET_PARAMS:
+                        timeline.append(("FS_S", None))
+                        self._rx.extend(fss_params)
+                    elif payload == CMD_ESC_ENABLE_IR:
+                        timeline.append(("ESC_HASH", None))
+                        self._rx.append(ACK)
+                    elif payload == CMD_FS_SET_PARAMS:
+                        timeline.append(("FS_W", None))
+                        self._rx.append(ACK)
+                    elif len(payload) in (32, 64):
+                        self._rx.append(ACK)
+                    elif payload == CMD_FS_STATUS:
+                        self._fsf_count += 1
+                        if warm_flag and self._fsf_count == 1:
+                            self._rx.extend(fsf_warm)
+                        else:
+                            self._rx.extend(fsf_ready)
+                    elif payload == CMD_FS_SCAN:
+                        self._fsg_count += 1
+                        if self._fsg_count == 1:
+                            timeline.append(("FS_G_RGB", None))
+                            self._rx.extend(hdr_rgb)
+                            self._rx.extend(blk_rgb)
+                        elif self._fsg_count == 2:
+                            timeline.append(("FS_G_IR_146", None))
+                            self._rx.extend(hdr_146)
+                        else:
+                            timeline.append(("FS_G_IR_OK", None))
+                            self._rx.extend(hdr_ir)
+                            self._rx.extend(blk_ir)
+                    return len(payload)
+
+                def read(self, size: int, exact: bool = False) -> bytes:
+                    out = bytes(self._rx[:size])
+                    del self._rx[:size]
+                    return out
+
+            tr = _IrSettleTransport()
+            sc = EpsonScanner(tr)
+            sc.open()
+            sc.query_identity = lambda: None  # type: ignore[method-assign]
+            sc._settle_delay = lambda secs, cancel_event=None: timeline.append(("DELAY", float(secs)))  # type: ignore[method-assign]
+            orig_wait = sc.wait_until_warm
+            sc.wait_until_warm = lambda **kw: orig_wait(poll_interval_s=0.001, **kw)  # type: ignore[method-assign]
+
+            res = sc.scan_window(10.0, 20.0, 2.0, 2.0, dpi=300, include_ir=True, option_unit="tpu")
+            self.assertIsNotNone(res.ir)
+            assert res.ir is not None
+            self.assertEqual(res.rgb.shape, (h_px, w_px, 3))
+            self.assertEqual(res.ir.shape, (h_px, w_px))
+
+            # Verify >= 0.5s settle before ESC #, >= 0.5s settle after ESC # before IR FS W, and 0.5..1.0s on status=146 retry
+            idx_rgb_done = next(i for i, e in enumerate(timeline) if e[0] == "FS_G_RGB")
+            idx_esc_hash = next(i for i, e in enumerate(timeline) if e[0] == "ESC_HASH")
+            idx_ir_fsw = next(i for i in range(idx_esc_hash + 1, len(timeline)) if timeline[i][0] == "FS_W")
+            idx_ir_146 = next(i for i, e in enumerate(timeline) if e[0] == "FS_G_IR_146")
+            idx_ir_retry_esc = next(i for i in range(idx_ir_146 + 1, len(timeline)) if timeline[i][0] == "ESC_HASH")
+
+            pre_delays = [float(v) for k, v in timeline[idx_rgb_done:idx_esc_hash] if k == "DELAY"]
+            post_delays = [float(v) for k, v in timeline[idx_esc_hash:idx_ir_fsw] if k == "DELAY"]
+            retry_delays = [float(v) for k, v in timeline[idx_ir_146:idx_ir_retry_esc] if k == "DELAY"]
+
+            self.assertTrue(any(d >= 0.5 for d in pre_delays), f"Expected >=0.5s pre-unlock delay, got {pre_delays}")
+            self.assertTrue(
+                any(0.1 <= d <= 0.25 for d in post_delays),
+                f"Expected 0.1..0.25s post-unlock delay, got {post_delays}",
+            )
+            self.assertTrue(any(d >= 2.5 for d in retry_delays), f"Expected >=2.5s status=146 retry delay, got {retry_delays}")
+
+    def test_inter_cut_post_ir_cooldown_and_rgb_status_146_retry(self) -> None:
+        self.assertGreaterEqual(EpsonScanner.POST_IR_COOLDOWN_DELAY_S, 2.0)
+        self.assertGreaterEqual(EpsonScanner.STATUS_146_RETRY_DELAY_S, 2.5)
+        self.assertGreaterEqual(EpsonScanner.REOPEN_RECOVERY_DELAY_S, 1.5)
+
+        w_px = mm_to_epson_px(2.0, 300)
+        h_px = mm_to_epson_px(2.0, 300)
+        hdr_rgb = struct.pack("<BBIII", STX, 0x12, w_px * h_px * 3 * 2, 1, 0)
+        blk_rgb = np.zeros((h_px, w_px, 3), dtype="<u2").tobytes() + b"\x00"
+        hdr_146 = bytes.fromhex("0292000000000000000000000000")
+        hdr_ir = struct.pack("<BBIII", STX, 0x12, w_px * h_px * 2, 1, 0)
+        blk_ir = np.full((h_px, w_px), 50000, dtype="<u2").tobytes() + b"\x00"
+        fsf_ready = bytes.fromhex("0100c000000000000080000000000000")
+        fss_params = bytes(64)
+
+        timeline: list[tuple[str, float]] = []
+
+        class _TwoCutMock(EpsonTransport):
+            def __init__(self) -> None:
+                super().__init__()
+                self._open = False
+                self._rx = bytearray()
+                self._fsg_count = 0
+
+            @property
+            def is_open(self) -> bool:
+                return self._open
+
+            def open(self) -> EpsonDeviceSummary:
+                self._open = True
+                self.summary = EpsonDeviceSummary(device_path="mock://v700", model_name="GT-X900", product_code="V700")
+                return self.summary
+
+            def close(self) -> None:
+                self._open = False
+
+            def write(self, data: bytes) -> int:
+                payload = bytes(data)
+                if payload == CMD_FS_GET_PARAMS:
+                    self._rx.extend(fss_params)
+                elif payload in (CMD_ESC_ENABLE_IR, CMD_FS_SET_PARAMS) or len(payload) in (32, 64):
+                    self._rx.append(ACK)
+                elif payload == CMD_FS_STATUS:
+                    self._rx.extend(fsf_ready)
+                elif payload == CMD_FS_SCAN:
+                    self._fsg_count += 1
+                    if self._fsg_count == 1:
+                        timeline.append(("CUT1_RGB", 0.0))
+                        self._rx.extend(hdr_rgb)
+                        self._rx.extend(blk_rgb)
+                    elif self._fsg_count == 2:
+                        timeline.append(("CUT1_IR", 0.0))
+                        self._rx.extend(hdr_ir)
+                        self._rx.extend(blk_ir)
+                    elif self._fsg_count == 3:
+                        timeline.append(("CUT2_RGB_146", 0.0))
+                        self._rx.extend(hdr_146)
+                    else:
+                        timeline.append(("CUT2_RGB_OK", 0.0))
+                        self._rx.extend(hdr_rgb)
+                        self._rx.extend(blk_rgb)
+                return len(payload)
+
+            def read(self, size: int, exact: bool = False) -> bytes:
+                out = bytes(self._rx[:size])
+                del self._rx[:size]
+                return out
+
+        sc = EpsonScanner(_TwoCutMock())
+        sc.open()
+        sc.query_identity = lambda: None  # type: ignore[method-assign]
+        sc._settle_delay = lambda secs, cancel_event=None: timeline.append(("DELAY", float(secs)))  # type: ignore[method-assign]
+
+        sc.scan_window(10.0, 20.0, 2.0, 2.0, dpi=300, include_ir=True, option_unit="tpu")
+        sc.scan_window(10.0, 40.0, 2.0, 2.0, dpi=300, include_ir=False, option_unit="tpu")
+
+        idx_ir1 = next(i for i, e in enumerate(timeline) if e[0] == "CUT1_IR")
+        idx_rgb2_146 = next(i for i, e in enumerate(timeline) if e[0] == "CUT2_RGB_146")
+        idx_rgb2_ok = next(i for i, e in enumerate(timeline) if e[0] == "CUT2_RGB_OK")
+        cooldown_delays = [v for k, v in timeline[idx_ir1:idx_rgb2_146] if k == "DELAY"]
+        retry_delays = [v for k, v in timeline[idx_rgb2_146:idx_rgb2_ok] if k == "DELAY"]
+        self.assertTrue(any(d >= 1.9 for d in cooldown_delays), f"Expected ~2.0s post-IR cooldown, got {cooldown_delays}")
+        self.assertTrue(any(d >= 2.5 for d in retry_delays), f"Expected >=2.5s RGB status=146 retry delay, got {retry_delays}")
+
+    def test_recover_stuck_session_reopen_handle_fallback(self) -> None:
+        real_v700_fs_f = bytes.fromhex("0100c000000000000080000000000000")
+        events: list[tuple[str, float]] = []
+
+        class _ReopenRecoveryTransport(EpsonTransport):
+            def __init__(self) -> None:
+                super().__init__()
+                self._open = False
+                self._reopened = False
+                self._reset_calls = 0
+                self._rx = bytearray()
+
+            @property
+            def is_open(self) -> bool:
+                return self._open
+
+            def open(self) -> EpsonDeviceSummary:
+                self._open = True
+                events.append(("open", time.monotonic()))
+                self.summary = EpsonDeviceSummary(device_path=r"\\.\usbscan3", model_name="GT-X900", product_code="V700")
+                return self.summary
+
+            def close(self) -> None:
+                self._open = False
+                events.append(("close", time.monotonic()))
+
+            def set_timeouts(self, read_s: int, write_s: int, event_s: int = 5) -> None:
+                return
+
+            def reset_pipe(self) -> bool:
+                self._reset_calls += 1
+                events.append(("reset_pipe", time.monotonic()))
+                return False
+
+            def reopen(self, delay_s: float = 1.5, cancel_event=None) -> EpsonDeviceSummary:
+                events.append(("reopen_delay", float(delay_s)))
+                self.close()
+                self._reopened = True
+                return self.open()
+
+            def write(self, data: bytes) -> int:
+                if not self._reopened:
+                    self.close()
+                    raise EpsonTransportError("Epson USB 쓰기 실패 (WinError=995)", winerror=995)
+                if data == CMD_FS_STATUS:
+                    self._rx.extend(real_v700_fs_f)
+                elif data == bytes([CAN]):
+                    self._rx.append(ACK)
+                return len(data)
+
+            def read(self, size: int, exact: bool = False) -> bytes:
+                if not self._reopened:
+                    self.close()
+                    raise EpsonTransportError("Epson USB 읽기 실패 (WinError=995)", winerror=995)
+                out = bytes(self._rx[:size])
+                del self._rx[:size]
+                return out
+
+        # Sub-case 1: non-destructive Stage 2 reopen_handle recovers WITHOUT calling reset_pipe()
+        tr = _ReopenRecoveryTransport()
+        sc = EpsonScanner(tr)
+        sc.open()
+        self.assertTrue(sc.recover_stuck_session())
+        self.assertEqual(tr._reset_calls, 0)
+        self.assertTrue(tr.is_open)
+        reopen_delays = [v for k, v in events if k == "reopen_delay"]
+        self.assertTrue(reopen_delays and reopen_delays[0] >= 1.5)
+
+        # Sub-case 2: if reopen_handle still fails, Stage 3 reset_pipe() runs AFTER reopen_handle as last resort
+        events2: list[tuple[str, float]] = []
+
+        class _ResetLastResortTransport(_ReopenRecoveryTransport):
+            def __init__(self) -> None:
+                super().__init__()
+                self._pipe_reset_done = False
+
+            def reset_pipe(self) -> bool:
+                self._reset_calls += 1
+                self._pipe_reset_done = True
+                events2.append(("reset_pipe", time.monotonic()))
+                return True
+
+            def reopen(self, delay_s: float = 1.5, cancel_event=None) -> EpsonDeviceSummary:
+                events2.append(("reopen_delay", float(delay_s)))
+                self.close()
+                self._reopened = True
+                return self.open()
+
+            def write(self, data: bytes) -> int:
+                if not self._pipe_reset_done:
+                    raise EpsonTransportError("Epson USB 쓰기 실패 (WinError=995)", winerror=995)
+                if data == CMD_FS_STATUS:
+                    self._rx.extend(real_v700_fs_f)
+                elif data == bytes([CAN]):
+                    self._rx.append(ACK)
+                return len(data)
+
+            def read(self, size: int, exact: bool = False) -> bytes:
+                if not self._pipe_reset_done:
+                    raise EpsonTransportError("Epson USB 읽기 실패 (WinError=995)", winerror=995)
+                out = bytes(self._rx[:size])
+                del self._rx[:size]
+                return out
+
+        tr2 = _ResetLastResortTransport()
+        sc2 = EpsonScanner(tr2)
+        sc2.open()
+        self.assertTrue(sc2.recover_stuck_session())
+        self.assertEqual(tr2._reset_calls, 1)
+        idx_reopen = next(i for i, e in enumerate(events2) if e[0] == "reopen_delay")
+        idx_reset = next(i for i, e in enumerate(events2) if e[0] == "reset_pipe")
+        self.assertLess(idx_reopen, idx_reset)
+
+    def test_ir_fsg_desync_header_immediate_resync_and_retry(self) -> None:
+        w_px = mm_to_epson_px(4.0, 300)
+        h_px = mm_to_epson_px(4.0, 300)
+        expected_ir = np.full((h_px, w_px), 42000, dtype="<u2")
+        hdr_ok = struct.pack("<BBIII", STX, 0x12, w_px * h_px * 2, 1, 0)
+        blk_ok = expected_ir.tobytes() + b"\x00"
+        desync_14b = bytes.fromhex("0200000000000000000002120100")
+        short_4b = bytes.fromhex("02120100")
+
+        for bad_reply in (desync_14b, short_4b):
+            events: list[str] = []
+
+            class _DesyncIrTransport(EpsonTransport):
+                def __init__(self) -> None:
+                    super().__init__()
+                    self._open = False
+                    self._rx = bytearray()
+                    self._fsg_calls = 0
+
+                @property
+                def is_open(self) -> bool:
+                    return self._open
+
+                def open(self) -> EpsonDeviceSummary:
+                    self._open = True
+                    self.summary = EpsonDeviceSummary(device_path="mock://v700", model_name="GT-X900", product_code="V700")
+                    return self.summary
+
+                def close(self) -> None:
+                    self._open = False
+
+                def set_timeouts(self, read_s: int, write_s: int, event_s: int = 5) -> None:
+                    return
+
+                def write(self, data: bytes) -> int:
+                    payload = bytes(data)
+                    if payload == CMD_FS_GET_PARAMS:
+                        self._rx.extend(bytes(64))
+                    elif payload == CMD_ESC_ENABLE_IR:
+                        events.append("ESC_HASH")
+                        self._rx.append(ACK)
+                    elif payload == CMD_FS_SET_PARAMS:
+                        events.append("FS_W")
+                        self._rx.append(ACK)
+                    elif len(payload) in (32, 64):
+                        self._rx.append(ACK)
+                    elif payload == bytes([CAN]):
+                        events.append("CAN")
+                        self._rx.extend(short_4b)
+                    elif payload == CMD_FS_SCAN:
+                        self._fsg_calls += 1
+                        if self._fsg_calls == 1:
+                            events.append("FS_G_BAD")
+                            self._rx.extend(bad_reply)
+                        else:
+                            events.append("FS_G_OK")
+                            self._rx.extend(hdr_ok)
+                            self._rx.extend(blk_ok)
+                    return len(payload)
+
+                def read(self, size: int, exact: bool = False) -> bytes:
+                    if size == 70147:
+                        raise AssertionError("Must NEVER block reading 70147 bytes from desynced FS G header!")
+                    out = bytes(self._rx[:size])
+                    del self._rx[:size]
+                    return out
+
+            sc = EpsonScanner(_DesyncIrTransport())
+            sc.open()
+            sc._settle_delay = lambda secs, cancel_event=None: events.append(f"DELAY:{secs}")  # type: ignore[method-assign]
+            raw = sc._run_esci2_pass(
+                x_px=0, y_px=0, w_px=w_px, h_px=h_px, dpi=300,
+                color_mode="ir", film_type="color_negative",
+                cancel_event=None, progress_cb=None, label="mock-desync-ir",
+            )
+            np.testing.assert_array_equal(unpack_epson_16bit_ir(raw, w_px, h_px), expected_ir)
+            self.assertIn("CAN", events)
+            self.assertEqual(events.count("ESC_HASH"), 2)
+            self.assertEqual(events.count("FS_W"), 2)
+            self.assertIn("FS_G_BAD", events)
+            self.assertIn("FS_G_OK", events)
+
 
 class TestEpsonStudioGui(unittest.TestCase):
     @classmethod
@@ -1135,12 +1729,13 @@ class TestEpsonStudioGui(unittest.TestCase):
                 self.assertEqual(lin_loaded.dtype, np.uint16)
                 expected_lin = prepare_linear_raw_frame(
                     fr.rgb,
-                    rotation_deg=p_rot.rotation_deg,
+                    rotation_deg=win._develop_panel.effective_params(f1).rotation_deg,
                     flip_horizontal=p_rot.flip_horizontal,
                     fine_rotation_deg=p_rot.fine_rotation_deg,
                     border_mode=p_rot.rotation_crop_mode,
                 )
                 self.assertEqual(lin_loaded.shape, expected_lin.shape)
+                np.testing.assert_array_equal(cv2.cvtColor(lin_loaded, cv2.COLOR_BGR2RGB), expected_lin)
             finally:
                 win.close()
                 QCoreApplication.processEvents()
@@ -1461,6 +2056,2622 @@ class TestEpsonStudioGui(unittest.TestCase):
         finally:
             worker.stop()
             worker.wait(2000)
+
+    def test_develop_panel_slider_readouts_direction_and_style(self) -> None:
+        from epson_studio.gui.develop_controls import (
+            CONTRAST_UI_DEFAULT,
+            CONTRAST_UI_MAX,
+            CONTRAST_UI_MIN,
+            contrast_param_to_slider,
+            contrast_slider_to_param,
+        )
+        from epson_studio.gui.develop_panel import DevelopPanel
+        from epson_studio.gui.theme import DARK_STYLESHEET
+        from epson_studio.models import ScanResult
+
+        # 1. Shared QSS removes blue sub-page fill
+        self.assertIn("QSlider::sub-page:horizontal", DARK_STYLESHEET)
+        self.assertIn("background: transparent;", DARK_STYLESHEET)
+        sub_page_idx = DARK_STYLESHEET.index("QSlider::sub-page:horizontal")
+        sub_page_block = DARK_STYLESHEET[sub_page_idx : DARK_STYLESHEET.index("}", sub_page_idx)]
+        self.assertIn("background: transparent", sub_page_block)
+        self.assertNotIn("#0ea5e9", sub_page_block)
+        self.assertNotIn("#38bdf8", sub_page_block)
+
+        # 2. Bidirectional contrast mapping round-trips across full range
+        self.assertEqual(contrast_slider_to_param(CONTRAST_UI_DEFAULT), 1.0)
+        self.assertEqual(contrast_param_to_slider(1.0), CONTRAST_UI_DEFAULT)
+        for s_val in range(CONTRAST_UI_MIN, CONTRAST_UI_MAX + 1):
+            p_val = contrast_slider_to_param(s_val)
+            self.assertEqual(contrast_param_to_slider(p_val), s_val)
+
+        # 3. Empirical contrast direction: right (+) increases separation, left (-) decreases it
+        # Use positive film with slide_auto_levels=False and midtone patches (~0.25 and ~0.75 in Epson gamma space)
+        img = np.empty((64, 64, 3), dtype=np.uint16)
+        low_dn = int(round(0.25 * 65535))
+        high_dn = int(round(0.75 * 65535))
+        img[:, :32, :] = low_dn
+        img[:, 32:, :] = high_dn
+
+        def _spread(ui_val: int) -> float:
+            out = develop_film_frame(
+                img,
+                RenderParams(
+                    film_type="positive",
+                    slide_auto_levels=False,
+                    ir_dust_removal=False,
+                    contrast=contrast_slider_to_param(ui_val),
+                ),
+                output_16bit=False,
+            )
+            return float(out[:, 48, 0].mean() - out[:, 16, 0].mean())
+
+        spread_neg = _spread(-40)
+        spread_zero = _spread(0)
+        spread_pos = _spread(30)
+        self.assertLess(spread_neg, spread_zero)
+        self.assertGreater(spread_pos, spread_zero)
+
+        # 4. DevelopPanel live readouts, inverted contrast wiring, set_params sync, and reset
+        panel = DevelopPanel()
+        try:
+            rgb = np.full((80, 100, 3), 30000, dtype=np.uint16)
+            res = ScanResult(
+                rgb=rgb,
+                ir=None,
+                dpi=300,
+                bit_depth=16,
+                width_px=100,
+                height_px=80,
+                x_mm=0.0,
+                y_mm=0.0,
+                w_mm=24.0,
+                h_mm=36.0,
+                elapsed_s=0.05,
+            )
+            panel.set_frame_result(1, res)
+
+            self.assertEqual(panel._lbl_exp.text(), "+0.00")
+            self.assertEqual(panel._lbl_con.text(), "0")
+            self.assertEqual(panel._lbl_temp.text(), "0")
+            self.assertEqual(panel._lbl_tint.text(), "0")
+            self.assertEqual(panel._lbl_sat.text(), "1.00")
+            self.assertEqual(panel._lbl_sharp.text(), "0.00")
+            self.assertEqual(panel._lbl_ir.text(), "0.55")
+
+            # Dragging / setting sliders updates labels & internal params immediately
+            panel._sld_exp.setValue(125)
+            panel._sld_con.setValue(30)
+            panel._sld_temp.setValue(-20)
+            panel._sld_tint.setValue(15)
+            panel._sld_sat.setValue(150)
+            panel._sld_sharp.setValue(80)
+            panel._sld_ir.setValue(70)
+            self.assertEqual(panel._lbl_exp.text(), "+1.25")
+            self.assertEqual(panel._lbl_con.text(), "+30")
+            self.assertEqual(panel._lbl_temp.text(), "-20")
+            self.assertEqual(panel._lbl_tint.text(), "+15")
+            self.assertEqual(panel._lbl_sat.text(), "1.50")
+            self.assertEqual(panel._lbl_sharp.text(), "0.80")
+            self.assertEqual(panel._lbl_ir.text(), "0.70")
+            p = panel.get_params(1)
+            self.assertAlmostEqual(p.exposure_ev, 1.25, places=3)
+            self.assertAlmostEqual(p.contrast, 0.70, places=3)
+            self.assertAlmostEqual(p.temperature, -20.0, places=3)
+            self.assertAlmostEqual(p.tint, 15.0, places=3)
+            self.assertAlmostEqual(p.saturation, 1.50, places=3)
+            self.assertAlmostEqual(p.sharpness, 0.80, places=3)
+            self.assertAlmostEqual(p.ir_sensitivity, 0.70, places=3)
+
+            panel._sld_con.setValue(-40)
+            self.assertEqual(panel._lbl_con.text(), "-40")
+            self.assertAlmostEqual(panel.get_params(1).contrast, 1.40, places=3)
+
+            # Programmatic set_params syncs sliders & labels
+            panel.set_params(
+                1,
+                RenderParams(
+                    exposure_ev=-0.75,
+                    contrast=0.65,
+                    temperature=25.0,
+                    tint=-15.0,
+                    saturation=1.4,
+                    sharpness=0.6,
+                    ir_sensitivity=0.8,
+                ),
+            )
+            self.assertEqual(panel._lbl_exp.text(), "-0.75")
+            self.assertEqual(panel._lbl_con.text(), "+35")
+            self.assertEqual(panel._lbl_temp.text(), "+25")
+            self.assertEqual(panel._lbl_tint.text(), "-15")
+            self.assertEqual(panel._lbl_sat.text(), "1.40")
+            self.assertEqual(panel._lbl_sharp.text(), "0.60")
+            self.assertEqual(panel._lbl_ir.text(), "0.80")
+
+            # Reset restores defaults on sliders, labels, and params
+            panel._reset_current()
+            self.assertEqual(panel._sld_con.value(), 0)
+            self.assertEqual(panel._lbl_exp.text(), "+0.00")
+            self.assertEqual(panel._lbl_con.text(), "0")
+            self.assertEqual(panel._lbl_temp.text(), "0")
+            self.assertEqual(panel._lbl_tint.text(), "0")
+            self.assertEqual(panel._lbl_sat.text(), "1.00")
+            self.assertEqual(panel._lbl_sharp.text(), "0.00")
+            self.assertEqual(panel._lbl_ir.text(), "0.55")
+            p_rst = panel.get_params(1)
+            self.assertAlmostEqual(p_rst.exposure_ev, 0.0, places=3)
+            self.assertAlmostEqual(p_rst.contrast, 1.0, places=3)
+            self.assertAlmostEqual(p_rst.temperature, 0.0, places=3)
+            self.assertAlmostEqual(p_rst.tint, 0.0, places=3)
+            self.assertAlmostEqual(p_rst.saturation, 1.0, places=3)
+            self.assertAlmostEqual(p_rst.sharpness, 0.0, places=3)
+            self.assertAlmostEqual(p_rst.ir_sensitivity, 0.55, places=3)
+        finally:
+            panel.stop_worker()
+            QCoreApplication.processEvents()
+
+    def test_right_sidebar_resize_wordwrap_and_elided_status(self) -> None:
+        from PyQt5.QtGui import QTextOption
+        from PyQt5.QtWidgets import QPlainTextEdit
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            s = QSettings(os.path.join(tmpdir, "epson_sidebar.ini"), QSettings.IniFormat)
+            win = EpsonMainWindow(initial_simulation=True, auto_connect=False, settings=s)
+            try:
+                win.resize(1340, 840)
+                win.show()
+                QCoreApplication.processEvents()
+
+                # 1. Log box word-wrap and scrollbar policy
+                self.assertEqual(win._log_box.lineWrapMode(), QPlainTextEdit.WidgetWidth)
+                self.assertEqual(win._log_box.wordWrapMode(), QTextOption.WrapAtWordBoundaryOrAnywhere)
+                self.assertEqual(win._log_box.horizontalScrollBarPolicy(), Qt.ScrollBarAlwaysOff)
+
+                win_w0 = win.width()
+                side_w0 = win._controls.width()
+                sizes0 = list(win._splitter.sizes())
+
+                # 2. Long status/log messages must NOT auto-expand sidebar or window
+                long_msg = (
+                    "[저장 완료] F1 → "
+                    + r"C:\Users\VeryLongUserName\Documents\FilmScans\Roll_2026_12_21_SuperLongFolderName"
+                    + r"\epson_scan_F01_super_long_filename_without_spaces_1234567890_abcdefghijklmnopqrstuvwxyz.tif"
+                    + " | "
+                    + "상세상태정보" * 12
+                )
+                win._on_progress(50, long_msg)
+                win._log(long_msg)
+                win._on_worker_finished("diagnostics", True, long_msg)
+                QCoreApplication.processEvents()
+
+                self.assertEqual(win.width(), win_w0)
+                self.assertEqual(win._controls.width(), side_w0)
+                self.assertEqual(list(win._splitter.sizes()), sizes0)
+
+                # 3. Single-line status label above log box elides with tooltip
+                self.assertEqual(win._lbl_prog.fullText(), long_msg)
+                self.assertLess(len(win._lbl_prog.text()), len(long_msg))
+                self.assertTrue(win._lbl_prog.text().endswith(("…", "...")))
+                self.assertEqual(win._lbl_prog.toolTip(), long_msg)
+
+                # 4. Manual splitter resizing still works freely and re-elides status text
+                win._splitter.setSizes([840, 480])
+                QCoreApplication.processEvents()
+                wide_w = win._controls.width()
+                wide_len = len(win._lbl_prog.text())
+                self.assertGreater(wide_w, side_w0)
+
+                win._splitter.setSizes([1020, 300])
+                QCoreApplication.processEvents()
+                narrow_w = win._controls.width()
+                narrow_len = len(win._lbl_prog.text())
+                self.assertLess(narrow_w, side_w0)
+                self.assertLess(narrow_len, wide_len)
+
+                # 5. Short status message displays completely and clears tooltip
+                win._on_progress(100, "완료")
+                QCoreApplication.processEvents()
+                self.assertEqual(win._lbl_prog.text(), "완료")
+                self.assertEqual(win._lbl_prog.toolTip(), "")
+            finally:
+                win.close()
+                QCoreApplication.processEvents()
+
+    def test_flatbed_canvas_rotation_handle_and_worker_integration(self) -> None:
+        from PyQt5.QtGui import QImage, QMouseEvent
+        from epson_studio.frame_geometry import frame_center_mm
+        from epson_studio.gui.develop_panel import DevelopPanel
+        from epson_studio.gui.workers import FlatbedScanWorker
+        from epson_studio.models import ScanResult
+
+        def _mev(etype, pt, btn=Qt.LeftButton, btns=Qt.LeftButton, mod=Qt.NoModifier):
+            return QMouseEvent(etype, pt, btn, btns, mod)
+
+        # 1. Canvas rotation handle hit-test, drag, Shift snap, double-click reset, landscape/portrait/zoom
+        canvas = FlatbedCanvasWidget()
+        canvas.resize(800, 520)
+        for land in (True, False):
+            canvas.set_landscape(land)
+            canvas.set_zoom(2.0 if land else 1.0)
+            box = FrameBox(1, 50.0, 80.0, 24.0, 36.0, True, 0.0)
+            canvas.set_frames([box], select_idx=0)
+            orig_center = frame_center_mm(canvas.frames[0])
+            bed = canvas._bed_rect()
+            knob = canvas._rot_knob_px(canvas.frames[0], bed)
+            center_px, _, _ = canvas._box_geom_px(canvas.frames[0], bed)
+
+            self.assertEqual(canvas._hit_test(knob), (0, "rotate"))
+            canvas.mousePressEvent(_mev(QEvent.MouseButtonPress, knob))
+            # Drag to ~30 deg CW with Shift snap
+            rad = np.deg2rad(32.0)
+            drag_pt = type(knob)(
+                center_px.x() + 80.0 * float(np.sin(rad)),
+                center_px.y() - 80.0 * float(np.cos(rad)),
+            )
+            canvas.mouseMoveEvent(_mev(QEvent.MouseMove, drag_pt, Qt.NoButton, Qt.LeftButton, Qt.ShiftModifier))
+            canvas.mouseReleaseEvent(_mev(QEvent.MouseButtonRelease, drag_pt, Qt.LeftButton, Qt.NoButton))
+            self.assertAlmostEqual(canvas.frames[0].rotation_deg, 30.0, places=1)
+            self.assertEqual(frame_center_mm(canvas.frames[0]), orig_center)
+            self.assertFalse(canvas.grab().isNull())
+
+            # Double-click rotated knob resets rotation_deg to 0.0
+            knob_rot = canvas._rot_knob_px(canvas.frames[0], bed)
+            self.assertEqual(canvas._hit_test(knob_rot), (0, "rotate"))
+            canvas.mouseDoubleClickEvent(_mev(QEvent.MouseButtonDblClick, knob_rot))
+            self.assertEqual(canvas.frames[0].rotation_deg, 0.0)
+
+        # 2. Worker integration: 0 deg keeps exact coords; rotated uses AABB and returns upright cropped result
+        calls: list[tuple[float, float, float, float]] = []
+
+        class _RecordingSim(SimulatedEpsonScanner):
+            def scan_window(self, x_mm, y_mm, w_mm, h_mm, dpi=300, include_ir=True, **kw):
+                calls.append((float(x_mm), float(y_mm), float(w_mm), float(h_mm)))
+                return super().scan_window(x_mm, y_mm, w_mm, h_mm, dpi=dpi, include_ir=include_ir, **kw)
+
+        sim = _RecordingSim()
+        b_zero = FrameBox(1, 24.0, 10.0, 24.0, 36.0, True, 0.0)
+        b_rot = FrameBox(2, 60.0, 80.0, 24.0, 36.0, True, 15.0)
+        emitted: list[tuple[int, ScanResult]] = []
+        worker = FlatbedScanWorker(sim, "scan_frames", frames=[b_zero, b_rot], scan_cfg={"dpi": 300, "include_ir": True})
+        worker.frameScanned.connect(lambda idx, r: emitted.append((idx, r)))
+        worker.start()
+        worker.wait(5000)
+        QCoreApplication.processEvents()
+
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0], (24.0, 10.0, 24.0, 36.0))
+        self.assertGreater(calls[1][2], b_rot.w_mm)
+        self.assertGreater(calls[1][3], b_rot.h_mm)
+        self.assertEqual(len(emitted), 2)
+        res_rot = emitted[1][1]
+        self.assertEqual(res_rot.rgb.shape[:2], (mm_to_epson_px(36.0, 300), mm_to_epson_px(24.0, 300)))
+        self.assertIsNotNone(res_rot.ir)
+        assert res_rot.ir is not None
+        self.assertEqual(res_rot.ir.shape[:2], res_rot.rgb.shape[:2])
+        self.assertAlmostEqual(float(res_rot.stitch_info["pre_rotated_deg"]), 15.0, places=2)
+
+        # 3. DevelopPanel resets fine_rotation_deg to 0.0 on pre-rotated ScanResult
+        panel = DevelopPanel()
+        try:
+            panel.set_params(2, RenderParams(fine_rotation_deg=4.5))
+            panel.set_frame_result(2, res_rot)
+            self.assertEqual(panel.get_params(2).fine_rotation_deg, 0.0)
+        finally:
+            panel.stop_worker()
+            QCoreApplication.processEvents()
+
+    def test_preview_landscape_portrait_rotation_consistency(self) -> None:
+        from PyQt5.QtGui import QImage
+        from epson_studio.frame_geometry import (
+            compute_effective_rotation_deg,
+            extract_rotated_scan_result,
+            preview_base_rotation_deg,
+        )
+        from epson_studio.models import ScanResult
+        from epson_studio.processing import apply_frame_orientation
+
+        self.assertEqual(preview_base_rotation_deg(True), 270)
+        self.assertEqual(preview_base_rotation_deg(False), 0)
+        for land, base in ((True, 270), (False, 0)):
+            for user_rot in (0, 90, 180, 270):
+                self.assertEqual(compute_effective_rotation_deg(user_rot, land), (base + user_rot) % 360)
+
+        # Asymmetric 4-quadrant marker image (distinct color per corner)
+        h_raw, w_raw = 40, 60
+        raw_u16 = np.zeros((h_raw, w_raw, 3), dtype=np.uint16)
+        raw_u16[: h_raw // 2, : w_raw // 2] = (60000, 4000, 4000)      # TL: Red
+        raw_u16[: h_raw // 2, w_raw // 2 :] = (4000, 60000, 4000)      # TR: Green
+        raw_u16[h_raw // 2 :, : w_raw // 2] = (4000, 4000, 60000)      # BL: Blue
+        raw_u16[h_raw // 2 :, w_raw // 2 :] = (60000, 60000, 4000)     # BR: Yellow
+        raw_u8 = (raw_u16 >> 8).astype(np.uint8)
+
+        def _corner_signature(arr: np.ndarray) -> tuple[tuple[int, int, int], ...]:
+            hh, ww = arr.shape[:2]
+            pts = [(2, 2), (2, ww - 3), (hh - 3, 2), (hh - 3, ww - 3)]
+            return tuple(tuple(int(c > 120) for c in arr[r, col]) for r, col in pts)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            s = QSettings(os.path.join(tmpdir, "epson_orient.ini"), QSettings.IniFormat)
+            win = EpsonMainWindow(initial_simulation=True, auto_connect=False, settings=s)
+            exported: list[tuple[int, str]] = []
+            failed: list[tuple[int, str]] = []
+            win._export_worker.frameExported.connect(lambda idx, paths: exported.append((idx, paths)))
+            win._export_worker.exportFailed.connect(lambda idx, err: failed.append((idx, err)))
+            try:
+                win._edit_dir.setText(tmpdir)
+                win._edit_prefix.setText("orient")
+                res = ScanResult(raw_u16, None, 300, 16, w_raw, h_raw, 58.82, 182.82, 59.47, 44.25)
+                win._on_frame_scanned(1, res)
+                win._combo_fmt.setCurrentIndex(win._combo_fmt.findData("linear_tif"))
+
+                expected_export_count = 1
+                for land in (True, False):
+                    win._btn_landscape.setChecked(land)
+                    win._canvas.set_bed_image(raw_u8, 149.0, 246.0)
+                    assert win._canvas._pixmap is not None
+                    qimg = win._canvas._pixmap.toImage().convertToFormat(QImage.Format_RGB888)
+                    ptr = qimg.bits()
+                    ptr.setsize(qimg.byteCount())
+                    tab1_disp = np.frombuffer(ptr, dtype=np.uint8).reshape((qimg.height(), qimg.width(), 3)).copy()
+                    # Compare Tab 1 base orientation directly against develop primitive
+                    base_rot = preview_base_rotation_deg(land)
+                    self.assertEqual(
+                        _corner_signature(tab1_disp),
+                        _corner_signature(apply_frame_orientation(raw_u8, rotation_deg=base_rot)),
+                    )
+
+                    for user_rot in (0, 90, 180, 270):
+                        win._develop_panel.set_params(1, RenderParams(rotation_deg=user_rot))
+                        expected_view = apply_frame_orientation(tab1_disp, rotation_deg=user_rot)
+                        eff = win._develop_panel.effective_params(1)
+                        self.assertEqual(eff.rotation_deg, (base_rot + user_rot) % 360)
+
+                        # Tab 2 develop preview (negative view matches raw colors without inversion)
+                        tab2_preview = apply_frame_orientation(raw_u8, rotation_deg=eff.rotation_deg)
+                        self.assertEqual(_corner_signature(tab2_preview), _corner_signature(expected_view))
+                        self.assertEqual(tab2_preview.shape, expected_view.shape)
+
+                        # Exported linear TIFF matches Tab 1 view rotated by user_rot
+                        expected_export_count += 1
+                        win._enqueue_frame_export(1)
+                        deadline = time.monotonic() + 10.0
+                        while len(exported) + len(failed) < expected_export_count and time.monotonic() < deadline:
+                            QCoreApplication.processEvents()
+                            time.sleep(0.02)
+                        self.assertEqual(failed, [])
+                        last_path = exported[-1][1].split(", ")[0]
+                        lin = cv2.imread(last_path, cv2.IMREAD_UNCHANGED)
+                        self.assertIsNotNone(lin)
+                        lin_u8 = (cv2.cvtColor(lin, cv2.COLOR_BGR2RGB) >> 8).astype(np.uint8)
+                        self.assertEqual(_corner_signature(lin_u8), _corner_signature(expected_view))
+                        self.assertEqual(lin_u8.shape, expected_view.shape)
+
+                # Combined free rotation (12 deg) + landscape (True) + 180 deg (epson_scan_F24 style)
+                box_free = FrameBox(2, 58.82, 182.82, 59.47, 44.25, True, rotation_deg=12.0)
+                pre_rot = extract_rotated_scan_result(res, box_free)
+                self.assertEqual(pre_rot.stitch_info["upright"], True)
+                win._btn_landscape.setChecked(True)
+                self.assertEqual(compute_effective_rotation_deg(180, True), 90)
+            finally:
+                win.close()
+                QCoreApplication.processEvents()
+
+    def test_frame_add_remove_buttons_and_delete_shortcut(self) -> None:
+        from PyQt5.QtGui import QKeyEvent
+        from epson_studio.frame_geometry import validate_rotated_frame_scan_window
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            s = QSettings(os.path.join(tmpdir, "epson_crud.ini"), QSettings.IniFormat)
+            win = EpsonMainWindow(initial_simulation=True, auto_connect=False, settings=s)
+            try:
+                win._apply_preset("v700_120_6x6")
+                self.assertEqual(len(win._canvas.frames), 3)
+
+                # + button adds valid bounded frame and selects it
+                win._btn_add_frame.click()
+                QCoreApplication.processEvents()
+                self.assertEqual(len(win._canvas.frames), 4)
+                added = win._canvas.frames[-1]
+                self.assertEqual(win._canvas.selected_idx, 3)
+                validate_rotated_frame_scan_window(
+                    added, win._canvas.bed_width_mm, win._canvas.bed_height_mm, 300, option_unit="tpu"
+                )
+
+                # Delete key inside text input must NOT remove frames
+                win.show()
+                win._edit_prefix.setFocus()
+                QCoreApplication.processEvents()
+                win.keyPressEvent(QKeyEvent(QEvent.KeyPress, Qt.Key_Delete, Qt.NoModifier))
+                self.assertEqual(len(win._canvas.frames), 4)
+
+                # - button removes selected frame
+                win._btn_remove_frame.click()
+                QCoreApplication.processEvents()
+                self.assertEqual(len(win._canvas.frames), 3)
+
+                # Multi-select + - button removes all selected frames
+                win._canvas.set_selected_indices([0, 2], primary_idx=2)
+                win._btn_remove_frame.click()
+                QCoreApplication.processEvents()
+                self.assertEqual(len(win._canvas.frames), 1)
+
+                # Delete key on canvas removes remaining frame
+                win._canvas.setFocus()
+                QCoreApplication.processEvents()
+                win._canvas.keyPressEvent(QKeyEvent(QEvent.KeyPress, Qt.Key_Delete, Qt.NoModifier))
+                self.assertEqual(len(win._canvas.frames), 0)
+                self.assertFalse(win._btn_remove_frame.isEnabled())
+
+                # + button on empty frame list creates a default in-bounds frame
+                win._btn_add_frame.click()
+                self.assertEqual(len(win._canvas.frames), 1)
+                self.assertTrue(win._btn_remove_frame.isEnabled())
+            finally:
+                win.close()
+                QCoreApplication.processEvents()
+
+    def test_canvas_ctrl_click_multiselect_and_batch_rotation(self) -> None:
+        from PyQt5.QtGui import QImage, QMouseEvent
+        from epson_studio.frame_geometry import frame_center_mm
+
+        def _mev(etype, pt, btn=Qt.LeftButton, btns=Qt.LeftButton, mod=Qt.NoModifier):
+            return QMouseEvent(etype, pt, btn, btns, mod)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            s = QSettings(os.path.join(tmpdir, "epson_multi.ini"), QSettings.IniFormat)
+            win = EpsonMainWindow(initial_simulation=True, auto_connect=False, settings=s)
+            try:
+                win._apply_preset("v700_120_6x6")
+                canvas = win._canvas
+                canvas.resize(800, 520)
+                canvas.set_landscape(True)
+                canvas.frames[0].rotation_deg = 0.0
+                canvas.frames[1].rotation_deg = 10.0
+                canvas.frames[2].rotation_deg = -5.0
+                canvas.select_frame(0)
+
+                bed = canvas._bed_rect()
+                c1_px, _, _ = canvas._box_geom_px(canvas.frames[1], bed)
+                c0_orig = frame_center_mm(canvas.frames[0])
+                c1_orig = frame_center_mm(canvas.frames[1])
+
+                # Ctrl+Click adds frame 1 to selection without moving it
+                canvas.mousePressEvent(_mev(QEvent.MouseButtonPress, c1_px, Qt.LeftButton, Qt.LeftButton, Qt.ControlModifier))
+                canvas.mouseReleaseEvent(_mev(QEvent.MouseButtonRelease, c1_px, Qt.LeftButton, Qt.NoButton, Qt.ControlModifier))
+                self.assertEqual(canvas.get_selected_indices(), [0, 1])
+                self.assertEqual(frame_center_mm(canvas.frames[1]), c1_orig)
+                self.assertIn("2개", win._frame_panel.lbl_selection.text())
+
+                # Drag frame 0's rotation knob by +30 deg with Shift snap -> both selected rotate +30 deg
+                knob0 = canvas._rot_knob_px(canvas.frames[0], bed)
+                c0_px, _, _ = canvas._box_geom_px(canvas.frames[0], bed)
+                self.assertEqual(canvas._hit_test(knob0), (0, "rotate"))
+                canvas.mousePressEvent(_mev(QEvent.MouseButtonPress, knob0))
+                rad = np.deg2rad(32.0)
+                drag_pt = type(knob0)(
+                    c0_px.x() + 80.0 * float(np.sin(rad)),
+                    c0_px.y() - 80.0 * float(np.cos(rad)),
+                )
+                canvas.mouseMoveEvent(_mev(QEvent.MouseMove, drag_pt, Qt.NoButton, Qt.LeftButton, Qt.ShiftModifier))
+                canvas.mouseReleaseEvent(_mev(QEvent.MouseButtonRelease, drag_pt, Qt.LeftButton, Qt.NoButton))
+
+                self.assertAlmostEqual(canvas.frames[0].rotation_deg, 30.0, places=1)
+                self.assertAlmostEqual(canvas.frames[1].rotation_deg, 40.0, places=1)
+                self.assertAlmostEqual(canvas.frames[2].rotation_deg, -5.0, places=1)  # unselected untouched
+                self.assertEqual(frame_center_mm(canvas.frames[0]), c0_orig)
+                self.assertEqual(frame_center_mm(canvas.frames[1]), c1_orig)
+
+                # Border-only check: interior pixels of selected frame match blank canvas bed color (#1c212b)
+                pix_img = canvas.grab().toImage().convertToFormat(QImage.Format_RGB888)
+                px_col = pix_img.pixelColor(int(round(c0_px.x())), int(round(c0_px.y())))
+                self.assertEqual((px_col.red(), px_col.green(), px_col.blue()), (0x1C, 0x21, 0x2B))
+
+                # Grade bar 90 deg rotation applies to all selected frames
+                win._grade_bar.rotateDeltaRequested.emit(90)
+                self.assertEqual(win._develop_panel.get_params(canvas.frames[0].index).rotation_deg, 90)
+                self.assertEqual(win._develop_panel.get_params(canvas.frames[1].index).rotation_deg, 90)
+                self.assertEqual(win._develop_panel.get_params(canvas.frames[2].index).rotation_deg, 0)
+
+                # Double-click rotation knob resets all selected frames to 0.0 deg
+                bed_now = canvas._bed_rect()
+                knob0_rot = canvas._rot_knob_px(canvas.frames[0], bed_now)
+                canvas.mouseDoubleClickEvent(_mev(QEvent.MouseButtonDblClick, knob0_rot))
+                self.assertEqual(canvas.frames[0].rotation_deg, 0.0)
+                self.assertEqual(canvas.frames[1].rotation_deg, 0.0)
+                self.assertAlmostEqual(canvas.frames[2].rotation_deg, -5.0, places=1)
+
+                # Ctrl+Click frame 1 again toggles it off
+                c1_now, _, _ = canvas._box_geom_px(canvas.frames[1], bed_now)
+                canvas.mousePressEvent(_mev(QEvent.MouseButtonPress, c1_now, Qt.LeftButton, Qt.LeftButton, Qt.ControlModifier))
+                canvas.mouseReleaseEvent(_mev(QEvent.MouseButtonRelease, c1_now, Qt.LeftButton, Qt.NoButton, Qt.ControlModifier))
+                self.assertEqual(canvas.get_selected_indices(), [0])
+            finally:
+                win.close()
+                QCoreApplication.processEvents()
+
+    def test_develop_slider_double_click_reset(self) -> None:
+        from PyQt5.QtCore import QPointF
+        from PyQt5.QtGui import QMouseEvent
+        from epson_studio.gui.develop_panel import DevelopPanel
+        from epson_studio.models import ScanResult
+
+        def _dbl(widget, button=Qt.LeftButton) -> QMouseEvent:
+            pt = QPointF(widget.width() * 0.5, widget.height() * 0.5)
+            return QMouseEvent(QEvent.MouseButtonDblClick, pt, button, button, Qt.NoModifier)
+
+        panel = DevelopPanel()
+        try:
+            rgb = np.full((32, 32, 3), 32000, dtype=np.uint16)
+            res = ScanResult(rgb, None, 300, 16, 32, 32, 0.0, 0.0, 24.0, 24.0)
+            panel.set_frame_result(1, res)
+            QCoreApplication.processEvents()
+
+            specs = [
+                (panel._sld_exp, panel._lbl_exp, 125, 0, "+0.00", lambda p: p.exposure_ev, 0.0),
+                (panel._sld_con, panel._lbl_con, 30, 0, "0", lambda p: p.contrast, 1.0),
+                (panel._sld_temp, panel._lbl_temp, 25, 0, "0", lambda p: p.temperature, 0.0),
+                (panel._sld_tint, panel._lbl_tint, -20, 0, "0", lambda p: p.tint, 0.0),
+                (panel._sld_sat, panel._lbl_sat, 165, 100, "1.00", lambda p: p.saturation, 1.0),
+                (panel._sld_sharp, panel._lbl_sharp, 85, 0, "0.00", lambda p: p.sharpness, 0.0),
+                (panel._sld_ir, panel._lbl_ir, 90, 55, "0.55", lambda p: p.ir_sensitivity, 0.55),
+            ]
+
+            # Right double-click must NOT reset slider
+            panel._sld_exp.setValue(125)
+            panel._sld_exp.mouseDoubleClickEvent(_dbl(panel._sld_exp, Qt.RightButton))
+            self.assertEqual(panel._sld_exp.value(), 125)
+
+            for sld, lbl, non_def, def_val, def_txt, getter, param_def in specs:
+                sibling = panel._sld_temp if sld is not panel._sld_temp else panel._sld_exp
+                sibling.setValue(33)
+                sld.setValue(non_def)
+                QCoreApplication.processEvents()
+                gen_before = panel._preview_gen
+
+                sld.mouseDoubleClickEvent(_dbl(sld, Qt.LeftButton))
+                self.assertEqual(sld.value(), def_val)
+                self.assertEqual(lbl.text(), def_txt)
+                self.assertAlmostEqual(float(getter(panel.get_params(1))), param_def, places=2)
+                self.assertGreater(panel._preview_gen, gen_before)
+                self.assertEqual(sibling.value(), 33)
+
+            # Fine rotation slider double-click reset
+            panel._sld_fine.setValue(45)
+            panel._sld_exp.setValue(50)
+            gen_before = panel._preview_gen
+            panel._sld_fine.mouseDoubleClickEvent(_dbl(panel._sld_fine, Qt.LeftButton))
+            self.assertEqual(panel._sld_fine.value(), 0)
+            self.assertAlmostEqual(panel._spin_fine.value(), 0.0, places=1)
+            self.assertAlmostEqual(panel.get_params(1).fine_rotation_deg, 0.0, places=1)
+            self.assertGreater(panel._preview_gen, gen_before)
+            self.assertEqual(panel._sld_exp.value(), 50)
+
+            # '보정값 초기화' button still resets all controls together
+            panel._sld_exp.setValue(75)
+            panel._sld_con.setValue(20)
+            panel._sld_sat.setValue(140)
+            panel._sld_ir.setValue(80)
+            panel._reset_current()
+            self.assertEqual(panel._sld_exp.value(), 0)
+            self.assertEqual(panel._sld_con.value(), 0)
+            self.assertEqual(panel._sld_sat.value(), 100)
+            self.assertEqual(panel._sld_ir.value(), 55)
+            self.assertEqual(panel._lbl_exp.text(), "+0.00")
+            self.assertEqual(panel._lbl_sat.text(), "1.00")
+            self.assertEqual(panel._lbl_ir.text(), "0.55")
+        finally:
+            panel.stop_worker()
+            QCoreApplication.processEvents()
+
+    def test_holder_color_lock_excludes_borders_empty_slots_and_rotated_frames(self) -> None:
+        from epson_studio.frame_geometry import extract_overview_frame_crop
+        from epson_studio.gui.scan_controls_panel import extract_holder_calibration
+        from epson_studio.models import ScanResult
+        from epson_studio.processing import develop_film_frame, extract_strip_calibration
+
+        # Build 16-bit synthetic C-41 overview (150 DPI approx 880x1453 for 149x246 mm)
+        bed_w_mm, bed_h_mm = 149.0, 246.0
+        oh, ow = 738, 447
+        ov_rgb = np.full((oh, ow, 3), 1200, dtype=np.uint16)  # dark holder border (lum ~ 0.018 > 0.015!)
+
+        def _paint_mm_rect(arr, x0, y0, w, h, rgb_val):
+            c0 = max(0, int(round(x0 / bed_w_mm * ow)))
+            c1 = min(ow, int(round((x0 + w) / bed_w_mm * ow)))
+            r0 = max(0, int(round(y0 / bed_h_mm * oh)))
+            r1 = min(oh, int(round((y0 + h) / bed_h_mm * oh)))
+            arr[r0:r1, c0:c1] = rgb_val
+
+        # Frame 1: real C-41 frame with thick black holder border inside box (border ~ 8% each side)
+        b1 = FrameBox(1, 20.0, 20.0, 56.0, 56.0, True, 0.0)
+        grad_y = np.linspace(0.22, 0.92, 120, dtype=np.float32)[:, None]
+        grad_x = np.linspace(0.85, 0.40, 120, dtype=np.float32)[None, :]
+        base_c41 = np.array([0.66, 0.40, 0.29], dtype=np.float32)
+        tone = np.clip(grad_y * 0.75 + grad_x * 0.25, 0.18, 1.0)
+        c1_in, c1_out = (20.0 + 4.5, 20.0 + 4.5), (56.0 - 9.0, 56.0 - 9.0)
+        r0 = int(round(c1_in[1] / bed_h_mm * oh))
+        r1 = int(round((c1_in[1] + c1_out[1]) / bed_h_mm * oh))
+        c0 = int(round(c1_in[0] / bed_w_mm * ow))
+        c1 = int(round((c1_in[0] + c1_out[0]) / bed_w_mm * ow))
+        patch = cv2.resize(tone, (c1 - c0, r1 - r0), interpolation=cv2.INTER_LINEAR)
+        film_u16 = np.clip(patch[..., None] * base_c41[None, None, :] * 65535.0, 0, 65535).astype(np.uint16)
+        ov_rgb[r0:r1, c0:c1] = film_u16
+
+        # Frame 2: rotated C-41 frame (15 deg) sitting inside dark holder plastic
+        b2 = FrameBox(2, 20.0, 100.0, 56.0, 56.0, True, 15.0)
+        cx_px = (20.0 + 28.0) / bed_w_mm * ow
+        cy_px = (100.0 + 28.0) / bed_h_mm * oh
+        rad = np.deg2rad(15.0)
+        hw_p = 23.0 / bed_w_mm * ow
+        hh_p = 23.0 / bed_h_mm * oh
+        pts = np.array([
+            [cx_px + lx * np.cos(rad) - ly * np.sin(rad), cy_px + lx * np.sin(rad) + ly * np.cos(rad)]
+            for lx, ly in ((-hw_p, -hh_p), (hw_p, -hh_p), (hw_p, hh_p), (-hw_p, hh_p))
+        ], dtype=np.int32)
+        cv2.fillConvexPoly(ov_rgb, pts, (int(0.60 * 65535), int(0.36 * 65535), int(0.26 * 65535)))
+
+        # Frame 3: unloaded black holder slot
+        b3 = FrameBox(3, 82.0, 20.0, 56.0, 56.0, True, 0.0)
+        # Frame 4: unloaded bare TPU backlight glass slot (lum ~ 0.99)
+        b4 = FrameBox(4, 82.0, 100.0, 56.0, 56.0, True, 0.0)
+        _paint_mm_rect(ov_rgb, 82.0, 100.0, 56.0, 56.0, (65000, 65000, 65000))
+
+        # Verify rotated overview crop excludes dark holder corners
+        rot_crop = extract_overview_frame_crop(ov_rgb, b2, bed_w_mm, bed_h_mm, inner_margin_frac=0.12, out_size=64)
+        self.assertIsNotNone(rot_crop)
+        assert rot_crop is not None
+        self.assertGreater(float(rot_crop[..., 0].min()) / 65535.0, 0.50)
+
+        ov = ScanResult(ov_rgb, None, 150, 16, ow, oh, 0.0, 0.0, bed_w_mm, bed_h_mm)
+        cal, used_cnt = extract_holder_calibration(ov, {}, [b1, b2, b3, b4], "color_negative")
+        self.assertIsNotNone(cal)
+        assert cal is not None
+        self.assertEqual(used_cnt, 2)  # excludes unloaded black & bare glass slots
+        self.assertLess(cal["base_rgb_norm"][0], 0.75)
+        self.assertLess(cal["base_rgb_norm"][2], 0.40)  # not pulled toward bare glass B=1.0
+        self.assertLess(max(cal["d_high"]), 1.30)       # not inflated by black holder borders
+
+        # Compare locked develop on bordered frame vs unlocked develop on clean border-free film interior
+        full_frame = np.full((300, 300, 3), 1200, dtype=np.uint16)
+        full_inner = cv2.resize(film_u16, (260, 260), interpolation=cv2.INTER_LINEAR)
+        full_frame[20:280, 20:280] = full_inner
+        res_locked = develop_film_frame(full_frame, RenderParams(film_type="color_negative", locked_calibration=cal))
+        res_clean_unlock = develop_film_frame(full_inner, RenderParams(film_type="color_negative", locked_calibration=None))
+        mid_locked = float(np.median(res_locked[60:240, 60:240]))
+        mid_clean_unlock = float(np.median(res_clean_unlock[40:220, 40:220]))
+        self.assertLess(abs(mid_locked - mid_clean_unlock), 25.0)
+        self.assertGreater(mid_locked, 80.0)
+
+        # Backwards compatibility: single ndarray extract_strip_calibration for negative & positive
+        cal_neg_single = extract_strip_calibration(full_frame, film_type="color_negative")
+        self.assertIn("base_rgb_norm", cal_neg_single)
+        self.assertLess(max(cal_neg_single["d_high"]), 1.30)
+        pos_img = np.full((64, 64, 3), 30000, dtype=np.uint16)
+        cal_pos_single = extract_strip_calibration(pos_img, film_type="positive")
+        self.assertIn("pos_lo", cal_pos_single)
+        self.assertIn("pos_hi", cal_pos_single)
+
+    def test_batch_scan_serializes_previous_export_before_next_usb_scan(self) -> None:
+        from epson_studio.gui.workers import ExportWorker, FlatbedScanWorker
+
+        self.assertGreaterEqual(FlatbedScanWorker.INTER_FRAME_EXPORT_SETTLE_S, 1.5)
+        order: list[tuple[str, int]] = []
+
+        class _SlowExportWorker(ExportWorker):
+            def run(self) -> None:
+                while True:
+                    job = self._queue.get()
+                    if job is None:
+                        with self._state_lock:
+                            self._pending_jobs = 0
+                            self._idle_event.set()
+                        return
+                    try:
+                        fidx = int(job["frame_index"])
+                        time.sleep(0.15)
+                        order.append(("export_done", fidx))
+                    finally:
+                        with self._state_lock:
+                            self._pending_jobs = max(0, self._pending_jobs - 1)
+                            if self._pending_jobs == 0:
+                                self._idle_event.set()
+
+        class _TrackingSim(SimulatedEpsonScanner):
+            def __init__(self) -> None:
+                super().__init__()
+                self._n = 0
+
+            def scan_window(self, *args, **kwargs):
+                self._n += 1
+                order.append(("scan_start", self._n))
+                return super().scan_window(*args, **kwargs)
+
+        exp = _SlowExportWorker()
+        exp.start()
+        sync_ev = threading.Event()
+        frames = [FrameBox(1, 24.0, 10.0, 24.0, 36.0, True), FrameBox(2, 24.0, 48.5, 24.0, 36.0, True)]
+        worker = FlatbedScanWorker(
+            _TrackingSim(),
+            "scan_frames",
+            frames=frames,
+            scan_cfg={"dpi": 300, "include_ir": False},
+            export_worker=exp,
+            export_sync_event=sync_ev,
+            inter_frame_delay_s=0.05,
+            strip_oneshot=False,
+        )
+
+        def _on_frame(fidx: int, _res) -> None:
+            exp.enqueue({"frame_index": fidx})
+            sync_ev.set()
+
+        worker.frameScanned.connect(_on_frame)
+        try:
+            worker.start()
+            while worker.isRunning():
+                QCoreApplication.processEvents()
+                time.sleep(0.01)
+            QCoreApplication.processEvents()
+            exp.wait_until_idle(timeout_s=5.0)
+            self.assertEqual(order, [("scan_start", 1), ("export_done", 1), ("scan_start", 2), ("export_done", 2)])
+        finally:
+            exp.stop()
+            exp.wait(2000)
+
+    def test_wait_until_warm_ignores_transient_nak_without_reset_pipe(self) -> None:
+        fsf_warm = bytes.fromhex("0300c000000000000080000000000000")
+        fsf_ready = bytes.fromhex("0100c000000000000080000000000000")
+
+        class _TransientWarmTransport(EpsonTransport):
+            def __init__(self) -> None:
+                super().__init__()
+                self._open = False
+                self._rx = bytearray()
+                self._read_timeout_s = 120
+                self._write_timeout_s = 15
+                self.fsf_calls = 0
+                self.reset_pipe_calls = 0
+                self.can_calls = 0
+                self.timeout_history: list[tuple[int, int]] = []
+
+            @property
+            def is_open(self) -> bool:
+                return self._open
+
+            def open(self) -> EpsonDeviceSummary:
+                self._open = True
+                self.summary = EpsonDeviceSummary(device_path="mock://v700", model_name="GT-X900", product_code="V700")
+                return self.summary
+
+            def close(self) -> None:
+                self._open = False
+
+            def set_timeouts(self, read_s: int, write_s: int, event_s: int = 5) -> None:
+                self._read_timeout_s = int(read_s)
+                self._write_timeout_s = int(write_s)
+                self.timeout_history.append((int(read_s), int(write_s)))
+
+            def reset_pipe(self) -> bool:
+                self.reset_pipe_calls += 1
+                return True
+
+            def write(self, data: bytes) -> int:
+                payload = bytes(data)
+                if payload == bytes([CAN]):
+                    self.can_calls += 1
+                    self._rx.extend(bytes.fromhex("02120100"))
+                elif payload == CMD_FS_STATUS:
+                    self.fsf_calls += 1
+                    if self.fsf_calls == 1:
+                        self._rx.extend(fsf_warm)
+                    elif self.fsf_calls == 2:
+                        self._rx.append(NAK)
+                    elif self.fsf_calls == 3:
+                        self._rx.extend(b"\x01\x00")
+                    else:
+                        self._rx.extend(fsf_ready)
+                return len(payload)
+
+            def read(self, size: int, exact: bool = False) -> bytes:
+                out = bytes(self._rx[:size])
+                del self._rx[:size]
+                return out
+
+        tr = _TransientWarmTransport()
+        sc = EpsonScanner(tr)
+        sc.open()
+        st = sc.wait_until_warm(poll_interval_s=0.001)
+        self.assertFalse(st.warming_up)
+        self.assertEqual(tr.fsf_calls, 4)
+        self.assertEqual(tr.reset_pipe_calls, 0)
+        self.assertEqual(tr.can_calls, 0)
+        self.assertEqual((tr._read_timeout_s, tr._write_timeout_s), (120, 15))
+        self.assertGreaterEqual(EpsonScanner.WARMUP_POLL_READ_TIMEOUT_S, 25)
+        self.assertGreaterEqual(EpsonScanner.WARMUP_POLL_WRITE_TIMEOUT_S, 10)
+        self.assertIn((EpsonScanner.WARMUP_POLL_READ_TIMEOUT_S, EpsonScanner.WARMUP_POLL_WRITE_TIMEOUT_S), tr.timeout_history)
+
+        # Verify initial_delay=True waits before the first FS F and respects cancel_event
+        order: list[tuple[str, float]] = []
+        tr_init = _TransientWarmTransport()
+        tr_init.fsf_calls = 3  # next call returns fsf_ready
+        orig_write = tr_init.write
+
+        def _spy_write(data: bytes) -> int:
+            if data == CMD_FS_STATUS:
+                order.append(("FS_F", 0.0))
+            return orig_write(data)
+
+        tr_init.write = _spy_write  # type: ignore[method-assign]
+        sc_init = EpsonScanner(tr_init)
+        sc_init.open()
+        sc_init._settle_delay = lambda secs, cancel_event=None: order.append(("DELAY", float(secs)))  # type: ignore[method-assign]
+        st_init = sc_init.wait_until_warm(poll_interval_s=3.0, initial_delay=True)
+        self.assertFalse(st_init.warming_up)
+        self.assertEqual(order[0], ("DELAY", 3.0))
+        self.assertEqual(order[1], ("FS_F", 0.0))
+
+        order.clear()
+        cancel_ev = threading.Event()
+        cancel_ev.set()
+        with self.assertRaises(InterruptedError):
+            sc_init.wait_until_warm(cancel_event=cancel_ev, poll_interval_s=3.0, initial_delay=True)
+        self.assertEqual(order, [])
+
+        # Verify _run_esci2_pass_once() calls wait_until_warm(..., initial_delay=True) on status=146 + warming_up
+        w_px = mm_to_epson_px(2.0, 300)
+        h_px = mm_to_epson_px(2.0, 300)
+        hdr_146 = bytes.fromhex("0292000000000000000000000000")
+        hdr_ok = struct.pack("<BBIII", STX, 0x12, w_px * h_px * 3 * 2, 1, 0)
+        blk_ok = np.zeros((h_px, w_px, 3), dtype="<u2").tobytes() + b"\x00"
+
+        class _InitDelaySpyTransport(EpsonTransport):
+            def __init__(self) -> None:
+                super().__init__()
+                self._open = False
+                self._rx = bytearray()
+                self.fsg_calls = 0
+
+            @property
+            def is_open(self) -> bool:
+                return self._open
+
+            def open(self) -> EpsonDeviceSummary:
+                self._open = True
+                self.summary = EpsonDeviceSummary(device_path="mock://v700", model_name="GT-X900", product_code="V700")
+                return self.summary
+
+            def close(self) -> None:
+                self._open = False
+
+            def set_timeouts(self, read_s: int, write_s: int, event_s: int = 5) -> None:
+                return
+
+            def write(self, data: bytes) -> int:
+                payload = bytes(data)
+                if payload == CMD_FS_SET_PARAMS or len(payload) == 64:
+                    self._rx.append(ACK)
+                elif payload == CMD_FS_SCAN:
+                    self.fsg_calls += 1
+                    if self.fsg_calls == 1:
+                        self._rx.extend(hdr_146)
+                    else:
+                        self._rx.extend(hdr_ok)
+                        self._rx.extend(blk_ok)
+                elif payload == CMD_FS_STATUS:
+                    self._rx.extend(fsf_warm)
+                return len(payload)
+
+            def read(self, size: int, exact: bool = False) -> bytes:
+                out = bytes(self._rx[:size])
+                del self._rx[:size]
+                return out
+
+        tr_pass = _InitDelaySpyTransport()
+        sc_pass = EpsonScanner(tr_pass)
+        sc_pass.open()
+        seen_initial_delay: list[bool] = []
+
+        def _fake_wait(**kw):
+            seen_initial_delay.append(bool(kw.get("initial_delay", False)))
+            return parse_fs_status(fsf_ready)
+
+        sc_pass.wait_until_warm = _fake_wait  # type: ignore[method-assign]
+        raw_pass = sc_pass._run_esci2_pass(
+            x_px=0, y_px=0, w_px=w_px, h_px=h_px, dpi=300,
+            color_mode="rgb", film_type="color_negative",
+            cancel_event=None, progress_cb=None, label="mock-init-delay",
+        )
+        self.assertEqual(len(raw_pass), w_px * h_px * 3 * 2)
+        self.assertEqual(seen_initial_delay, [True])
+
+    def test_handshake_uses_short_timeout_and_restores_before_block_read(self) -> None:
+        w_px = mm_to_epson_px(2.0, 300)
+        h_px = mm_to_epson_px(2.0, 300)
+        fss_params = bytes(64)
+        expected_ir = np.full((h_px, w_px), 42000, dtype="<u2")
+        hdr_ir = struct.pack("<BBIII", STX, 0x12, w_px * h_px * 2, 1, 0)
+        blk_ir = expected_ir.tobytes() + b"\x00"
+
+        class _TimeoutSpyTransport(EpsonTransport):
+            def __init__(self, *, timeout_first_fsg: bool = False) -> None:
+                super().__init__()
+                self._open = False
+                self._rx = bytearray()
+                self._read_timeout_s = 120
+                self._write_timeout_s = 15
+                self.step_timeouts: list[tuple[str, int]] = []
+                self.timeout_first_fsg = timeout_first_fsg
+                self.fsg_calls = 0
+
+            @property
+            def is_open(self) -> bool:
+                return self._open
+
+            def open(self) -> EpsonDeviceSummary:
+                self._open = True
+                self.summary = EpsonDeviceSummary(device_path="mock://v700", model_name="GT-X900", product_code="V700")
+                return self.summary
+
+            def close(self) -> None:
+                self._open = False
+
+            def set_timeouts(self, read_s: int, write_s: int, event_s: int = 5) -> None:
+                self._read_timeout_s = int(read_s)
+                self._write_timeout_s = int(write_s)
+
+            def write(self, data: bytes) -> int:
+                payload = bytes(data)
+                if payload == CMD_FS_GET_PARAMS:
+                    self._rx.extend(fss_params)
+                elif payload == CMD_ESC_ENABLE_IR:
+                    self.step_timeouts.append(("ESC_HASH", self._read_timeout_s))
+                    self._rx.append(ACK)
+                elif payload == CMD_FS_SET_PARAMS:
+                    self.step_timeouts.append(("FS_W", self._read_timeout_s))
+                    self._rx.append(ACK)
+                elif len(payload) in (32, 64):
+                    self._rx.append(ACK)
+                elif payload == CMD_FS_SCAN:
+                    self.fsg_calls += 1
+                    self.step_timeouts.append(("FS_G", self._read_timeout_s))
+                    if self.timeout_first_fsg and self.fsg_calls == 1:
+                        self.close()
+                        raise EpsonTransportError("Epson USB 읽기 실패 (WinError=121)", winerror=121, timeout=True)
+                    self._rx.extend(hdr_ir)
+                    self._rx.extend(blk_ir)
+                return len(payload)
+
+            def read(self, size: int, exact: bool = False) -> bytes:
+                if size == len(blk_ir) or size >= 1024:
+                    self.step_timeouts.append(("BLOCK_READ", self._read_timeout_s))
+                out = bytes(self._rx[:size])
+                del self._rx[:size]
+                return out
+
+        # Case 1: Normal IR pass uses short handshake timeout and restores 120s for block reads
+        tr1 = _TimeoutSpyTransport()
+        sc1 = EpsonScanner(tr1)
+        sc1.open()
+        sc1._settle_delay = lambda _s, cancel_event=None: None  # type: ignore[method-assign]
+        raw1 = sc1._run_esci2_pass(
+            x_px=0, y_px=0, w_px=w_px, h_px=h_px, dpi=300,
+            color_mode="ir", film_type="color_negative",
+            cancel_event=None, progress_cb=None, label="mock-hs-timeout",
+        )
+        np.testing.assert_array_equal(unpack_epson_16bit_ir(raw1, w_px, h_px), expected_ir)
+        tmap = dict(tr1.step_timeouts)
+        self.assertEqual(tmap["ESC_HASH"], EpsonScanner.HANDSHAKE_READ_TIMEOUT_S)
+        self.assertEqual(tmap["FS_W"], EpsonScanner.HANDSHAKE_READ_TIMEOUT_S)
+        self.assertEqual(tmap["FS_G"], EpsonScanner.HANDSHAKE_READ_TIMEOUT_S)
+        self.assertEqual(tmap["BLOCK_READ"], EpsonScanner.BLOCK_READ_TIMEOUT_S)
+        self.assertEqual((tr1._read_timeout_s, tr1._write_timeout_s), (120, 15))
+
+        # Case 2: Timeout during IR FS G handshake triggers recover_stuck_session() and succeeds on retry
+        tr2 = _TimeoutSpyTransport(timeout_first_fsg=True)
+        sc2 = EpsonScanner(tr2)
+        sc2.open()
+        sc2._settle_delay = lambda _s, cancel_event=None: None  # type: ignore[method-assign]
+        recovered_calls: list[int] = []
+
+        def _fake_recover(cancel_event=None) -> bool:
+            recovered_calls.append(1)
+            tr2.open()
+            return True
+
+        sc2.recover_stuck_session = _fake_recover  # type: ignore[method-assign]
+        raw2 = sc2._run_esci2_pass(
+            x_px=0, y_px=0, w_px=w_px, h_px=h_px, dpi=300,
+            color_mode="ir", film_type="color_negative",
+            cancel_event=None, progress_cb=None, label="mock-hs-timeout-retry",
+        )
+        np.testing.assert_array_equal(unpack_epson_16bit_ir(raw2, w_px, h_px), expected_ir)
+        self.assertEqual(len(recovered_calls), 1)
+        self.assertEqual(tr2.fsg_calls, 2)
+        self.assertEqual((tr2._read_timeout_s, tr2._write_timeout_s), (120, 15))
+
+    def test_wait_until_warm_assembles_split_fsf_and_escalates_io_errors_for_retry(self) -> None:
+        fsf_warm = bytes.fromhex("0300c000000000000080000000000000")
+        fsf_ready = bytes.fromhex("0100c000000000000080000000000000")
+
+        # 1. Split 16-byte FS F packet (first byte arrives alone, then remaining 15 bytes)
+        class _SplitFsFTransport(EpsonTransport):
+            def __init__(self) -> None:
+                super().__init__()
+                self._open = False
+                self._read_timeout_s = 120
+                self._write_timeout_s = 15
+                self._reads: list[bytes] = []
+                self.reset_pipe_calls = 0
+
+            @property
+            def is_open(self) -> bool:
+                return self._open
+
+            def open(self) -> EpsonDeviceSummary:
+                self._open = True
+                self.summary = EpsonDeviceSummary(device_path="mock://v700", model_name="GT-X900", product_code="V700")
+                return self.summary
+
+            def close(self) -> None:
+                self._open = False
+
+            def set_timeouts(self, read_s: int, write_s: int, event_s: int = 5) -> None:
+                self._read_timeout_s = int(read_s)
+                self._write_timeout_s = int(write_s)
+
+            def reset_pipe(self) -> bool:
+                self.reset_pipe_calls += 1
+                return True
+
+            def write(self, data: bytes) -> int:
+                if data == CMD_FS_STATUS:
+                    self._reads = [fsf_ready[:1], fsf_ready[1:]]
+                return len(data)
+
+            def read(self, size: int, exact: bool = False) -> bytes:
+                if not self._reads:
+                    return b""
+                chunk = self._reads.pop(0)
+                if len(chunk) > size:
+                    self._reads.insert(0, chunk[size:])
+                    chunk = chunk[:size]
+                return chunk
+
+        tr_split = _SplitFsFTransport()
+        sc_split = EpsonScanner(tr_split)
+        sc_split.open()
+        st = sc_split.wait_until_warm(poll_interval_s=0.001)
+        self.assertFalse(st.warming_up)
+        self.assertEqual(tr_split.reset_pipe_calls, 0)
+        self.assertEqual((tr_split._read_timeout_s, tr_split._write_timeout_s), (120, 15))
+
+        # 2. 3 consecutive I/O errors (121, 995, 995) escalate immediately to needs_reopen retry
+        w_px = mm_to_epson_px(2.0, 300)
+        h_px = mm_to_epson_px(2.0, 300)
+        hdr_146 = bytes.fromhex("0292000000000000000000000000")
+        hdr_ok = struct.pack("<BBIII", STX, 0x12, w_px * h_px * 3 * 2, 1, 0)
+        blk_ok = np.zeros((h_px, w_px, 3), dtype="<u2").tobytes() + b"\x00"
+
+        class _WarmIoErrTransport(EpsonTransport):
+            def __init__(self) -> None:
+                super().__init__()
+                self._open = False
+                self._rx = bytearray()
+                self._read_timeout_s = 120
+                self._write_timeout_s = 15
+                self.fsf_calls = 0
+                self.fsg_calls = 0
+
+            @property
+            def is_open(self) -> bool:
+                return self._open
+
+            def open(self) -> EpsonDeviceSummary:
+                self._open = True
+                self.summary = EpsonDeviceSummary(device_path="mock://v700", model_name="GT-X900", product_code="V700")
+                return self.summary
+
+            def close(self) -> None:
+                self._open = False
+
+            def set_timeouts(self, read_s: int, write_s: int, event_s: int = 5) -> None:
+                self._read_timeout_s = int(read_s)
+                self._write_timeout_s = int(write_s)
+
+            def write(self, data: bytes) -> int:
+                payload = bytes(data)
+                if payload == CMD_FS_SET_PARAMS or len(payload) == 64:
+                    self._rx.append(ACK)
+                elif payload == CMD_FS_SCAN:
+                    self.fsg_calls += 1
+                    if self.fsg_calls == 1:
+                        self._rx.extend(hdr_146)
+                    else:
+                        self._rx.extend(hdr_ok)
+                        self._rx.extend(blk_ok)
+                elif payload == CMD_FS_STATUS:
+                    self.fsf_calls += 1
+                    if self.fsf_calls == 1:
+                        self._rx.extend(fsf_warm)
+                    elif self.fsf_calls == 2:
+                        raise EpsonTransportError("timeout", winerror=121, timeout=True)
+                    elif self.fsf_calls in (3, 4):
+                        raise EpsonTransportError("aborted", winerror=995, aborted=True)
+                    else:
+                        self._rx.extend(fsf_ready)
+                return len(payload)
+
+            def read(self, size: int, exact: bool = False) -> bytes:
+                out = bytes(self._rx[:size])
+                del self._rx[:size]
+                return out
+
+        tr_err = _WarmIoErrTransport()
+        sc_err = EpsonScanner(tr_err)
+        sc_err.open()
+        orig_wait = sc_err.wait_until_warm
+        sc_err.wait_until_warm = lambda **kw: orig_wait(poll_interval_s=0.001, **kw)  # type: ignore[method-assign]
+        rec_calls: list[int] = []
+
+        def _fake_recover(cancel_event=None) -> bool:
+            rec_calls.append(1)
+            tr_err.open()
+            return True
+
+        sc_err.recover_stuck_session = _fake_recover  # type: ignore[method-assign]
+        raw = sc_err._run_esci2_pass(
+            x_px=0, y_px=0, w_px=w_px, h_px=h_px, dpi=300,
+            color_mode="rgb", film_type="color_negative",
+            cancel_event=None, progress_cb=None, label="mock-warm-io-err",
+        )
+        self.assertEqual(len(raw), w_px * h_px * 3 * 2)
+        self.assertEqual(len(rec_calls), 1)
+        self.assertEqual(tr_err.fsf_calls, 4)  # 1 ready check + 3 consecutive I/O errors -> recover immediately
+        self.assertEqual(tr_err.fsg_calls, 2)
+
+    def test_plan_two_phase_ir_chunks_memory_budgets(self) -> None:
+        from epson_studio.frame_geometry import DEFAULT_RGB_BATCH_BUDGET_BYTES, plan_two_phase_ir_chunks
+
+        # 24x 135 (24x36mm) @ 2400 DPI -> 2 chunks of 12 (max_chunk_frames=12)
+        f135 = [(0.0, 0.0, 24.0, 36.0)] * 24
+        c24_2400 = plan_two_phase_ir_chunks(f135, 2400)
+        self.assertEqual([len(c) for c in c24_2400], [12, 12])
+
+        # 24x 135 (24x36mm) @ 4800 DPI -> ~183 MiB each -> 8 chunks of 3 (<= 700 MiB)
+        c24_4800 = plan_two_phase_ir_chunks(f135, 4800, budget_bytes=DEFAULT_RGB_BATCH_BUDGET_BYTES)
+        self.assertEqual([len(c) for c in c24_4800], [3] * 8)
+
+        # 4x 120 6x4.5 (59x45mm) @ 2400 DPI -> 1 chunk of 4 (~570 MiB total)
+        f120 = [(0.0, 0.0, 59.0, 45.0)] * 4
+        c4_120 = plan_two_phase_ir_chunks(f120, 2400)
+        self.assertEqual([len(c) for c in c4_120], [4])
+
+        # 2x 4x5 (100x125mm) @ 2400 DPI -> ~670 MiB each -> 2 single-frame chunks
+        f45 = [(0.0, 0.0, 100.0, 125.0)] * 2
+        c2_45 = plan_two_phase_ir_chunks(f45, 2400)
+        self.assertEqual([len(c) for c in c2_45], [1, 1])
+
+    def test_two_phase_ir_batch_scan_order_chunking_and_rotation(self) -> None:
+        from epson_studio.gui.workers import ExportWorker, FlatbedScanWorker
+
+        ops: list[tuple[str, int]] = []
+
+        class _PhaseSpySim(SimulatedEpsonScanner):
+            def scan_window(self, x_mm, y_mm, w_mm, h_mm, dpi=300, include_ir=True, **kw):
+                tag = "rgb_ir" if include_ir else "rgb"
+                ops.append((tag, int(round(y_mm))))
+                return super().scan_window(x_mm, y_mm, w_mm, h_mm, dpi=dpi, include_ir=include_ir, **kw)
+
+            def scan_window_ir_only(self, x_mm, y_mm, w_mm, h_mm, dpi=300, target_shape=None, **kw):
+                ops.append(("ir", int(round(y_mm))))
+                return super().scan_window_ir_only(
+                    x_mm, y_mm, w_mm, h_mm, dpi=dpi, target_shape=target_shape, **kw
+                )
+
+        class _QuickExport(ExportWorker):
+            def run(self) -> None:
+                while True:
+                    job = self._queue.get()
+                    if job is None:
+                        with self._state_lock:
+                            self._pending_jobs = 0
+                            self._idle_event.set()
+                        return
+                    try:
+                        ops.append(("export", int(job["frame_index"])))
+                    finally:
+                        with self._state_lock:
+                            self._pending_jobs = max(0, self._pending_jobs - 1)
+                            if self._pending_jobs == 0:
+                                self._idle_event.set()
+
+        frames = [
+            FrameBox(1, 20.0, 10.0, 24.0, 36.0, True, 0.0),
+            FrameBox(2, 20.0, 50.0, 24.0, 36.0, True, 12.0),
+            FrameBox(3, 20.0, 95.0, 24.0, 36.0, True, 0.0),
+            FrameBox(4, 20.0, 140.0, 24.0, 36.0, True, 0.0),
+        ]
+
+        # 1. Single chunk: all 4 RGB first, then all 4 IR with serialized export and upright rotated crop
+        ops.clear()
+        emitted: list[tuple[int, ScanResult]] = []
+        exp = _QuickExport()
+        exp.start()
+        sync_ev = threading.Event()
+        worker = FlatbedScanWorker(
+            _PhaseSpySim(),
+            "scan_frames",
+            frames=frames,
+            scan_cfg={"dpi": 300, "include_ir": True},
+            export_worker=exp,
+            export_sync_event=sync_ev,
+            inter_frame_delay_s=0.0,
+            strip_oneshot=False,
+        )
+
+        def _on_frame(fidx: int, res) -> None:
+            emitted.append((fidx, res))
+            exp.enqueue({"frame_index": fidx})
+            sync_ev.set()
+
+        worker.frameScanned.connect(_on_frame)
+        try:
+            worker.start()
+            while worker.isRunning():
+                QCoreApplication.processEvents()
+                time.sleep(0.01)
+            QCoreApplication.processEvents()
+            exp.wait_until_idle(timeout_s=5.0)
+        finally:
+            exp.stop()
+            exp.wait(2000)
+
+        self.assertEqual([t for t, _ in ops[:4]], ["rgb", "rgb", "rgb", "rgb"])
+        self.assertEqual([t for t, _ in ops[4:]], ["ir", "export", "ir", "export", "ir", "export", "ir", "export"])
+        self.assertEqual([f for f, _ in emitted], [1, 2, 3, 4])
+        # Frame 2 (rotated 12 deg) returned upright cropped RGB + aligned IR
+        rot_res = emitted[1][1]
+        self.assertEqual(rot_res.rgb.shape[:2], (mm_to_epson_px(36.0, 300), mm_to_epson_px(24.0, 300)))
+        self.assertIsNotNone(rot_res.ir)
+        assert rot_res.ir is not None
+        self.assertEqual(rot_res.ir.shape[:2], rot_res.rgb.shape[:2])
+        self.assertAlmostEqual(float(rot_res.stitch_info["pre_rotated_deg"]), 12.0, places=2)
+
+        # 2. Tight RAM budget forces 2 chunks of 2 (rgb, rgb, ir, ir, rgb, rgb, ir, ir)
+        ops.clear()
+        unrot_frames = [
+            FrameBox(1, 20.0, 10.0, 24.0, 36.0, True, 0.0),
+            FrameBox(2, 20.0, 50.0, 24.0, 36.0, True, 0.0),
+            FrameBox(3, 20.0, 95.0, 24.0, 36.0, True, 0.0),
+            FrameBox(4, 20.0, 140.0, 24.0, 36.0, True, 0.0),
+        ]
+        one_frame_bytes = mm_to_epson_px(24.0, 300) * mm_to_epson_px(36.0, 300) * 3 * 2
+        worker2 = FlatbedScanWorker(
+            _PhaseSpySim(),
+            "scan_frames",
+            frames=unrot_frames,
+            scan_cfg={"dpi": 300, "include_ir": True},
+            inter_frame_delay_s=0.0,
+            rgb_budget_bytes=int(one_frame_bytes * 2.5),
+            strip_oneshot=False,
+        )
+        worker2.start()
+        worker2.wait(5000)
+        QCoreApplication.processEvents()
+        self.assertEqual([t for t, _ in ops], ["rgb", "rgb", "ir", "ir", "rgb", "rgb", "ir", "ir"])
+
+    def test_recovery_and_status146_backoff_delays(self) -> None:
+        from epson_studio.esci2 import CMD_ESC_RESET
+        from epson_studio.gui.workers import FlatbedScanWorker
+
+        self.assertGreaterEqual(EpsonScanner.RECOVERY_STEP_SETTLE_S, 0.3)
+        self.assertGreaterEqual(EpsonScanner.POST_RECOVERY_RETRY_SETTLE_S, 0.5)
+        self.assertGreaterEqual(EpsonScanner.RECONNECT_SETTLE_S, 0.5)
+        self.assertGreaterEqual(EpsonScanner.STATUS_146_PRE_PROBE_SETTLE_S, 0.3)
+        self.assertGreaterEqual(FlatbedScanWorker.RGB_PHASE_INTER_FRAME_SETTLE_S, 0.3)
+
+        # 1. recover_stuck_session settles after CAN, ESC @, and reset_pipe before FS F probes
+        events: list[tuple[str, float]] = []
+
+        class _BackoffRecoveryTransport(EpsonTransport):
+            def __init__(self) -> None:
+                super().__init__()
+                self._open = False
+                self._rx = bytearray()
+                self._stage_step = 0
+
+            @property
+            def is_open(self) -> bool:
+                return self._open
+
+            def open(self) -> EpsonDeviceSummary:
+                self._open = True
+                self.summary = EpsonDeviceSummary(device_path="mock://v700", model_name="GT-X900", product_code="V700")
+                return self.summary
+
+            def close(self) -> None:
+                self._open = False
+
+            def set_timeouts(self, read_s: int, write_s: int, event_s: int = 5) -> None:
+                return
+
+            def reset_pipe(self) -> bool:
+                events.append(("RESET_PIPE", 0.0))
+                return True
+
+            def reopen(self, delay_s: float = 1.5, cancel_event=None) -> EpsonDeviceSummary:
+                events.append(("REOPEN", float(delay_s)))
+                self._open = True
+                return self.open()
+
+            def write(self, data: bytes) -> int:
+                payload = bytes(data)
+                if payload == bytes([CAN]):
+                    events.append(("CAN", 0.0))
+                elif payload == CMD_ESC_RESET:
+                    events.append(("ESC_RESET", 0.0))
+                elif payload == CMD_FS_STATUS:
+                    self._stage_step += 1
+                    events.append(("FS_F", float(self._stage_step)))
+                    if self._stage_step <= 4:
+                        self._rx.append(NAK)  # triggers ESC @, Stage 2 reopen + CAN, then Stage 3 reset_pipe
+                    else:
+                        self._rx.extend(bytes.fromhex("0100c000000000000080000000000000"))
+                return len(payload)
+
+            def read(self, size: int, exact: bool = False) -> bytes:
+                out = bytes(self._rx[:size])
+                del self._rx[:size]
+                return out
+
+        sc_rec = EpsonScanner(_BackoffRecoveryTransport())
+        sc_rec.open()
+        sc_rec._settle_delay = lambda secs, cancel_event=None: events.append(("DELAY", float(secs)))  # type: ignore[method-assign]
+        self.assertTrue(sc_rec.recover_stuck_session())
+
+        idx_can1 = next(i for i, e in enumerate(events) if e[0] == "CAN")
+        idx_fsf1 = next(i for i, e in enumerate(events) if e == ("FS_F", 1.0))
+        idx_esc = next(i for i, e in enumerate(events) if e[0] == "ESC_RESET")
+        idx_fsf2 = next(i for i, e in enumerate(events) if e == ("FS_F", 2.0))
+        idx_reopen = next(i for i, e in enumerate(events) if e[0] == "REOPEN")
+        idx_can_reopen = next(i for i in range(idx_reopen + 1, len(events)) if events[i][0] == "CAN")
+        idx_fsf4 = next(i for i, e in enumerate(events) if e == ("FS_F", 4.0))
+        idx_rst = next(i for i, e in enumerate(events) if e[0] == "RESET_PIPE")
+        idx_can_rst = next(i for i in range(idx_rst + 1, len(events)) if events[i][0] == "CAN")
+        idx_fsf5 = next(i for i, e in enumerate(events) if e == ("FS_F", 5.0))
+
+        self.assertLess(idx_reopen, idx_rst)
+        self.assertIn(("DELAY", EpsonScanner.RECOVERY_STEP_SETTLE_S), events[idx_can1:idx_fsf1])
+        self.assertIn(("DELAY", EpsonScanner.RECOVERY_STEP_SETTLE_S), events[idx_esc:idx_fsf2])
+        self.assertIn(("DELAY", EpsonScanner.RECOVERY_STEP_SETTLE_S), events[idx_can_reopen:idx_fsf4])
+        self.assertIn(("DELAY", EpsonScanner.RECOVERY_STEP_SETTLE_S), events[idx_rst:idx_can_rst])
+        self.assertIn(("DELAY", EpsonScanner.RECOVERY_STEP_SETTLE_S), events[idx_can_rst:idx_fsf5])
+
+        # 2. _run_esci2_pass waits POST_RECOVERY_RETRY_SETTLE_S after successful recovery before retry
+        pass_events: list[tuple[str, float]] = []
+        sc_p = EpsonScanner(EpsonTransport())
+        sc_p._settle_delay = lambda secs, cancel_event=None: pass_events.append(("DELAY", float(secs)))  # type: ignore[method-assign]
+        attempts = 0
+
+        def _fake_once(**_kw):
+            nonlocal attempts
+            attempts += 1
+            pass_events.append(("ONCE", float(attempts)))
+            if attempts == 1:
+                raise EpsonTransportError("timeout", winerror=121, timeout=True)
+            return b"\x00" * 12
+
+        sc_p._run_esci2_pass_once = _fake_once  # type: ignore[method-assign]
+        sc_p.recover_stuck_session = lambda cancel_event=None: (pass_events.append(("RECOVER", 0.0)) or True)  # type: ignore[method-assign]
+        sc_p._run_esci2_pass(
+            x_px=0, y_px=0, w_px=2, h_px=1, dpi=300,
+            color_mode="rgb", film_type="color_negative",
+            cancel_event=None, progress_cb=None, label="mock-post-rec",
+        )
+        self.assertEqual(
+            pass_events,
+            [("ONCE", 1.0), ("RECOVER", 0.0), ("DELAY", EpsonScanner.POST_RECOVERY_RETRY_SETTLE_S), ("ONCE", 2.0)],
+        )
+
+        # 3. 02 92 waits STATUS_146_PRE_PROBE_SETTLE_S before first FS F, and FS W NAK delay is cancellable
+        s146_events: list[tuple[str, float]] = []
+        w_px = mm_to_epson_px(2.0, 300)
+        h_px = mm_to_epson_px(2.0, 300)
+        hdr_146 = bytes.fromhex("0292000000000000000000000000")
+        hdr_ok = struct.pack("<BBIII", STX, 0x12, w_px * h_px * 3 * 2, 1, 0)
+        blk_ok = np.zeros((h_px, w_px, 3), dtype="<u2").tobytes() + b"\x00"
+        fsf_ready = bytes.fromhex("0100c000000000000080000000000000")
+
+        class _PreProbeTransport(EpsonTransport):
+            def __init__(self, *, nak_fsw: bool = False) -> None:
+                super().__init__()
+                self._open = False
+                self._rx = bytearray()
+                self._fsg = 0
+                self._nak_fsw = nak_fsw
+
+            @property
+            def is_open(self) -> bool:
+                return self._open
+
+            def open(self) -> EpsonDeviceSummary:
+                self._open = True
+                self.summary = EpsonDeviceSummary(device_path="mock://v700", model_name="GT-X900", product_code="V700")
+                return self.summary
+
+            def close(self) -> None:
+                self._open = False
+
+            def set_timeouts(self, read_s: int, write_s: int, event_s: int = 5) -> None:
+                return
+
+            def write(self, data: bytes) -> int:
+                payload = bytes(data)
+                if payload == CMD_FS_SET_PARAMS:
+                    self._rx.append(NAK if self._nak_fsw else ACK)
+                elif len(payload) == 64:
+                    self._rx.append(ACK)
+                elif payload == CMD_FS_SCAN:
+                    self._fsg += 1
+                    if self._fsg == 1:
+                        s146_events.append(("FS_G_146", 0.0))
+                        self._rx.extend(hdr_146)
+                    else:
+                        s146_events.append(("FS_G_OK", 0.0))
+                        self._rx.extend(hdr_ok)
+                        self._rx.extend(blk_ok)
+                elif payload == CMD_FS_STATUS:
+                    s146_events.append(("FS_F", 0.0))
+                    self._rx.extend(fsf_ready)
+                return len(payload)
+
+            def read(self, size: int, exact: bool = False) -> bytes:
+                out = bytes(self._rx[:size])
+                del self._rx[:size]
+                return out
+
+        sc_146 = EpsonScanner(_PreProbeTransport())
+        sc_146.open()
+        sc_146._settle_delay = lambda secs, cancel_event=None: s146_events.append(("DELAY", float(secs)))  # type: ignore[method-assign]
+        sc_146._run_esci2_pass(
+            x_px=0, y_px=0, w_px=w_px, h_px=h_px, dpi=300,
+            color_mode="rgb", film_type="color_negative",
+            cancel_event=None, progress_cb=None, label="mock-pre-probe",
+        )
+        i_146 = s146_events.index(("FS_G_146", 0.0))
+        i_fsf = s146_events.index(("FS_F", 0.0))
+        self.assertIn(("DELAY", EpsonScanner.STATUS_146_PRE_PROBE_SETTLE_S), s146_events[i_146:i_fsf])
+
+        cancel_ev = threading.Event()
+        sc_nak = EpsonScanner(_PreProbeTransport(nak_fsw=True))
+        sc_nak.open()
+        orig_settle = sc_nak._settle_delay
+
+        def _cancel_on_delay(secs: float, ce=None) -> None:
+            if ce is not None:
+                ce.set()
+            orig_settle(secs, ce)
+
+        sc_nak._settle_delay = _cancel_on_delay  # type: ignore[method-assign]
+        with self.assertRaises(InterruptedError):
+            sc_nak._run_esci2_pass_once(
+                x_px=0, y_px=0, w_px=w_px, h_px=h_px, dpi=300,
+                color_mode="rgb", film_type="color_negative",
+                cancel_event=cancel_ev, progress_cb=None, label="mock-nak-cancel",
+            )
+
+    def test_zero_copy_preallocated_bytearray_unpack(self) -> None:
+        rgb_src = np.arange(2 * 3 * 3, dtype="<u2").reshape((2, 3, 3))
+        rgb_buf = bytearray(rgb_src.tobytes())
+        rgb_out = unpack_epson_16bit_rgb(rgb_buf, 3, 2)
+        self.assertTrue(np.shares_memory(rgb_out, rgb_buf))
+        self.assertTrue(rgb_out.flags.writeable)
+        np.testing.assert_array_equal(rgb_out, rgb_src)
+
+        ir_src = np.arange(2 * 3, dtype="<u2").reshape((2, 3))
+        ir_buf = bytearray(ir_src.tobytes())
+        ir_out = unpack_epson_16bit_ir(ir_buf, 3, 2)
+        self.assertTrue(np.shares_memory(ir_out, ir_buf))
+        self.assertTrue(ir_out.flags.writeable)
+        np.testing.assert_array_equal(ir_out, ir_src)
+
+        # Verify EpsonScanner._run_esci2_pass() returns pre-allocated bytearray across multiple blocks
+        w_px, h_px = 4, 2
+        expected = np.arange(h_px * w_px * 3, dtype="<u2").reshape((h_px, w_px, 3))
+        raw_exp = expected.tobytes()
+        blk_sz = 24
+        hdr = struct.pack("<BBIII", STX, 0x12, blk_sz, 2, 0)
+
+        class _MultiBlockTransport(EpsonTransport):
+            def __init__(self) -> None:
+                super().__init__()
+                self._open = False
+                self._rx = bytearray()
+                self._acks = 0
+
+            @property
+            def is_open(self) -> bool:
+                return self._open
+
+            def open(self) -> EpsonDeviceSummary:
+                self._open = True
+                self.summary = EpsonDeviceSummary(device_path="mock://v700", model_name="GT-X900", product_code="V700")
+                return self.summary
+
+            def close(self) -> None:
+                self._open = False
+
+            def set_timeouts(self, read_s: int, write_s: int, event_s: int = 5) -> None:
+                return
+
+            def write(self, data: bytes) -> int:
+                payload = bytes(data)
+                if payload == CMD_FS_SET_PARAMS or len(payload) == 64:
+                    self._rx.append(ACK)
+                elif payload == CMD_FS_SCAN:
+                    self._rx.extend(hdr)
+                    self._rx.extend(raw_exp[:blk_sz] + b"\x00")
+                elif payload == bytes([ACK]):
+                    self._acks += 1
+                    self._rx.extend(raw_exp[blk_sz:] + b"\x00")
+                return len(payload)
+
+            def read(self, size: int, exact: bool = False) -> bytes:
+                out = bytes(self._rx[:size])
+                del self._rx[:size]
+                return out
+
+        sc = EpsonScanner(_MultiBlockTransport())
+        sc.open()
+        raw = sc._run_esci2_pass(
+            x_px=0, y_px=0, w_px=w_px, h_px=h_px, dpi=300,
+            color_mode="rgb", film_type="color_negative",
+            cancel_event=None, progress_cb=None, label="mock-prealloc",
+        )
+        self.assertIsInstance(raw, bytearray)
+        got = unpack_epson_16bit_rgb(raw, w_px, h_px)
+        self.assertTrue(np.shares_memory(got, raw))
+        np.testing.assert_array_equal(got, expected)
+
+    def test_plan_vertical_strip_groups_layouts_and_guards(self) -> None:
+        from epson_studio.frame_geometry import plan_vertical_strip_groups
+
+        # 1. 120 6x4.5 4 cuts (1 column) @ 2400 DPI -> 2 strips of 2 (each <= 350 MiB)
+        f120 = [(57.0, 49.0 + i * 47.0, 59.0, 45.0) for i in range(4)]
+        g120 = plan_vertical_strip_groups(f120, 2400, 149.0, 246.0)
+        self.assertEqual([g.frame_positions for g in g120], [[0, 1], [2, 3]])
+
+        # 1b. 120 6x7 2 cuts @ 2400 DPI (~456 MiB combined) -> 2 individual passes (<= 350 MiB each)
+        f67 = [(58.9, 50.6, 58.2, 72.8), (58.6, 126.5, 58.2, 72.8)]
+        g67 = plan_vertical_strip_groups(f67, 2400, 149.0, 246.0)
+        self.assertEqual([g.frame_positions for g in g67], [[0], [1]])
+
+        # 2. 135 24 cuts (4 columns x 6 cuts, passed in row-major order!) @ 2400 DPI -> 4 strips of 6
+        f135_rowmajor = [
+            (10.0 + col * 30.0, 10.0 + row * 38.0, 24.0, 36.0)
+            for row in range(6)
+            for col in range(4)
+        ]
+        g135_2400 = plan_vertical_strip_groups(f135_rowmajor, 2400, 149.0, 246.0)
+        self.assertEqual(len(g135_2400), 4)
+        self.assertTrue(all(len(g.frame_positions) == 6 for g in g135_2400))
+
+        # 3. 135 24 cuts @ 4800 DPI -> split within 350 MiB budget per strip, covering all 24 frames
+        from epson_studio.frame_geometry import DEFAULT_STRIP_ONESHOT_BUDGET_BYTES, estimate_rgb_frame_bytes
+
+        g135_4800 = plan_vertical_strip_groups(f135_rowmajor, 4800, 149.0, 246.0)
+        covered = sorted(i for g in g135_4800 for i in g.frame_positions)
+        self.assertEqual(covered, list(range(24)))
+        self.assertGreater(len(g135_4800), 4)
+        self.assertTrue(
+            all(
+                estimate_rgb_frame_bytes(g.union_window_mm[2], g.union_window_mm[3], 4800)
+                <= DEFAULT_STRIP_ONESHOT_BUDGET_BYTES
+                for g in g135_4800
+            )
+        )
+
+        # 4. Sparse frames (Cut 1 at y=10 + Cut 6 at y=202) -> fill ratio < 0.60 -> NOT merged
+        sparse = [(20.0, 10.0, 24.0, 36.0), (20.0, 202.0, 24.0, 36.0)]
+        g_sparse = plan_vertical_strip_groups(sparse, 2400, 149.0, 246.0)
+        self.assertEqual([g.frame_positions for g in g_sparse], [[0], [1]])
+
+    def test_vertical_strip_oneshot_worker_crop_rotation_and_multistrip_ir(self) -> None:
+        from epson_studio.gui.workers import FlatbedScanWorker
+
+        calls: list[tuple[str, float, float, float, float]] = []
+        last_strip_rgb: list[np.ndarray] = []
+
+        class _StripSpySim(SimulatedEpsonScanner):
+            def scan_window(self, x_mm, y_mm, w_mm, h_mm, dpi=300, include_ir=True, **kw):
+                tag = "rgb_ir" if include_ir else "rgb"
+                calls.append((tag, float(x_mm), float(y_mm), float(w_mm), float(h_mm)))
+                res = super().scan_window(x_mm, y_mm, w_mm, h_mm, dpi=dpi, include_ir=include_ir, **kw)
+                last_strip_rgb.append(res.rgb)
+                return res
+
+            def scan_window_ir_only(self, x_mm, y_mm, w_mm, h_mm, dpi=300, target_shape=None, **kw):
+                calls.append(("ir", float(x_mm), float(y_mm), float(w_mm), float(h_mm)))
+                return super().scan_window_ir_only(
+                    x_mm, y_mm, w_mm, h_mm, dpi=dpi, target_shape=target_shape, **kw
+                )
+
+        # Case 1: 4 cuts in 1 column (with 1 rotated frame at 12 deg) -> 1 single RGB+IR strip pass!
+        frames_1col = [
+            FrameBox(1, 50.0, 20.0, 30.0, 24.0, True, 0.0),
+            FrameBox(2, 50.0, 46.0, 30.0, 24.0, True, 12.0),
+            FrameBox(3, 50.0, 74.0, 30.0, 24.0, True, 0.0),
+            FrameBox(4, 50.0, 100.0, 30.0, 24.0, True, 0.0),
+        ]
+        emitted: list[tuple[int, ScanResult]] = []
+        w1 = FlatbedScanWorker(
+            _StripSpySim(),
+            "scan_frames",
+            frames=frames_1col,
+            scan_cfg={"dpi": 300, "include_ir": True},
+            inter_frame_delay_s=0.0,
+        )
+        w1.frameScanned.connect(lambda fidx, res: emitted.append((fidx, res)))
+        w1.start()
+        w1.wait(5000)
+        QCoreApplication.processEvents()
+
+        self.assertEqual([c[0] for c in calls], ["rgb_ir"])
+        self.assertEqual([f for f, _ in emitted], [1, 2, 3, 4])
+        parent_rgb = last_strip_rgb[0]
+        for fidx, res in emitted:
+            self.assertFalse(np.shares_memory(res.rgb, parent_rgb))
+            self.assertIsNotNone(res.ir)
+            assert res.ir is not None
+            self.assertEqual(res.ir.shape[:2], res.rgb.shape[:2])
+        # Frame 2 (rotated 12 deg) straightened to exact upright size
+        rot_res = emitted[1][1]
+        self.assertEqual(rot_res.rgb.shape[:2], (mm_to_epson_px(24.0, 300), mm_to_epson_px(30.0, 300)))
+        self.assertAlmostEqual(float(rot_res.stitch_info["pre_rotated_deg"]), 12.0, places=2)
+
+        # Case 2: 2 columns x 2 cuts = 4 frames -> 2 strips executed in 2-phase IR order (4 passes instead of 8!)
+        calls.clear()
+        emitted.clear()
+        frames_2col = [
+            FrameBox(1, 20.0, 20.0, 24.0, 36.0, True, 0.0),
+            FrameBox(2, 20.0, 58.0, 24.0, 36.0, True, 0.0),
+            FrameBox(3, 80.0, 20.0, 24.0, 36.0, True, 0.0),
+            FrameBox(4, 80.0, 58.0, 24.0, 36.0, True, 0.0),
+        ]
+        w2 = FlatbedScanWorker(
+            _StripSpySim(),
+            "scan_frames",
+            frames=frames_2col,
+            scan_cfg={"dpi": 300, "include_ir": True},
+            inter_frame_delay_s=0.0,
+        )
+        w2.frameScanned.connect(lambda fidx, res: emitted.append((fidx, res)))
+        w2.start()
+        w2.wait(5000)
+        QCoreApplication.processEvents()
+
+        self.assertEqual([c[0] for c in calls], ["rgb", "rgb", "ir", "ir"])
+        self.assertEqual([f for f, _ in emitted], [1, 2, 3, 4])
+
+    def test_safe_inner_crop_excludes_bright_glass_dark_holder_and_rotated_corners(self) -> None:
+        from epson_studio.frame_geometry import compute_rotated_aabb_mm, extract_rotated_scan_result
+        from epson_studio.models import ScanResult
+
+        # Clean 16-bit C-41 film interior
+        ih, iw = 240, 300
+        gy = np.linspace(0.28, 0.92, ih, dtype=np.float32)[:, None]
+        gx = np.linspace(0.86, 0.42, iw, dtype=np.float32)[None, :]
+        tone = np.clip(gy * 0.72 + gx * 0.28, 0.22, 0.96)
+        base_c41 = np.array([0.66, 0.40, 0.29], dtype=np.float32)
+        clean_rgb = np.clip(tone[..., None] * base_c41[None, None, :] * 65535.0, 0, 65535).astype(np.uint16)
+
+        diag_clean: dict = {}
+        dev_clean = develop_film_frame(
+            clean_rgb,
+            RenderParams(film_type="color_negative", ir_dust_removal=False),
+            output_16bit=False,
+            ir_diag=diag_clean,
+        )
+        med_clean = float(np.median(dev_clean[48:192, 60:240]))
+
+        # Variant (a): 8% bright saturated white glass leak + dark holder plastic border (lum ~ 0.018)
+        pad_y, pad_x = 24, 30  # ~8% of padded dims
+        bh, bw = ih + 2 * pad_y, iw + 2 * pad_x
+        bordered = np.full((bh, bw, 3), 1200, dtype=np.uint16)
+        bordered[: pad_y // 2, :] = 65200
+        bordered[-(pad_y // 2) :, :] = 65200
+        bordered[:, : pad_x // 2] = 65200
+        bordered[:, -(pad_x // 2) :] = 65200
+        bordered[pad_y : pad_y + ih, pad_x : pad_x + iw] = clean_rgb
+
+        diag_b: dict = {}
+        dev_b = develop_film_frame(
+            bordered,
+            RenderParams(film_type="color_negative", ir_dust_removal=False),
+            output_16bit=False,
+            ir_diag=diag_b,
+        )
+        med_b = float(np.median(dev_b[pad_y + 24 : pad_y + ih - 24, pad_x + 30 : pad_x + iw - 30]))
+        self.assertLess(abs(med_b - med_clean), 15.0)
+        self.assertLess(diag_b["applied_base_rgb_norm"][0], 0.75)
+        self.assertLess(diag_b["applied_base_rgb_norm"][2], 0.40)
+        self.assertGreaterEqual(diag_b["border_margin"], 0.08)
+        self.assertEqual(diag_b["exposure_cal_mode"], "per_frame_recalculated")
+        self.assertIsNotNone(diag_b["stats_valid_film_ratio"])
+        self.assertGreater(diag_b["stats_valid_film_ratio"], 0.5)
+
+        # Variant (b): Same bordered frame WITH near-saturated IR channel (glass=65535, holder=200)
+        ir_b = np.full((bh, bw), 65200, dtype=np.uint16)
+        ir_b[:pad_y, :] = 200
+        ir_b[-pad_y:, :] = 200
+        ir_b[:, :pad_x] = 200
+        ir_b[:, -pad_x:] = 200
+        ir_b[: pad_y // 2, :] = 65535  # bare glass saturates V700 IR!
+        diag_ir: dict = {}
+        dev_ir = develop_film_frame(
+            bordered,
+            RenderParams(film_type="color_negative", ir_dust_removal=True),
+            raw_ir=ir_b,
+            dpi=600,
+            output_16bit=False,
+            ir_diag=diag_ir,
+        )
+        med_ir = float(np.median(dev_ir[pad_y + 24 : pad_y + ih - 24, pad_x + 30 : pad_x + iw - 30]))
+        self.assertLess(abs(med_ir - med_clean), 15.0)
+        self.assertLess(diag_ir["applied_base_rgb_norm"][2], 0.40)
+        self.assertGreaterEqual(diag_ir["border_margin"], 0.08)
+
+        # Variant (c): Rotated frame extracted via extract_rotated_scan_result with black corners & bright glass
+        dpi = 300
+        px_per_mm = dpi / 25.4
+        bed_w_mm, bed_h_mm = 120.0, 120.0
+        bed_w_px, bed_h_px = mm_to_epson_px(bed_w_mm, dpi), mm_to_epson_px(bed_h_mm, dpi)
+        bed = np.full((bed_h_px, bed_w_px, 3), 65000, dtype=np.uint16)
+        box = FrameBox(1, 35.0, 35.0, 30.0, 24.0, True, rotation_deg=12.0)
+        cx_p = (box.x_mm + box.w_mm * 0.5) * px_per_mm
+        cy_p = (box.y_mm + box.h_mm * 0.5) * px_per_mm
+        fw_p = mm_to_epson_px(box.w_mm * 0.88, dpi)
+        fh_p = mm_to_epson_px(box.h_mm * 0.88, dpi)
+        film_rot = cv2.resize(clean_rgb, (fw_p, fh_p), interpolation=cv2.INTER_LINEAR)
+        rad = np.deg2rad(box.rotation_deg)
+        mat = cv2.getRotationMatrix2D((fw_p * 0.5, fh_p * 0.5), -box.rotation_deg, 1.0)
+        mat[0, 2] += cx_p - fw_p * 0.5
+        mat[1, 2] += cy_p - fh_p * 0.5
+        warped_film = cv2.warpAffine(film_rot.astype(np.float32), mat, (bed_w_px, bed_h_px), borderValue=0)
+        warped_mask = cv2.warpAffine(np.ones((fh_p, fw_p), dtype=np.uint8), mat, (bed_w_px, bed_h_px), borderValue=0)
+        bed[warped_mask > 0] = np.clip(np.rint(warped_film[warped_mask > 0]), 0, 65535).astype(np.uint16)
+        ax, ay, aw, ah = compute_rotated_aabb_mm(box, bed_w_mm, bed_h_mm, dpi)
+        x0_p, y0_p = mm_to_epson_px(ax, dpi), mm_to_epson_px(ay, dpi)
+        w_p = min(bed_w_px - x0_p, mm_to_epson_px(aw, dpi))
+        h_p = min(bed_h_px - y0_p, mm_to_epson_px(ah, dpi))
+        raw_res = ScanResult(
+            rgb=bed[y0_p : y0_p + h_p, x0_p : x0_p + w_p].copy(),
+            ir=None,
+            dpi=dpi,
+            bit_depth=16,
+            width_px=w_p,
+            height_px=h_p,
+            x_mm=ax,
+            y_mm=ay,
+            w_mm=w_p / px_per_mm,
+            h_mm=h_p / px_per_mm,
+        )
+        upright = extract_rotated_scan_result(raw_res, box)
+        diag_rot: dict = {}
+        dev_rot = develop_film_frame(
+            upright.rgb,
+            RenderParams(film_type="color_negative", ir_dust_removal=False),
+            output_16bit=False,
+            ir_diag=diag_rot,
+        )
+        rh, rw = dev_rot.shape[:2]
+        med_rot = float(np.median(dev_rot[rh // 4 : (3 * rh) // 4, rw // 4 : (3 * rw) // 4]))
+        self.assertLess(abs(med_rot - med_clean), 18.0)
+        self.assertLess(diag_rot["applied_base_rgb_norm"][2], 0.40)
+
+    def test_color_lock_ir_consistency_and_tab1_export_parity(self) -> None:
+        from epson_studio.models import ScanResult
+        from epson_studio.processing import extract_strip_calibration
+
+        # Build two synthetic C-41 frames where frame B has lower blue base (like F38 B=0.273 vs lock B=0.341)
+        h, w = 220, 280
+        gy = np.linspace(0.25, 0.90, h, dtype=np.float32)[:, None]
+        gx = np.linspace(0.85, 0.45, w, dtype=np.float32)[None, :]
+        tone = np.clip(gy * 0.70 + gx * 0.30, 0.20, 0.95)
+        frame_a = np.clip(tone[..., None] * np.array([0.69, 0.44, 0.34], dtype=np.float32) * 65535.0, 0, 65535).astype(np.uint16)
+        frame_b = np.clip(tone[..., None] * np.array([0.68, 0.42, 0.27], dtype=np.float32) * 65535.0, 0, 65535).astype(np.uint16)
+        ir_b = np.full((h, w), 65200, dtype=np.uint16)
+
+        cal = extract_strip_calibration([frame_a, frame_b], film_type="color_negative")
+        self.assertIn("border_margin", cal)
+        self.assertIn("valid_film_ratio", cal)
+        frame_b_base_b = float(np.percentile(frame_b[22:-22, 28:-28, 2].astype(np.float32) / 65535.0, 99.6))
+        self.assertGreater(cal["base_rgb_norm"][2], frame_b_base_b + 0.03)
+
+        p_lock_ir = RenderParams(film_type="color_negative", ir_dust_removal=True, locked_calibration=cal)
+        p_lock_no_ir = RenderParams(film_type="color_negative", ir_dust_removal=False, locked_calibration=cal)
+        diag_ir: dict = {}
+        diag_no_ir: dict = {}
+        out_ir = develop_film_frame(frame_b, p_lock_ir, raw_ir=ir_b, dpi=600, output_16bit=False, ir_diag=diag_ir)
+        out_no_ir = develop_film_frame(frame_b, p_lock_no_ir, raw_ir=None, output_16bit=False, ir_diag=diag_no_ir)
+
+        # Clean pixels MUST match identically with zero blue shadow-floor lift!
+        diff = np.abs(out_ir.astype(np.int16) - out_no_ir.astype(np.int16))
+        self.assertLessEqual(float(np.median(diff)), 1.0)
+        self.assertEqual(diag_ir["exposure_cal_mode"], "locked_reused")
+        self.assertEqual(diag_no_ir["exposure_cal_mode"], "locked_reused")
+        self.assertEqual(diag_ir["applied_base_rgb_norm"], diag_no_ir["applied_base_rgb_norm"])
+        self.assertEqual(diag_ir["applied_d_low"], diag_no_ir["applied_d_low"])
+        self.assertEqual(diag_ir["applied_d_high"], diag_no_ir["applied_d_high"])
+
+        # Tab 1 render_graded_overview MUST match develop_film_frame when raw_overview_rgb is passed
+        ov_raw = np.full((300, 620, 3), 1200, dtype=np.uint16)
+        ov_raw[40 : 40 + h, 20 : 20 + w] = frame_a
+        ov_raw[40 : 40 + h, 320 : 320 + w] = frame_b
+        box_a = FrameBox(1, 20.0, 40.0, float(w), float(h), True, 0.0)
+        box_b = FrameBox(2, 320.0, 40.0, float(w), float(h), True, 0.0)
+        base_u8 = np.zeros((300, 620, 3), dtype=np.uint8)
+        graded, _ = render_graded_overview(
+            base_u8,
+            ov_raw,
+            [box_a, box_b],
+            {1: RenderParams(film_type="color_negative"), 2: RenderParams(film_type="color_negative")},
+            bed_w_mm=620.0,
+            bed_h_mm=300.0,
+            film_type="color_negative",
+            locked_cal=cal,
+        )
+        tab1_b = graded[40 : 40 + h, 320 : 320 + w]
+        self.assertLessEqual(float(np.median(np.abs(tab1_b.astype(np.int16) - out_no_ir.astype(np.int16)))), 1.0)
+
+        # Rotated box in Tab 1 overview must also render cleanly with raw_overview_rgb
+        box_rot = FrameBox(3, 320.0, 40.0, float(w), float(h), True, 8.0)
+        graded_rot, anns_rot = render_graded_overview(
+            base_u8,
+            ov_raw,
+            [box_rot],
+            {3: RenderParams(film_type="color_negative")},
+            bed_w_mm=620.0,
+            bed_h_mm=300.0,
+            film_type="color_negative",
+            locked_cal=cal,
+        )
+        self.assertIn("∠+8.0°", anns_rot[3])
+        self.assertGreater(float(graded_rot[100:200, 400:500].mean()), 20.0)
+
+        # MainWindow lifecycle: new overview refreshes lock; source switch clears stale lock
+        with tempfile.TemporaryDirectory() as tmpdir:
+            s = QSettings(os.path.join(tmpdir, "epson_lock.ini"), QSettings.IniFormat)
+            win = EpsonMainWindow(initial_simulation=True, auto_connect=False, settings=s)
+            try:
+                ov1 = win.sim_scanner.scan_overview(dpi=150, option_unit="tpu")
+                win._on_overview_ready(ov1)
+                win._on_color_lock_toggled(True)
+                self.assertIsNotNone(win._locked_calibration)
+                old_cal = dict(win._locked_calibration)
+
+                # Simulate new overview with different exposure scale -> lock refreshes automatically
+                ov2 = ScanResult(
+                    np.clip(ov1.rgb.astype(np.float32) * 0.72, 0, 65535).astype(np.uint16),
+                    None,
+                    ov1.dpi,
+                    16,
+                    ov1.width_px,
+                    ov1.height_px,
+                    0.0,
+                    0.0,
+                    ov1.w_mm,
+                    ov1.h_mm,
+                    option_unit="tpu",
+                )
+                win._on_overview_ready(ov2)
+                self.assertIsNotNone(win._locked_calibration)
+                self.assertNotEqual(win._locked_calibration["base_rgb_norm"], old_cal["base_rgb_norm"])
+
+                # Switching source from tpu to tpu2 clears stale lock
+                win._combo_source.setCurrentIndex(win._combo_source.findData("tpu2"))
+                self.assertIsNone(win._locked_calibration)
+            finally:
+                win.close()
+                QCoreApplication.processEvents()
+
+    def test_develop_overview_preview_suppresses_holder_notch_and_glass_penumbra(self) -> None:
+        h, w = 240, 320
+        raw = np.full((h, w, 3), 63500, dtype=np.uint16)  # bare glass (lum ~ 0.97)
+        raw[:160, :] = (600, 600, 600)  # black plastic holder
+        cv2.circle(raw, (220, 160), 22, (63500, 63500, 63500), -1)  # circular finger notch exposing glass
+        raw = cv2.GaussianBlur(raw, (11, 11), 2.5)  # optical flare / penumbra transition band
+        # Paint C-41 film frame inside holder with lighter base and denser subject
+        raw[20:130, 30:140] = (40000, 24000, 16000)
+        raw[40:110, 50:120] = (18000, 12000, 8000)
+
+        prev = develop_overview_preview(raw, film_type="color_negative")
+        self.assertEqual(prev.dtype, np.uint8)
+        # Entire blurred holder-glass boundary & circular notch band must stay dark neutral (no orange/white glare)
+        self.assertLess(int(prev[140:195, :].max()), 80)
+        # C-41 film interior retains positive contrast
+        self.assertGreater(int(prev[45:105, 55:115].mean()), int(prev[25:35, 35:135].mean()) + 20)
+
+    def test_multi_frame_color_lock_preserves_average_brightness_with_outlier_frame(self) -> None:
+        from epson_studio.processing import extract_strip_calibration
+
+        h, w = 160, 200
+        gy = np.linspace(0.0, 1.0, h, dtype=np.float32)[:, None]
+        gx = np.linspace(0.0, 1.0, w, dtype=np.float32)[None, :]
+        grad = 0.7 * gy + 0.3 * gx
+        base_c41 = np.array([0.68, 0.43, 0.34], dtype=np.float32)
+
+        def _make_frame(d_lo: float, d_hi: float, base: np.ndarray = base_c41) -> np.ndarray:
+            d = d_lo + (d_hi - d_lo) * grad
+            rgb = np.clip(base[None, None, :] * (10.0 ** (-d[..., None])), 0.0, 1.0)
+            return np.clip(rgb * 65535.0, 0, 65535).astype(np.uint16)
+
+        # 3 normal frames + 1 high-contrast outlier (~2x wider density span)
+        frames = [
+            _make_frame(0.02, 0.36, np.array([0.66, 0.40, 0.29], dtype=np.float32)),
+            _make_frame(0.01, 0.72, np.array([0.68, 0.42, 0.27], dtype=np.float32)),  # outlier
+            _make_frame(0.01, 0.28, np.array([0.70, 0.45, 0.37], dtype=np.float32)),
+            _make_frame(0.01, 0.42, np.array([0.69, 0.44, 0.31], dtype=np.float32)),
+        ]
+        cal = extract_strip_calibration(frames, film_type="color_negative", border_margin_frac=0.0)
+
+        unlock_lums = []
+        lock_lums = []
+        for fr in frames:
+            u = develop_film_frame(fr, RenderParams(film_type="color_negative", ir_dust_removal=False), output_16bit=False)
+            l = develop_film_frame(
+                fr,
+                RenderParams(film_type="color_negative", ir_dust_removal=False, locked_calibration=cal),
+                output_16bit=False,
+            )
+            unlock_lums.append(float(np.median(u[24:-24, 30:-30].reshape(-1, 3), axis=0).mean()))
+            lock_lums.append(float(np.median(l[24:-24, 30:-30].reshape(-1, 3), axis=0).mean()))
+
+        avg_unlock = float(np.mean(unlock_lums))
+        avg_lock = float(np.mean(lock_lums))
+        self.assertLess(abs(avg_lock - avg_unlock), 18.0)
+
+    def test_libusb_aligned_buffered_read_prevents_overflow_and_flushes_status146_trailing_ack(self) -> None:
+        from epson_studio.transport import EpsonLibUsbTransport
+
+        w_px, h_px = 4, 2
+        expected_rgb = np.arange(h_px * w_px * 3, dtype="<u2").reshape((h_px, w_px, 3))
+        row_bytes = w_px * 3 * 2  # 24 bytes/row -> total 48B + 1B err = 49B (not multiple of 512)
+        hdr_146_plus_ack = bytes.fromhex("029200000000000000000000000006")  # 15B real macOS GT-X900 reply
+        hdr_ok = struct.pack("<BBIII", STX, 0x12, row_bytes * h_px, 1, 0)
+        block_ok = expected_rgb.tobytes() + b"\x00"
+        fsf_warm = bytes.fromhex("0300c000000000000080000000000000")
+        fsf_ready = bytes.fromhex("0100c000000000000080000000000000")
+
+        class _OverflowErr(OSError):
+            errno = 84
+
+        class _StrictEpIn:
+            wMaxPacketSize = 512
+            bEndpointAddress = 0x81
+
+            def __init__(self) -> None:
+                self.packets: list[bytes] = []
+                self.read_sizes: list[int] = []
+
+            def read(self, size: int, timeout: int = 1000) -> bytes:
+                self.read_sizes.append(int(size))
+                if size % 512 != 0:
+                    raise _OverflowErr("[Errno 84] Overflow (unaligned request)")
+                if not self.packets:
+                    return b""
+                pkt = self.packets.pop(0)
+                if size < len(pkt):
+                    raise _OverflowErr("[Errno 84] Overflow (buffer smaller than packet)")
+                return pkt
+
+        class _MockEpOut:
+            bEndpointAddress = 0x02
+
+            def __init__(self, ep_in: _StrictEpIn) -> None:
+                self.ep_in = ep_in
+                self.fsg_calls = 0
+                self.fsf_calls = 0
+
+            def write(self, data: bytes, timeout: int = 1000) -> int:
+                payload = bytes(data)
+                if payload == CMD_FS_SET_PARAMS or len(payload) == 64:
+                    self.ep_in.packets.append(bytes([ACK]))
+                elif payload == CMD_FS_SCAN:
+                    self.fsg_calls += 1
+                    if self.fsg_calls == 1:
+                        self.ep_in.packets.append(hdr_146_plus_ack)
+                    else:
+                        self.ep_in.packets.append(hdr_ok)
+                        self.ep_in.packets.append(block_ok)
+                elif payload == CMD_FS_STATUS:
+                    self.fsf_calls += 1
+                    self.ep_in.packets.append(fsf_warm if self.fsf_calls == 1 else fsf_ready)
+                return len(payload)
+
+        class _MockDev:
+            def clear_halt(self, addr: int) -> None:
+                return
+
+            def reset(self) -> None:
+                return
+
+        tr = EpsonLibUsbTransport(device_path="libusb:0:9")
+        tr._dev = _MockDev()
+        tr._ep_in = _StrictEpIn()
+        tr._ep_out = _MockEpOut(tr._ep_in)
+        tr._max_packet_size = 512
+        tr.summary = EpsonDeviceSummary(
+            device_path="libusb:0:9",
+            model_name="GT-X900",
+            product_code="V700",
+            max_packet_size=512,
+        )
+
+        sc = EpsonScanner(tr)
+        delays: list[float] = []
+        sc._settle_delay = lambda secs, cancel_event=None: delays.append(float(secs))  # type: ignore[method-assign]
+        orig_wait = sc.wait_until_warm
+        wait_init_flags: list[bool] = []
+
+        def _spy_wait(**kw):
+            wait_init_flags.append(bool(kw.get("initial_delay", False)))
+            return orig_wait(poll_interval_s=0.001, **kw)
+
+        sc.wait_until_warm = _spy_wait  # type: ignore[method-assign]
+
+        raw = sc._run_esci2_pass(
+            x_px=0, y_px=0, w_px=w_px, h_px=h_px, dpi=150,
+            color_mode="rgb", film_type="color_negative",
+            cancel_event=None, progress_cb=None, label="mock-libusb-150",
+        )
+        np.testing.assert_array_equal(unpack_epson_16bit_rgb(raw, w_px, h_px), expected_rgb)
+        self.assertTrue(tr._ep_in.read_sizes)
+        self.assertTrue(all(sz % 512 == 0 for sz in tr._ep_in.read_sizes))
+        self.assertEqual(tr._ep_out.fsg_calls, 2)
+        self.assertEqual(tr._ep_out.fsf_calls, 2)
+        self.assertEqual(wait_init_flags, [True])
+
+    def test_libusb_timeout_overflow_recovery_clear_halt_and_device_reset(self) -> None:
+        from epson_studio.transport import EpsonLibUsbTransport
+
+        real_v700_fs_i = bytes.fromhex(
+            "42380000c01200001900000000320000609f0000609f000060db000000000000"
+            "00000000a06e0000e0b50000870047542d58393030202020202020202020312e"
+            "303610100096000080bb000000000000"
+        )
+        fsf_ready = bytes.fromhex("0100c000000000000080000000000000")
+
+        class _TimeoutErr(OSError):
+            errno = 60
+
+        class _OverflowErr(OSError):
+            errno = 84
+
+        class _PipeErr(OSError):
+            errno = 32
+
+        # 1. Errno 60 keeps handle open, is_timeout=True, is_disconnected=False -> _drain_short_reply breaks & FS F succeeds
+        class _TimeoutEpIn:
+            wMaxPacketSize = 512
+            bEndpointAddress = 0x81
+
+            def __init__(self) -> None:
+                self.packets: list[bytes] = []
+
+            def read(self, size: int, timeout: int = 1000) -> bytes:
+                if not self.packets:
+                    raise _TimeoutErr("[Errno 60] Operation timed out")
+                return self.packets.pop(0)
+
+        class _SimpleEpOut:
+            bEndpointAddress = 0x02
+
+            def __init__(self, ep_in: _TimeoutEpIn) -> None:
+                self.ep_in = ep_in
+
+            def write(self, data: bytes, timeout: int = 1000) -> int:
+                if bytes(data) == CMD_FS_STATUS:
+                    self.ep_in.packets.append(fsf_ready)
+                return len(data)
+
+        class _SpyDev:
+            def __init__(self) -> None:
+                self.clear_halt_addrs: list[int] = []
+                self.reset_calls = 0
+
+            def clear_halt(self, addr: int) -> None:
+                self.clear_halt_addrs.append(int(addr))
+
+            def reset(self) -> None:
+                self.reset_calls += 1
+
+        tr1 = EpsonLibUsbTransport(device_path="libusb:0:9")
+        tr1._dev = _SpyDev()
+        tr1._ep_in = _TimeoutEpIn()
+        tr1._ep_out = _SimpleEpOut(tr1._ep_in)
+        tr1.summary = EpsonDeviceSummary(device_path="libusb:0:9", model_name="GT-X900", product_code="V700")
+        with self.assertRaises(EpsonTransportError) as ctx_tmo:
+            tr1.read(14, exact=False)
+        self.assertTrue(ctx_tmo.exception.is_timeout)
+        self.assertFalse(ctx_tmo.exception.is_disconnected)
+        self.assertEqual(ctx_tmo.exception.errno, 60)
+        self.assertTrue(tr1.is_open)
+
+        sc1 = EpsonScanner(tr1)
+        sc1._settle_delay = lambda secs, cancel_event=None: None  # type: ignore[method-assign]
+        self.assertTrue(sc1.recover_stuck_session())
+        self.assertTrue(tr1.is_open)
+
+        # 2. Errno 84 Overflow & Errno 32 Pipe classify as is_aborted=True; overflow clears halt
+        with self.assertRaises(EpsonTransportError) as ctx_ovf:
+            tr1._raise_libusb_error("읽기", _OverflowErr("[Errno 84] Overflow"))
+        self.assertTrue(ctx_ovf.exception.is_aborted)
+        self.assertEqual(ctx_ovf.exception.errno, 84)
+        self.assertIn(0x81, tr1._dev.clear_halt_addrs)
+
+        with self.assertRaises(EpsonTransportError) as ctx_pipe:
+            tr1._raise_libusb_error("읽기", _PipeErr("[Errno 32] Pipe error"))
+        self.assertTrue(ctx_pipe.exception.is_aborted)
+        self.assertEqual(ctx_pipe.exception.errno, 32)
+
+        # 3. Full recovery: clear_halt + soft reopen fail -> Stage 3b dev.reset() recovers FS I cleanly
+        class _ResetNeededLibUsb(EpsonLibUsbTransport):
+            def __init__(self) -> None:
+                super().__init__(device_path="libusb:0:9")
+                self.did_reset = False
+                self.clear_halt_calls = 0
+                self.reset_device_calls = 0
+                self._rx = bytearray()
+                self.summary = EpsonDeviceSummary(device_path="libusb:0:9", model_name="GT-X900", product_code="V700")
+                self._opened = True
+
+            @property
+            def is_open(self) -> bool:
+                return self._opened
+
+            def open(self) -> EpsonDeviceSummary:
+                self._opened = True
+                self.summary = EpsonDeviceSummary(device_path="libusb:0:9", model_name="GT-X900", product_code="V700")
+                return self.summary
+
+            def close(self) -> None:
+                self._opened = False
+                self._rx.clear()
+
+            def reset_pipe(self) -> bool:
+                self.clear_halt_calls += 1
+                return True
+
+            def reset_device(self) -> bool:
+                self.reset_device_calls += 1
+                self.did_reset = True
+                self.close()
+                return True
+
+            def write(self, data: bytes) -> int:
+                if not self.did_reset:
+                    raise EpsonTransportError("Epson libusb 쓰기 실패: [Errno 60] Operation timed out", errno=60, timeout=True)
+                if bytes(data) == CMD_FS_IDENTITY:
+                    self._rx.extend(real_v700_fs_i)
+                elif bytes(data) == CMD_FS_STATUS:
+                    self._rx.extend(fsf_ready)
+                return len(data)
+
+            def read(self, size: int, exact: bool = False) -> bytes:
+                if not self.did_reset:
+                    raise EpsonTransportError("Epson libusb 읽기 실패: [Errno 60] Operation timed out", errno=60, timeout=True)
+                out = bytes(self._rx[:size])
+                del self._rx[:size]
+                return out
+
+        tr2 = _ResetNeededLibUsb()
+        sc2 = EpsonScanner(tr2)
+        sc2.REOPEN_RECOVERY_DELAY_S = 0.001
+        sc2._settle_delay = lambda secs, cancel_event=None: None  # type: ignore[method-assign]
+        ident = sc2.query_identity()
+        self.assertEqual(ident.model_name, "GT-X900")
+        self.assertGreaterEqual(tr2.clear_halt_calls, 1)
+        self.assertEqual(tr2.reset_device_calls, 1)
+
+
+class TestPresetsAndFrameAutoFit(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.app = _ensure_qapp()
+
+    @staticmethod
+    def _make_overview_150dpi(bed_w_mm: float = 149.0, bed_h_mm: float = 246.0) -> tuple[np.ndarray, float, float]:
+        dpi = 150.0
+        w_px = int(round(bed_w_mm * dpi / 25.4))
+        h_px = int(round(bed_h_mm * dpi / 25.4))
+        img = np.zeros((h_px, w_px, 3), dtype=np.uint16)
+        return img, bed_w_mm, bed_h_mm
+
+    def test_120_holder_presets_added_and_existing_presets_unchanged(self) -> None:
+        from epson_studio.gui.scan_controls_panel import FlatbedActionBarWidget
+
+        # Existing 5 presets must remain unchanged.
+        p35 = build_epson_holder_preset("v700_35mm_12")
+        self.assertEqual(len(p35), 12)
+        self.assertEqual((p35[0].x_mm, p35[0].y_mm, p35[0].w_mm, p35[0].h_mm), (24.0, 10.0, 24.0, 36.0))
+        self.assertEqual((p35[1].x_mm, p35[1].y_mm), (24.0, 48.5))
+        self.assertEqual((p35[6].x_mm, p35[6].y_mm), (84.0, 10.0))
+
+        p66 = build_epson_holder_preset("v700_120_6x6")
+        self.assertEqual(len(p66), 3)
+        self.assertEqual((p66[0].x_mm, p66[0].y_mm, p66[0].w_mm, p66[0].h_mm), (46.0, 42.0, 56.0, 56.0))
+        self.assertEqual((p66[2].x_mm, p66[2].y_mm), (46.0, 166.0))
+
+        p67 = build_epson_holder_preset("v700_120_6x7")
+        self.assertEqual(len(p67), 3)
+        self.assertEqual((p67[0].x_mm, p67[0].y_mm, p67[0].w_mm, p67[0].h_mm), (46.0, 12.0, 56.0, 70.0))
+        self.assertEqual((p67[2].x_mm, p67[2].y_mm), (46.0, 168.0))
+
+        p45 = build_epson_holder_preset("v700_4x5_2")
+        self.assertEqual(len(p45), 2)
+        self.assertEqual((p45[0].x_mm, p45[0].y_mm, p45[0].w_mm, p45[0].h_mm), (24.0, 5.0, 100.0, 118.0))
+        self.assertEqual((p45[1].x_mm, p45[1].y_mm), (24.0, 125.0))
+
+        psl = build_epson_holder_preset("v700_slide_12")
+        self.assertEqual(len(psl), 12)
+        self.assertEqual((psl[0].x_mm, psl[0].y_mm, psl[0].w_mm, psl[0].h_mm), (14.0, 20.0, 36.0, 24.0))
+
+        # New 120 presets.
+        p645 = build_epson_holder_preset("v700_120_6x45")
+        p645_alias = build_epson_holder_preset("v700_120_645")
+        self.assertEqual(p645, p645_alias)
+        self.assertEqual(len(p645), 4)
+        for i, b in enumerate(p645):
+            self.assertEqual((b.x_mm, b.w_mm, b.h_mm), (46.0, 56.0, 41.5))
+            self.assertGreaterEqual(b.y_mm, 0.0)
+            self.assertLessEqual(b.y_mm + b.h_mm, 246.0)
+            if i > 0:
+                self.assertAlmostEqual(b.y_mm - (p645[i - 1].y_mm + p645[i - 1].h_mm), 3.5, places=2)
+
+        p69 = build_epson_holder_preset("v700_120_6x9")
+        self.assertEqual(len(p69), 2)
+        for i, b in enumerate(p69):
+            self.assertEqual((b.x_mm, b.w_mm, b.h_mm), (46.0, 56.0, 83.0))
+            self.assertLessEqual(b.y_mm + b.h_mm, 246.0)
+        self.assertAlmostEqual(p69[1].y_mm - (p69[0].y_mm + p69[0].h_mm), 4.0, places=2)
+
+        p610 = build_epson_holder_preset("v700_120_6x10")
+        self.assertEqual(len(p610), 2)
+        for i, b in enumerate(p610):
+            self.assertEqual((b.x_mm, b.w_mm, b.h_mm), (46.0, 56.0, 98.0))
+            self.assertLessEqual(b.y_mm + b.h_mm, 246.0)
+        self.assertAlmostEqual(p610[1].y_mm - (p610[0].y_mm + p610[0].h_mm), 4.0, places=2)
+
+        preset_keys = [k for _, k in FlatbedActionBarWidget.PRESETS]
+        self.assertEqual(len(preset_keys), 8)
+        for k in ("v700_120_6x45", "v700_120_6x9", "v700_120_6x10"):
+            self.assertIn(k, preset_keys)
+
+    def test_autofit_c41_120_strip_snaps_holder_and_rebate_without_neighbor_jump(self) -> None:
+        from epson_studio.frame_autofit import auto_fit_frames
+
+        img, bw, bh = self._make_overview_150dpi()
+        h_px, w_px = img.shape[:2]
+        # Bare glass light leak outside plastic holder (X < 38 or X > 110).
+        img[:, : int(round(38.0 / bw * w_px))] = (62000, 62000, 62000)
+        img[:, int(round(110.0 / bw * w_px)) :] = (62000, 62000, 62000)
+        # Black plastic holder spans X in [38, 110].
+        true_boxes = build_epson_holder_preset("v700_120_6x45", bw, bh)
+        # Orange unexposed C-41 strip spans Y in [28, 220], X in [46, 102].
+        sx0 = int(round(46.0 / bw * w_px))
+        sx1 = int(round(102.0 / bw * w_px))
+        sy0 = int(round(28.0 / bh * h_px))
+        sy1 = int(round(220.0 / bh * h_px))
+        img[sy0:sy1, sx0:sx1] = (46000, 26000, 15000)
+
+        rng = np.random.default_rng(42)
+        for b in true_boxes:
+            r0 = int(round(b.y_mm / bh * h_px))
+            r1 = int(round((b.y_mm + b.h_mm) / bh * h_px))
+            fh, fw = r1 - r0, sx1 - sx0
+            yy = np.linspace(0.0, 1.0, fh, dtype=np.float32)[:, None]
+            xx = np.linspace(0.0, 1.0, fw, dtype=np.float32)[None, :]
+            tex = 0.08 * np.sin(2.0 * np.pi * xx * 5.0) * np.cos(2.0 * np.pi * yy * 4.0)
+            noise = rng.normal(0.0, 0.02, size=(fh, fw)).astype(np.float32)
+            tone_r = np.clip(0.32 + 0.14 * yy + tex + noise, 0.08, 0.56)
+            tone_g = np.clip(0.18 + 0.09 * (1.0 - yy) + tex + noise, 0.06, 0.36)
+            tone_b = np.clip(0.11 + 0.06 * xx + tex + noise, 0.04, 0.24)
+            img[r0:r1, sx0:sx1, 0] = np.clip(np.rint(tone_r * 65535.0), 0, 65535).astype(np.uint16)
+            img[r0:r1, sx0:sx1, 1] = np.clip(np.rint(tone_g * 65535.0), 0, 65535).astype(np.uint16)
+            img[r0:r1, sx0:sx1, 2] = np.clip(np.rint(tone_b * 65535.0), 0, 65535).astype(np.uint16)
+
+        shifted = [
+            FrameBox(b.index, b.x_mm + 3.5, b.y_mm - 2.5, b.w_mm + 4.0, b.h_mm + 4.0, True, 0.0)
+            for b in true_boxes
+        ]
+        inset = 0.4
+        fitted, results = auto_fit_frames(img, shifted, bw, bh, film_type="color_negative", inset_mm=inset, option_unit="tpu")
+        for tb, fb, res in zip(true_boxes, fitted, results):
+            self.assertTrue(res.changed, f"F{tb.index} should change, got {res.reason}")
+            self.assertAlmostEqual(fb.x_mm, tb.x_mm + inset, delta=0.8)
+            self.assertAlmostEqual(fb.y_mm, tb.y_mm + inset, delta=0.8)
+            self.assertAlmostEqual(fb.w_mm, tb.w_mm - 2.0 * inset, delta=1.1)
+            self.assertAlmostEqual(fb.h_mm, tb.h_mm - 2.0 * inset, delta=1.1)
+
+    def test_autofit_positive_slide_and_rotated_frame_with_bounds_validation(self) -> None:
+        from epson_studio.frame_autofit import auto_fit_frame_box
+        from epson_studio.frame_geometry import frame_corners_mm, validate_rotated_frame_scan_window
+
+        img, bw, bh = self._make_overview_150dpi()
+        h_px, w_px = img.shape[:2]
+        # 1. Positive slide on dark mount.
+        tx, ty, tw, th = 30.0, 40.0, 36.0, 24.0
+        c0, c1 = int(round(tx / bw * w_px)), int(round((tx + tw) / bw * w_px))
+        r0, r1 = int(round(ty / bh * h_px)), int(round((ty + th) / bh * h_px))
+        yy = np.linspace(0.25, 0.72, r1 - r0, dtype=np.float32)[:, None]
+        xx = np.linspace(0.20, 0.68, c1 - c0, dtype=np.float32)[None, :]
+        img[r0:r1, c0:c1, 0] = (np.clip(yy, 0.2, 0.8) * 65535.0).astype(np.uint16)
+        img[r0:r1, c0:c1, 1] = (np.clip(0.5 * (xx + yy), 0.2, 0.8) * 65535.0).astype(np.uint16)
+        img[r0:r1, c0:c1, 2] = (np.clip(xx, 0.2, 0.8) * 65535.0).astype(np.uint16)
+
+        init_slide = FrameBox(1, tx - 2.0, ty - 1.5, tw + 4.0, th + 3.0, True, 0.0)
+        res_slide = auto_fit_frame_box(img, init_slide, bw, bh, film_type="positive", inset_mm=0.4, option_unit="tpu")
+        self.assertTrue(res_slide.changed)
+        self.assertAlmostEqual(res_slide.box.x_mm, tx + 0.4, delta=0.8)
+        self.assertAlmostEqual(res_slide.box.y_mm, ty + 0.4, delta=0.8)
+        self.assertAlmostEqual(res_slide.box.w_mm, tw - 0.8, delta=1.1)
+        self.assertAlmostEqual(res_slide.box.h_mm, th - 0.8, delta=1.1)
+
+        # 2. Tilted frame (rotation_deg = 8.0°) on tilted synthetic strip.
+        img2, bw, bh = self._make_overview_150dpi()
+        rot_deg = 8.0
+        rcx, rcy, rw, rh = 75.0, 130.0, 56.0, 41.5
+        true_rot_box = FrameBox(2, rcx - rw * 0.5, rcy - rh * 0.5, rw, rh, True, rot_deg)
+        pts_mm = frame_corners_mm(true_rot_box)
+        pts_px = np.array([[px / bw * w_px, py / bh * h_px] for px, py in pts_mm], dtype=np.int32)
+        cv2.fillConvexPoly(img2, pts_px, (32000, 30000, 28000))
+
+        init_rot = FrameBox(2, rcx - (rw + 5.0) * 0.5 + 1.5, rcy - (rh + 4.0) * 0.5 - 1.2, rw + 5.0, rh + 4.0, True, rot_deg)
+        res_rot = auto_fit_frame_box(img2, init_rot, bw, bh, film_type="positive", inset_mm=0.4, option_unit="tpu")
+        self.assertTrue(res_rot.changed)
+        self.assertAlmostEqual(res_rot.box.rotation_deg, rot_deg, places=4)
+        self.assertAlmostEqual(res_rot.box.w_mm, rw - 0.8, delta=1.2)
+        self.assertAlmostEqual(res_rot.box.h_mm, rh - 0.8, delta=1.2)
+        # Must remain valid for hardware scan window validation.
+        win = validate_rotated_frame_scan_window(res_rot.box, bw, bh, 2400, option_unit="tpu")
+        self.assertGreater(win[2], 0.0)
+        self.assertGreater(win[3], 0.0)
+
+    def test_autofit_defensive_clamping_guards(self) -> None:
+        from epson_studio.frame_autofit import auto_fit_frame_box
+
+        img, bw, bh = self._make_overview_150dpi()
+        h_px, w_px = img.shape[:2]
+        orig = FrameBox(1, 46.0, 60.0, 56.0, 41.5, True, 0.0)
+
+        # 1. Uniform blank overview -> unchanged.
+        blank = np.full((h_px, w_px, 3), 24000, dtype=np.uint16)
+        res_blank = auto_fit_frame_box(blank, orig, bw, bh, film_type="positive", inset_mm=0.4)
+        self.assertFalse(res_blank.changed)
+        self.assertEqual(res_blank.box, orig)
+
+        # 2. Tiny bright patch (~40% of original frame size) -> rejected by 50% min-scale guard.
+        tiny = img.copy()
+        cx_px, cy_px = int(round(74.0 / bw * w_px)), int(round(80.75 / bh * h_px))
+        hw_px = int(round((orig.w_mm * 0.20) / bw * w_px))
+        hh_px = int(round((orig.h_mm * 0.20) / bh * h_px))
+        tiny[cy_px - hh_px : cy_px + hh_px, cx_px - hw_px : cx_px + hw_px] = (36000, 34000, 32000)
+        res_tiny = auto_fit_frame_box(tiny, orig, bw, bh, film_type="positive", inset_mm=0.4)
+        self.assertFalse(res_tiny.changed)
+        self.assertEqual(res_tiny.reason, "clamped_rejected")
+        self.assertEqual(res_tiny.box, orig)
+
+        # 3. Huge film sheet (~138% of original frame size, visible inside search pad) -> rejected by 130% max-scale guard.
+        huge = img.copy()
+        hw_huge = orig.w_mm * 0.69
+        hh_huge = orig.h_mm * 0.69
+        cx_mm, cy_mm = orig.x_mm + orig.w_mm * 0.5, orig.y_mm + orig.h_mm * 0.5
+        r0, r1 = int(round((cy_mm - hh_huge) / bh * h_px)), int(round((cy_mm + hh_huge) / bh * h_px))
+        c0, c1 = int(round((cx_mm - hw_huge) / bw * w_px)), int(round((cx_mm + hw_huge) / bw * w_px))
+        huge[r0:r1, c0:c1] = (36000, 34000, 32000)
+        res_huge = auto_fit_frame_box(huge, orig, bw, bh, film_type="positive", inset_mm=0.4)
+        self.assertFalse(res_huge.changed)
+        self.assertEqual(res_huge.reason, "clamped_rejected")
+        self.assertEqual(res_huge.box, orig)
+
+    def test_main_window_auto_fit_button_and_new_presets(self) -> None:
+        from epson_studio.models import ScanResult
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            s = QSettings(os.path.join(tmpdir, "epson.ini"), QSettings.IniFormat)
+            win = EpsonMainWindow(initial_simulation=False, auto_connect=False, settings=s)
+            try:
+                win._chk_sim.setChecked(True)
+                # Clicking new preset buttons loads 4 / 2 / 2 frames.
+                win._action_bar.preset_buttons["v700_120_6x45"].click()
+                self.assertEqual(len(win._canvas.frames), 4)
+                win._action_bar.preset_buttons["v700_120_6x9"].click()
+                self.assertEqual(len(win._canvas.frames), 2)
+                win._action_bar.preset_buttons["v700_120_6x10"].click()
+                self.assertEqual(len(win._canvas.frames), 2)
+
+                # Clicking Auto Fit before overview logs guidance without error.
+                win._action_bar.btn_auto_fit.click()
+                self.assertIn("먼저 평판 전체 프리뷰", win._lbl_prog.fullText())
+
+                # Load synthetic overview and run Auto Fit (all frames + multi-select subset).
+                img, bw, bh = self._make_overview_150dpi()
+                h_px, w_px = img.shape[:2]
+                win._combo_film.setCurrentIndex(win._combo_film.findData("positive"))
+                win._action_bar.preset_buttons["v700_120_6x9"].click()
+                for b in win._canvas.frames:
+                    c0, c1 = int(round((b.x_mm + 1.5) / bw * w_px)), int(round((b.x_mm + b.w_mm - 1.5) / bw * w_px))
+                    r0, r1 = int(round((b.y_mm + 1.5) / bh * h_px)), int(round((b.y_mm + b.h_mm - 1.5) / bh * h_px))
+                    img[r0:r1, c0:c1] = (34000, 32000, 30000)
+                ov = ScanResult(
+                    rgb=img, ir=None, dpi=150, bit_depth=16,
+                    width_px=w_px, height_px=h_px, x_mm=0.0, y_mm=0.0, w_mm=bw, h_mm=bh,
+                    tpu_mode=True, option_unit="tpu",
+                )
+                win._on_overview_ready(ov)
+                win._action_bar.spin_auto_fit_inset.setValue(0.4)
+                win._action_bar.btn_auto_fit.click()
+                self.assertIn("2개 대상 중 2개 프레임 경계 보정", win._lbl_prog.fullText())
+                for b in win._canvas.frames:
+                    self.assertAlmostEqual(b.w_mm, 52.2, delta=1.1)
+
+                # Multi-select subset mode leaves unselected frame untouched.
+                win._canvas.set_frames([
+                    FrameBox(1, 46.0, 38.0, 56.0, 83.0, True, 0.0),
+                    FrameBox(2, 46.0, 125.0, 56.0, 83.0, True, 0.0),
+                ], select_idx=0)
+                res_sub = win._auto_fit_frames(selected_only=True)
+                self.assertEqual(len(res_sub), 2)
+                self.assertTrue(res_sub[0].changed)
+                self.assertFalse(res_sub[1].changed)
+                self.assertEqual(win._canvas.frames[1].w_mm, 56.0)
+            finally:
+                win.close()
+                QCoreApplication.processEvents()
+
+    def test_positive_slide_pos_lo_hi_excludes_holder_glass_and_preserves_edge_sky(self) -> None:
+        from epson_studio.processing import RenderParams, develop_film_frame, extract_strip_calibration
+
+        def _make_slide(lo: float, hi: float, sky_top_frac: float = 0.0, border_dark: float = 0.0, border_glass: float = 0.0) -> np.ndarray:
+            h, w = 200, 200
+            yy = np.linspace(0.0, 1.0, h, dtype=np.float32)[:, None]
+            xx = np.linspace(0.0, 1.0, w, dtype=np.float32)[None, :]
+            base = lo + (hi - lo) * (0.2 + 0.6 * yy + 0.2 * xx)
+            img = np.stack([base, base * 0.95, base * 0.90], axis=-1)
+            if sky_top_frac > 0.0:
+                img[: int(h * sky_top_frac), :] = 0.78
+            if border_dark > 0.0:
+                b = int(h * border_dark)
+                img[:b, :] = 0.008
+                img[-b:, :] = 0.008
+                img[:, :b] = 0.008
+                img[:, -b:] = 0.008
+            if border_glass > 0.0:
+                b = int(h * border_glass)
+                img[:b, :] = 0.95
+            return np.clip(np.rint(img * 65535.0), 0, 65535).astype(np.uint16)
+
+        # 1. Bright sky in top 8% must not be trimmed away by an overly wide fixed border margin.
+        s_sky = _make_slide(0.02, 0.35, sky_top_frac=0.08)
+        d_sky: dict = {}
+        develop_film_frame(s_sky, RenderParams(film_type="positive"), ir_diag=d_sky)
+        self.assertGreaterEqual(float(d_sky["applied_pos_hi"]), 0.72)
+
+        # 2. Loosely framed slide with 14% dark holder + 14% bare glass leak must exclude both borders.
+        s_dirty = _make_slide(0.04, 0.50)
+        s_dirty[:28, :] = int(0.95 * 65535)
+        s_dirty[-28:, :] = int(0.008 * 65535)
+        d_dirty: dict = {}
+        develop_film_frame(s_dirty, RenderParams(film_type="positive"), ir_diag=d_dirty)
+        self.assertGreater(float(d_dirty["applied_pos_lo"]), 0.025)
+        self.assertLess(float(d_dirty["applied_pos_hi"]), 0.85)
+
+        # 3. Single-frame extract_strip_calibration must match per-frame _develop_to_pos_f32.
+        cal_single = extract_strip_calibration(s_dirty, film_type="positive")
+        self.assertAlmostEqual(float(cal_single["pos_lo"]), float(d_dirty["applied_pos_lo"]), delta=0.005)
+        self.assertAlmostEqual(float(cal_single["pos_hi"]), float(d_dirty["applied_pos_hi"]), delta=0.005)
+
+    def test_positive_slide_color_lock_excludes_empty_dark_and_glass_slots(self) -> None:
+        from unittest.mock import patch
+
+        from epson_studio.gui.scan_controls_panel import extract_holder_calibration
+        from epson_studio.gui.workers import ExportWorker
+        from epson_studio.models import ScanResult
+        from epson_studio.processing import RenderParams, extract_strip_calibration
+
+        def _make_slide(lo: float, hi: float) -> np.ndarray:
+            h, w = 128, 128
+            yy = np.linspace(0.0, 1.0, h, dtype=np.float32)[:, None]
+            xx = np.linspace(0.0, 1.0, w, dtype=np.float32)[None, :]
+            base = lo + (hi - lo) * (0.2 + 0.6 * yy + 0.2 * xx)
+            img = np.stack([base, base * 0.95, base * 0.90], axis=-1)
+            return np.clip(np.rint(img * 65535.0), 0, 65535).astype(np.uint16)
+
+        slides = [_make_slide(0.02, 0.72), _make_slide(0.02, 0.55), _make_slide(0.02, 0.42)]
+        empty_dark = [np.full((128, 128, 3), int(0.008 * 65535), dtype=np.uint16) for _ in range(9)]
+        empty_glass = [np.full((128, 128, 3), int(0.99 * 65535), dtype=np.uint16) for _ in range(9)]
+
+        c_clean = extract_strip_calibration(slides, film_type="positive", border_margin_frac=0.0)
+        c_dark = extract_strip_calibration(slides + empty_dark, film_type="positive", border_margin_frac=0.0)
+        c_glass = extract_strip_calibration(slides + empty_glass, film_type="positive", border_margin_frac=0.0)
+
+        self.assertAlmostEqual(c_dark["pos_lo"], c_clean["pos_lo"], delta=0.005)
+        self.assertAlmostEqual(c_dark["pos_hi"], c_clean["pos_hi"], delta=0.005)
+        self.assertAlmostEqual(c_glass["pos_lo"], c_clean["pos_lo"], delta=0.005)
+        self.assertAlmostEqual(c_glass["pos_hi"], c_clean["pos_hi"], delta=0.005)
+        self.assertLess(c_dark["valid_film_ratio"], 0.6)
+        self.assertLess(c_glass["valid_film_ratio"], 0.6)
+
+        # Also verify extract_holder_calibration filters empty slots in a 12-frame slide holder.
+        scanned = {
+            i + 1: ScanResult(
+                rgb=arr, ir=None, dpi=300, bit_depth=16,
+                width_px=128, height_px=128, x_mm=0.0, y_mm=0.0, w_mm=36.0, h_mm=24.0,
+            )
+            for i, arr in enumerate(slides + empty_dark)
+        }
+        cal_holder, n_used = extract_holder_calibration(None, scanned, [], film_type="positive")
+        self.assertIsNotNone(cal_holder)
+        self.assertEqual(n_used, 3)
+        assert cal_holder is not None
+        self.assertAlmostEqual(float(cal_holder["border_margin"]), 0.06, places=4)
+
+        # Verify ExportWorker logs pos_lo and pos_hi inside lock_cal for positive slides.
+        logged: list[tuple[str, dict]] = []
+        with tempfile.TemporaryDirectory() as tmpdir:
+            worker = ExportWorker()
+            worker.enqueue({
+                "frame_index": 1,
+                "save_num": 1,
+                "result": scanned[1],
+                "params": RenderParams(film_type="positive", locked_calibration=cal_holder),
+                "out_dir": tmpdir,
+                "prefix": "slide_test",
+                "fmt": "tif",
+            })
+            worker.stop()
+            with patch("epson_studio.gui.workers.append_scan_debug_log", side_effect=lambda ev, pl: logged.append((ev, pl))):
+                worker.run()
+        diag_events = [pl for ev, pl in logged if ev == "export_ir_diag"]
+        self.assertEqual(len(diag_events), 1)
+        self.assertIn("lock_cal", diag_events[0])
+        self.assertIn("pos_lo", diag_events[0]["lock_cal"])
+        self.assertIn("pos_hi", diag_events[0]["lock_cal"])
+
+    def test_positive_slide_no_double_gamma_washout(self) -> None:
+        from epson_studio.gui.scan_controls_panel import render_base_overview_u8
+        from epson_studio.models import ScanResult
+        from epson_studio.processing import RenderParams, develop_film_frame, develop_overview_preview
+
+        # Synthetic GT-X900 gamma-encoded E-6 slide matching measured screenshot distribution:
+        # shadow ~0.13, midtone ~0.43, highlight ~0.86
+        h, w = 120, 120
+        yy = np.linspace(0.13, 0.86, h, dtype=np.float32)[:, None]
+        img_f = np.repeat(yy[..., None], w, axis=1)
+        img_f = np.repeat(img_f, 3, axis=2)
+        raw = np.clip(np.rint(img_f * 65535.0), 0, 65535).astype(np.uint16)
+
+        ov = develop_overview_preview(raw, film_type="positive")
+        self.assertLess(float(ov[:10].mean()), 45.0)
+        self.assertAlmostEqual(float(ov[h // 2 - 2 : h // 2 + 2].mean()), 126.0, delta=6.0)
+
+        out_no_al = develop_film_frame(raw, RenderParams(film_type="positive", slide_auto_levels=False), output_16bit=False)
+        self.assertLess(float(out_no_al[:10].mean()), 45.0)
+        self.assertAlmostEqual(float(out_no_al[h // 2 - 2 : h // 2 + 2].mean()), 126.0, delta=6.0)
+
+        out_al = develop_film_frame(raw, RenderParams(film_type="positive", slide_auto_levels=True), output_16bit=False)
+        self.assertLess(float(out_al[:10].mean()), 30.0)
+        self.assertAlmostEqual(float(out_al[h // 2 - 2 : h // 2 + 2].mean()), 128.0, delta=8.0)
+
+        res = ScanResult(
+            rgb=raw, ir=None, dpi=150, bit_depth=16,
+            width_px=w, height_px=h, x_mm=0.0, y_mm=0.0, w_mm=56.0, h_mm=70.0,
+        )
+        base_u8 = render_base_overview_u8(res, film_type="positive", develop_negative=False)
+        self.assertIsNotNone(base_u8)
+        assert base_u8 is not None
+        self.assertLess(float(base_u8[:10].mean()), 45.0)
+        self.assertAlmostEqual(float(base_u8[h // 2 - 2 : h // 2 + 2].mean()), 126.0, delta=6.0)
 
 
 if __name__ == "__main__":

@@ -10,4 +10,4 @@
 
 | 스킬명 | 경로 | 활성화 시점 (Trigger) | 주요 내용 |
 | :--- | :--- | :--- | :--- |
-| `release-cut` | [release-cut/SKILL.md](./release-cut/SKILL.md) | `vX.Y.Z` 신규 릴리즈 준비·버전·문서 동기화 시 | `release/` 브랜치 분기, `epson_studio/__init__.py`·`ChangeLog.txt`·`README.md`·매뉴얼·CI·이슈 템플릿 동기화, 줄바꿈·`AGENTS.md`·`unittest` 검증 및 태그 릴리즈 절차 |
+| `epson-release-cut` | [epson-release-cut/SKILL.md](./epson-release-cut/SKILL.md) | `vX.Y.Z` 신규 릴리즈 준비·버전·문서 동기화 시 | `release/` 브랜치 분기, `epson_studio/__init__.py`·`ChangeLog.txt`·`README.md`·매뉴얼·CI·이슈 템플릿 동기화, 줄바꿈·`AGENTS.md`·`unittest` 검증 및 태그 릴리즈 절차 |

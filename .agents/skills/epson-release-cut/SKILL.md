@@ -1,5 +1,5 @@
 ---
-name: release-cut
+name: epson-release-cut
 description: >-
   Use this skill when preparing a new vX.Y.Z release of Scan Studio for Epson,
   including bumping version numbers, synchronizing ChangeLog/README/manual/CI/issue

@@ -6,11 +6,12 @@ from typing import Any, Optional
 
 import cv2
 import numpy as np
-from PyQt5.QtCore import QSettings
-from PyQt5.QtGui import QFont
+from PyQt5.QtCore import QEvent, QSettings, QSize, Qt
+from PyQt5.QtGui import QFont, QTextOption
 from PyQt5.QtWidgets import (
     QCheckBox,
     QComboBox,
+    QDoubleSpinBox,
     QFormLayout,
     QFrame,
     QGroupBox,
@@ -19,13 +20,15 @@ from PyQt5.QtWidgets import (
     QPlainTextEdit,
     QProgressBar,
     QPushButton,
+    QSizePolicy,
     QVBoxLayout,
     QWidget,
 )
 
 from ..esci2 import EpsonOpticsInfo
+from ..frame_geometry import extract_overview_frame_crop
 from ..models import FrameBox, ScanResult
-from ..processing import RenderParams, develop_overview_preview, extract_strip_calibration
+from ..processing import RenderParams, _is_positive_film, develop_overview_preview, extract_strip_calibration
 from .export_controls import ExportSettingsGroup
 from .noritsu_pad import format_cmyd_compact
 from .theme import UI_FONT
@@ -76,28 +79,60 @@ class FlatbedActionBarWidget(QWidget):
 
     PRESETS: tuple[tuple[str, str], ...] = (
         ("35mm 12컷", "v700_35mm_12"),
+        ("120 6×4.5", "v700_120_6x45"),
         ("120 6×6", "v700_120_6x6"),
         ("120 6×7", "v700_120_6x7"),
+        ("120 6×9", "v700_120_6x9"),
+        ("120 6×10", "v700_120_6x10"),
         ("4×5 2매", "v700_4x5_2"),
         ("슬라이드 12컷", "v700_slide_12"),
     )
 
     def __init__(self, on_preset, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
-        row = QHBoxLayout(self)
-        row.setContentsMargins(0, 0, 0, 0)
-        row.setSpacing(6)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(4)
 
+        row1 = QHBoxLayout()
+        row1.setContentsMargins(0, 0, 0, 0)
+        row1.setSpacing(6)
         self.btn_overview = QPushButton("평판 전체 프리뷰 스캔 (150 DPI)")
         self.btn_overview.setObjectName("primaryBtn")
         self.btn_focus_cal = QPushButton("포커스 캘리브레이션")
+        self.btn_auto_fit = QPushButton("프레임 경계 자동 맞춤")
+        self.btn_auto_fit.setToolTip(
+            "프리뷰의 어두운 홀더/필름 경계를 감지해 프레임 크기를 자동으로 맞춥니다.\n"
+            "기본: 전체 프레임(다중 선택 시 선택 프레임만) · Shift+클릭: 선택 프레임만 맞춤"
+        )
+        lbl_inset = QLabel("여백:")
+        lbl_inset.setStyleSheet("color: #94a3b8; border: none;")
+        self.spin_auto_fit_inset = QDoubleSpinBox()
+        self.spin_auto_fit_inset.setRange(0.0, 3.0)
+        self.spin_auto_fit_inset.setSingleStep(0.1)
+        self.spin_auto_fit_inset.setDecimals(1)
+        self.spin_auto_fit_inset.setValue(0.4)
+        self.spin_auto_fit_inset.setSuffix(" mm")
+        self.spin_auto_fit_inset.setFixedWidth(74)
+        self.spin_auto_fit_inset.setToolTip("감지된 경계에서 안쪽으로 들어와 맞추는 안전 여백(mm)")
         self.btn_landscape = QPushButton("가로 보기")
         self.btn_landscape.setCheckable(True)
         self.btn_landscape.setChecked(True)
+        self.btn_landscape.setToolTip(
+            "프리뷰 보기 방향(가로/세로)은 90°/180° 회전 및 최종 저장 결과물의 기준 방향과 동일하게 연동됩니다."
+        )
         self.chk_overview_dev = QCheckBox("네거티브 반전 프리뷰")
         self.chk_overview_dev.setChecked(True)
-        for w in (self.btn_overview, self.btn_focus_cal, self.btn_landscape, self.chk_overview_dev):
-            row.addWidget(w)
+        for w in (
+            self.btn_overview,
+            self.btn_focus_cal,
+            self.btn_auto_fit,
+            lbl_inset,
+            self.spin_auto_fit_inset,
+            self.btn_landscape,
+            self.chk_overview_dev,
+        ):
+            row1.addWidget(w)
         self.btn_zoom_out = QPushButton("-")
         self.btn_zoom_out.setFixedWidth(28)
         self.btn_zoom_out.setToolTip("축소 (Ctrl+휠)")
@@ -108,16 +143,83 @@ class FlatbedActionBarWidget(QWidget):
         self.btn_zoom_in.setFixedWidth(28)
         self.btn_zoom_in.setToolTip("확대 (Ctrl+휠)")
         for w in (self.btn_zoom_out, self.btn_zoom_reset, self.btn_zoom_in):
-            row.addWidget(w)
-        row.addStretch(1)
+            row1.addWidget(w)
+        row1.addStretch(1)
+        outer.addLayout(row1)
+
+        row2 = QHBoxLayout()
+        row2.setContentsMargins(0, 0, 0, 0)
+        row2.setSpacing(6)
+        lbl_preset = QLabel("홀더 프리셋:")
+        lbl_preset.setStyleSheet("color: #94a3b8; border: none;")
+        row2.addWidget(lbl_preset)
+        self.preset_buttons: dict[str, QPushButton] = {}
         for lbl, key in self.PRESETS:
             btn = QPushButton(lbl)
+            btn.setToolTip(f"{lbl} 홀더 프레임 배치 불러오기")
             btn.clicked.connect(lambda _=False, k=key: on_preset(k))
-            row.addWidget(btn)
+            self.preset_buttons[key] = btn
+            row2.addWidget(btn)
+        row2.addStretch(1)
+        outer.addLayout(row2)
 
     def set_busy(self, busy: bool) -> None:
         self.btn_overview.setEnabled(not busy)
         self.btn_focus_cal.setEnabled(not busy)
+        self.btn_auto_fit.setEnabled(not busy)
+        self.spin_auto_fit_inset.setEnabled(not busy)
+
+
+class ElidedLabel(QLabel):
+    """Single-line label that elides long text without expanding its parent layout."""
+
+    def __init__(
+        self,
+        text: str = "",
+        elide_mode: Qt.TextElideMode = Qt.ElideRight,
+        parent: Optional[QWidget] = None,
+    ) -> None:
+        super().__init__(parent)
+        self._full_text = str(text or "")
+        self._elide_mode = elide_mode
+        self.setWordWrap(False)
+        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        self.setMinimumWidth(0)
+        self._apply_elided_text()
+
+    def fullText(self) -> str:
+        return self._full_text
+
+    def setText(self, text: str) -> None:
+        self._full_text = str(text or "")
+        self._apply_elided_text()
+
+    def sizeHint(self) -> QSize:
+        sh = super().sizeHint()
+        return QSize(0, max(sh.height(), self.fontMetrics().height() + 2))
+
+    def minimumSizeHint(self) -> QSize:
+        sh = super().minimumSizeHint()
+        return QSize(0, max(sh.height(), self.fontMetrics().height() + 2))
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._apply_elided_text()
+
+    def changeEvent(self, event) -> None:
+        super().changeEvent(event)
+        if event.type() in (QEvent.FontChange, QEvent.StyleChange):
+            self._apply_elided_text()
+
+    def _apply_elided_text(self) -> None:
+        single_line = " ".join(self._full_text.splitlines()).strip()
+        avail = max(0, self.contentsRect().width())
+        if avail > 0 and single_line:
+            shown = self.fontMetrics().elidedText(single_line, self._elide_mode, avail)
+        else:
+            shown = single_line
+        super().setText(shown)
+        self.setToolTip(self._full_text if shown != single_line else "")
 
 
 class ScanControlsPanel(QWidget):
@@ -133,12 +235,16 @@ class ScanControlsPanel(QWidget):
         self._build_ui(initial_output_dir, settings)
 
     def _build_ui(self, initial_output_dir: str, settings: Optional[QSettings]) -> None:
+        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Expanding)
+        self.setMinimumWidth(240)
         lay = QVBoxLayout(self)
         lay.setContentsMargins(6, 6, 6, 6)
         lay.setSpacing(8)
 
         grp_scan = QGroupBox("스캔 설정")
+        grp_scan.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         f_scan = QFormLayout(grp_scan)
+        f_scan.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
 
         self.combo_source = QComboBox()
         self.combo_source.addItem("TPU1 필름 홀더 (6400 DPI · 초점 ~3.0mm)", "tpu")
@@ -158,8 +264,14 @@ class ScanControlsPanel(QWidget):
         self.combo_dpi.setCurrentIndex(self.combo_dpi.findData(2400))
         f_scan.addRow("해상도:", self.combo_dpi)
 
+        for combo in (self.combo_source, self.combo_film, self.combo_dpi):
+            combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+            combo.setMinimumContentsLength(10)
+            combo.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+
         self.chk_ir = QCheckBox("IR 적외선 동시 스캔 (먼지·스크래치 복원)")
         self.chk_ir.setChecked(True)
+        self.chk_ir.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
         f_scan.addRow(self.chk_ir)
         lay.addWidget(grp_scan)
 
@@ -183,12 +295,19 @@ class ScanControlsPanel(QWidget):
         lay.addWidget(self.btn_cancel)
 
         self.progress = QProgressBar()
+        self.progress.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        self.progress.setMinimumWidth(0)
         lay.addWidget(self.progress)
-        self.lbl_prog = QLabel("대기 중")
+        self.lbl_prog = ElidedLabel("대기 중")
         lay.addWidget(self.lbl_prog)
 
         self.log_box = QPlainTextEdit()
         self.log_box.setReadOnly(True)
+        self.log_box.setLineWrapMode(QPlainTextEdit.WidgetWidth)
+        self.log_box.setWordWrapMode(QTextOption.WrapAtWordBoundaryOrAnywhere)
+        self.log_box.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.log_box.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Expanding)
+        self.log_box.setMinimumWidth(0)
         lay.addWidget(self.log_box, stretch=1)
 
     def set_busy(self, busy: bool) -> None:
@@ -236,7 +355,7 @@ def render_base_overview_u8(res: Optional[ScanResult], film_type: str, develop_n
         return develop_overview_preview(res.rgb, film_type=film_type)
     if res.rgb.dtype == np.uint16:
         return np.clip(
-            (res.rgb.astype(np.float32) / np.float32(65535.0)) ** np.float32(1.0 / 2.2) * 255.0, 0, 255
+            res.rgb.astype(np.float32) * np.float32(255.0 / 65535.0) + np.float32(0.5), 0, 255
         ).astype(np.uint8)
     return res.rgb.astype(np.uint8)
 
@@ -247,36 +366,78 @@ def extract_holder_calibration(
     frames: list[FrameBox],
     film_type: str,
 ) -> tuple[Optional[dict[str, Any]], int]:
-    """Compute holder-wide locked color/exposure calibration from overview or scanned frame crops."""
+    """Compute holder-wide locked color/exposure calibration from pre-trimmed, film-filtered frame crops."""
+    ft = str(film_type)
+    crop_margin = 0.06 if _is_positive_film(ft) else 0.12
     crops: list[np.ndarray] = []
     if overview is not None and overview.rgb is not None and overview.rgb.size > 0:
-        h_px, w_px = overview.rgb.shape[:2]
         bw, bh = max(1.0, float(overview.w_mm)), max(1.0, float(overview.h_mm))
         targets = [b for b in frames if b.enabled] or list(frames)
         for b in targets:
-            c0 = max(0, min(w_px - 1, int(round(b.x_mm / bw * w_px))))
-            c1 = max(c0 + 1, min(w_px, int(round((b.x_mm + b.w_mm) / bw * w_px))))
-            r0 = max(0, min(h_px - 1, int(round(b.y_mm / bh * h_px))))
-            r1 = max(r0 + 1, min(h_px, int(round((b.y_mm + b.h_mm) / bh * h_px))))
-            if (r1 - r0) >= 4 and (c1 - c0) >= 4:
-                crops.append(cv2.resize(overview.rgb[r0:r1, c0:c1], (128, 128), interpolation=cv2.INTER_AREA))
+            crop = extract_overview_frame_crop(overview.rgb, b, bw, bh, inner_margin_frac=crop_margin, out_size=128)
+            if crop is not None:
+                crops.append(crop)
     elif scanned_frames:
         for res in scanned_frames.values():
             if res.rgb is not None and res.rgb.size > 0:
-                crops.append(cv2.resize(res.rgb, (128, 128), interpolation=cv2.INTER_AREA))
+                h_r, w_r = res.rgb.shape[:2]
+                r0, r1 = int(h_r * crop_margin), max(int(h_r * crop_margin) + 1, int(h_r * (1.0 - crop_margin)))
+                c0, c1 = int(w_r * crop_margin), max(int(w_r * crop_margin) + 1, int(w_r * (1.0 - crop_margin)))
+                crops.append(cv2.resize(res.rgb[r0:r1, c0:c1], (128, 128), interpolation=cv2.INTER_AREA))
 
     if not crops:
         return None, 0
-    composite = np.concatenate(crops, axis=1)
-    return extract_strip_calibration(composite, film_type=film_type), len(crops)
+
+    selected_crops = crops
+    if ft in ("color_negative", "bw_negative"):
+        film_crops: list[np.ndarray] = []
+        c41_crops: list[np.ndarray] = []
+        for crop in crops:
+            rgb3 = np.repeat(crop[..., None], 3, axis=2) if crop.ndim == 2 else crop[..., :3]
+            max_dn = 65535.0 if rgb3.dtype == np.uint16 else 255.0
+            cf = rgb3.astype(np.float32) / np.float32(max_dn)
+            lum = 0.299 * cf[..., 0] + 0.587 * cf[..., 1] + 0.114 * cf[..., 2]
+            in_film = (lum > 0.04) & (lum < 0.85)
+            if float(np.mean(in_film)) >= 0.25:
+                film_crops.append(crop)
+                if ft == "color_negative" and float(np.mean(in_film & (cf[..., 0] > cf[..., 2] * np.float32(1.12)))) >= 0.25:
+                    c41_crops.append(crop)
+        if c41_crops:
+            selected_crops = c41_crops
+        elif film_crops:
+            selected_crops = film_crops
+    elif _is_positive_film(ft):
+        slide_crops: list[np.ndarray] = []
+        for crop in crops:
+            rgb3 = np.repeat(crop[..., None], 3, axis=2) if crop.ndim == 2 else crop[..., :3]
+            max_dn = 65535.0 if rgb3.dtype == np.uint16 else 255.0
+            cf = rgb3.astype(np.float32) / np.float32(max_dn)
+            lum = 0.299 * cf[..., 0] + 0.587 * cf[..., 1] + 0.114 * cf[..., 2]
+            in_slide = (lum > 0.025) & (lum < 0.92)
+            if float(np.mean(in_slide)) >= 0.25:
+                slide_crops.append(crop)
+        if slide_crops:
+            selected_crops = slide_crops
+
+    return (
+        extract_strip_calibration(
+            selected_crops,
+            film_type=film_type,
+            border_margin_frac=0.0,
+            reported_border_margin=crop_margin,
+        ),
+        len(selected_crops),
+    )
 
 
 def format_frame_list_label(box: FrameBox, scanned: bool, params: Optional[RenderParams]) -> str:
     """Format a compact Tab 1 frame list row with geometry, scan status, rotation, and CMY·D."""
     status = "스캔됨" if scanned else "미스캔"
-    extra = ""
+    tags: list[str] = []
+    box_rot = float(getattr(box, "rotation_deg", 0.0) or 0.0)
+    if abs(box_rot) >= 0.05:
+        tags.append(f"∠{box_rot:+.1f}°")
     if params is not None:
-        tags: list[str] = []
         rot = int(params.rotation_deg) % 360
         if rot != 0:
             tags.append(f"{rot}°")
@@ -286,8 +447,7 @@ def format_frame_list_label(box: FrameBox, scanned: bool, params: Optional[Rende
         cmyd = format_cmyd_compact(params)
         if cmyd:
             tags.append(cmyd)
-        if tags:
-            extra = " · " + " ".join(tags)
+    extra = (" · " + " ".join(tags)) if tags else ""
     return f"{box.label()} [{status}] ({box.x_mm:.1f}, {box.y_mm:.1f}) {box.w_mm:.1f}×{box.h_mm:.1f}mm{extra}"
 
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import struct
+import sys
 import numpy as np
 
 ESC = 0x1B
@@ -345,11 +346,13 @@ def build_fs_scan_params(
     return bytes(buf)
 
 
-def unpack_epson_16bit_rgb(raw_bytes: bytes, width: int, height: int) -> np.ndarray:
+def unpack_epson_16bit_rgb(raw_bytes: bytes | bytearray, width: int, height: int) -> np.ndarray:
     """Unpack little-endian uint16 interleaved RGB bytes into (height, width, 3) uint16 array."""
     w = max(1, int(width))
     h = max(1, int(height))
     needed = w * h * 3 * 2
+    if isinstance(raw_bytes, bytearray) and len(raw_bytes) >= needed and sys.byteorder == "little":
+        return np.frombuffer(raw_bytes, dtype=np.uint16, count=w * h * 3).reshape((h, w, 3))
     buf = memoryview(raw_bytes)
     if len(buf) < needed:
         padded = bytearray(needed)
@@ -360,11 +363,13 @@ def unpack_epson_16bit_rgb(raw_bytes: bytes, width: int, height: int) -> np.ndar
     return arr.reshape((h, w, 3)).astype(np.uint16, copy=True)
 
 
-def unpack_epson_16bit_ir(raw_bytes: bytes, width: int, height: int) -> np.ndarray:
+def unpack_epson_16bit_ir(raw_bytes: bytes | bytearray, width: int, height: int) -> np.ndarray:
     """Unpack little-endian uint16 single-channel IR bytes into (height, width) uint16 array."""
     w = max(1, int(width))
     h = max(1, int(height))
     needed = w * h * 2
+    if isinstance(raw_bytes, bytearray) and len(raw_bytes) >= needed and sys.byteorder == "little":
+        return np.frombuffer(raw_bytes, dtype=np.uint16, count=w * h).reshape((h, w))
     buf = memoryview(raw_bytes)
     if len(buf) < needed:
         padded = bytearray(needed)

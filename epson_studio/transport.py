@@ -6,6 +6,7 @@ import ctypes
 from dataclasses import dataclass
 import sys
 import threading
+import time
 from typing import Optional
 
 if sys.platform == "win32":
@@ -56,6 +57,11 @@ _TIMEOUT_WIN_ERRORS = {
 }
 _RECOVERABLE_STALE_HANDLE_ERRORS = _DISCONNECT_WIN_ERRORS | _TIMEOUT_WIN_ERRORS | {ERROR_OPERATION_ABORTED}
 
+_LIBUSB_TIMEOUT_ERRNOS = {60, 110}       # macOS ETIMEDOUT=60, Linux ETIMEDOUT=110
+_LIBUSB_OVERFLOW_ERRNOS = {75, 84}       # Linux EOVERFLOW=75, macOS EOVERFLOW=84
+_LIBUSB_PIPE_ERRNOS = {32}               # EPIPE=32 (stalled endpoint)
+_LIBUSB_DISCONNECT_ERRNOS = {5, 6, 19}   # EIO=5, ENXIO=6, ENODEV=19
+
 if sys.platform == "win32":
     class _DEVICE_DESCRIPTOR(ctypes.Structure):
         _fields_ = [
@@ -95,15 +101,29 @@ class EpsonTransportError(RuntimeError):
         message: str,
         *,
         winerror: Optional[int] = None,
+        errno: Optional[int] = None,
         disconnected: bool = False,
         aborted: bool = False,
         timeout: bool = False,
     ) -> None:
         super().__init__(message)
         self.winerror = winerror
-        self.is_disconnected = bool(disconnected) or (winerror in _DISCONNECT_WIN_ERRORS)
-        self.is_aborted = bool(aborted) or (winerror == ERROR_OPERATION_ABORTED)
-        self.is_timeout = bool(timeout) or (winerror in _TIMEOUT_WIN_ERRORS)
+        self.errno = errno
+        self.is_disconnected = (
+            bool(disconnected)
+            or (winerror in _DISCONNECT_WIN_ERRORS)
+            or (errno in _LIBUSB_DISCONNECT_ERRNOS)
+        )
+        self.is_aborted = (
+            bool(aborted)
+            or (winerror == ERROR_OPERATION_ABORTED)
+            or (errno in (_LIBUSB_OVERFLOW_ERRNOS | _LIBUSB_PIPE_ERRNOS))
+        )
+        self.is_timeout = (
+            bool(timeout)
+            or (winerror in _TIMEOUT_WIN_ERRORS)
+            or (errno in _LIBUSB_TIMEOUT_ERRNOS)
+        )
 
     @property
     def needs_reopen(self) -> bool:
@@ -150,6 +170,26 @@ class EpsonTransport:
     def close(self) -> None:
         raise NotImplementedError
 
+    def reopen(
+        self,
+        delay_s: float = 1.5,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> EpsonDeviceSummary:
+        """Close the current handle, wait for USB/firmware settle, and reopen the scanner."""
+        try:
+            self.cancel_io()
+        except Exception:
+            pass
+        self.close()
+        wait_s = max(0.0, float(delay_s))
+        if wait_s > 0.0:
+            if cancel_event is not None:
+                if cancel_event.wait(wait_s):
+                    raise InterruptedError("사용자 요청으로 Epson 스캔이 중단되었습니다.")
+            else:
+                time.sleep(wait_s)
+        return self.open()
+
     def set_timeouts(self, read_s: int, write_s: int, event_s: int = 5) -> None:
         raise NotImplementedError
 
@@ -157,6 +197,14 @@ class EpsonTransport:
         return
 
     def reset_pipe(self) -> bool:
+        return False
+
+    def flush_rx_buffer(self) -> bytes:
+        """Discard and return any software-buffered unread Bulk-IN bytes."""
+        return b""
+
+    def reset_device(self) -> bool:
+        """Optional low-level USB bus device reset (implemented by libusb backend only)."""
         return False
 
     def probe(self) -> bool:
@@ -549,6 +597,10 @@ class EpsonLibUsbTransport(EpsonTransport):
         self._ep_in = None
         self._ep_out = None
         self._intf_num = 0
+        self._max_packet_size: int = 512
+        self._rx_buf = bytearray()
+        self._last_product_id: Optional[int] = None
+        self._io_lock = threading.RLock()
 
     @property
     def is_open(self) -> bool:
@@ -589,113 +641,248 @@ class EpsonLibUsbTransport(EpsonTransport):
         return found
 
     def open(self) -> EpsonDeviceSummary:
-        if self._dev is not None and self.summary is not None:
-            return self.summary
-        try:
-            import usb.core
-            import usb.util
-        except ImportError as exc:
-            raise EpsonTransportError(
-                "pyusb / libusb가 설치되어 있지 않습니다. macOS에서는 'brew install libusb' 및 'pip install pyusb'가 필요합니다."
-            ) from exc
-
-        devs = list(usb.core.find(find_all=True, idVendor=EPSON_USB_VID, backend=_get_libusb_backend()) or [])
-        target_dev = None
-        for dev in devs:
-            pid = int(getattr(dev, "idProduct", 0))
-            if pid in SUPPORTED_EPSON_PIDS:
-                target_dev = dev
-                break
-        if target_dev is None and devs:
-            target_dev = devs[0]
-        if target_dev is None:
-            raise EpsonTransportError("Epson Perfection V700/V750/V800/V850 USB 장치를 찾을 수 없습니다.")
-
-        try:
-            if sys.platform.startswith("linux") and target_dev.is_kernel_driver_active(0):
-                target_dev.detach_kernel_driver(0)
-        except Exception:
-            pass
-        try:
-            target_dev.set_configuration()
-        except Exception:
-            pass
-        cfg = target_dev.get_active_configuration()
-        intf = cfg[(0, 0)]
-        self._intf_num = int(intf.bInterfaceNumber)
-        usb.util.claim_interface(target_dev, self._intf_num)
-        self._ep_out = usb.util.find_descriptor(
-            intf, custom_match=lambda e: usb.util.endpoint_direction(e.bEndpointAddress) == usb.util.ENDPOINT_OUT
-        )
-        self._ep_in = usb.util.find_descriptor(
-            intf, custom_match=lambda e: usb.util.endpoint_direction(e.bEndpointAddress) == usb.util.ENDPOINT_IN
-        )
-        if self._ep_in is None or self._ep_out is None:
-            raise EpsonTransportError("Epson USB Bulk IN/OUT 엔드포인트를 찾을 수 없습니다.")
-        self._dev = target_dev
-        pid = int(target_dev.idProduct)
-        code, model_name = SUPPORTED_EPSON_PIDS.get(pid, (f"PID_{pid:04X}", f"Epson USB Scanner (0x{pid:04X})"))
-        self.summary = EpsonDeviceSummary(
-            device_path=f"libusb:{getattr(target_dev, 'bus', 0)}:{getattr(target_dev, 'address', 0)}",
-            bus_type="usb",
-            model_name=model_name,
-            product_code=code,
-            vendor_id=EPSON_USB_VID,
-            product_id=pid,
-            bcd_device=int(getattr(target_dev, "bcdDevice", 0)),
-        )
-        return self.summary
-
-    def close(self) -> None:
-        if self._dev is not None:
+        with self._io_lock:
+            if self._dev is not None and self.summary is not None:
+                return self.summary
             try:
+                import usb.core
                 import usb.util
+            except ImportError as exc:
+                raise EpsonTransportError(
+                    "pyusb / libusb가 설치되어 있지 않습니다. macOS에서는 'brew install libusb' 및 'pip install pyusb'가 필요합니다."
+                ) from exc
 
-                usb.util.release_interface(self._dev, self._intf_num)
-                usb.util.dispose_resources(self._dev)
+            devs = list(usb.core.find(find_all=True, idVendor=EPSON_USB_VID, backend=_get_libusb_backend()) or [])
+            target_dev = None
+            if self._device_path:
+                for dev in devs:
+                    path = f"libusb:{getattr(dev, 'bus', 0)}:{getattr(dev, 'address', 0)}"
+                    if path == self._device_path:
+                        target_dev = dev
+                        break
+            if target_dev is None and self._last_product_id is not None:
+                for dev in devs:
+                    if int(getattr(dev, "idProduct", 0)) == self._last_product_id:
+                        target_dev = dev
+                        break
+            if target_dev is None:
+                for dev in devs:
+                    pid = int(getattr(dev, "idProduct", 0))
+                    if pid in SUPPORTED_EPSON_PIDS:
+                        target_dev = dev
+                        break
+            if target_dev is None and devs:
+                target_dev = devs[0]
+            if target_dev is None:
+                raise EpsonTransportError(
+                    "Epson Perfection V700/V750/V800/V850 USB 장치를 찾을 수 없습니다.",
+                    disconnected=True,
+                )
+
+            try:
+                if sys.platform.startswith("linux") and target_dev.is_kernel_driver_active(0):
+                    target_dev.detach_kernel_driver(0)
             except Exception:
                 pass
-            finally:
-                self._dev = None
-                self._ep_in = None
-                self._ep_out = None
+            try:
+                target_dev.set_configuration()
+            except Exception:
+                pass
+            cfg = target_dev.get_active_configuration()
+            intf = cfg[(0, 0)]
+            self._intf_num = int(intf.bInterfaceNumber)
+            usb.util.claim_interface(target_dev, self._intf_num)
+            self._ep_out = usb.util.find_descriptor(
+                intf, custom_match=lambda e: usb.util.endpoint_direction(e.bEndpointAddress) == usb.util.ENDPOINT_OUT
+            )
+            self._ep_in = usb.util.find_descriptor(
+                intf, custom_match=lambda e: usb.util.endpoint_direction(e.bEndpointAddress) == usb.util.ENDPOINT_IN
+            )
+            if self._ep_in is None or self._ep_out is None:
+                raise EpsonTransportError("Epson USB Bulk IN/OUT 엔드포인트를 찾을 수 없습니다.", disconnected=True)
+            max_pkt = max(64, int(getattr(self._ep_in, "wMaxPacketSize", 512) or 512))
+            self._max_packet_size = max_pkt
+            self._rx_buf.clear()
+            self._dev = target_dev
+            pid = int(target_dev.idProduct)
+            self._last_product_id = pid
+            code, model_name = SUPPORTED_EPSON_PIDS.get(pid, (f"PID_{pid:04X}", f"Epson USB Scanner (0x{pid:04X})"))
+            self.summary = EpsonDeviceSummary(
+                device_path=f"libusb:{getattr(target_dev, 'bus', 0)}:{getattr(target_dev, 'address', 0)}",
+                bus_type="usb",
+                model_name=model_name,
+                product_code=code,
+                vendor_id=EPSON_USB_VID,
+                product_id=pid,
+                bcd_device=int(getattr(target_dev, "bcdDevice", 0)),
+                max_packet_size=max_pkt,
+            )
+            self._device_path = self.summary.device_path
+            return self.summary
+
+    def close(self) -> None:
+        with self._io_lock:
+            self._rx_buf.clear()
+            if self._dev is not None:
+                try:
+                    import usb.util
+
+                    usb.util.release_interface(self._dev, self._intf_num)
+                    usb.util.dispose_resources(self._dev)
+                except Exception:
+                    pass
+                finally:
+                    self._dev = None
+                    self._ep_in = None
+                    self._ep_out = None
+                    self.summary = None
+            else:
                 self.summary = None
-        else:
-            self.summary = None
 
     def set_timeouts(self, read_s: int, write_s: int, event_s: int = 5) -> None:
         self._read_timeout_s = int(read_s)
         self._write_timeout_s = int(write_s)
 
+    def flush_rx_buffer(self) -> bytes:
+        with self._io_lock:
+            if not self._rx_buf:
+                return b""
+            out = bytes(self._rx_buf)
+            self._rx_buf.clear()
+            return out
+
+    def reset_pipe(self) -> bool:
+        with self._io_lock:
+            self._rx_buf.clear()
+            if self._dev is None:
+                return False
+            cleared_any = False
+            disconnected = False
+            for ep in (self._ep_in, self._ep_out):
+                if ep is None:
+                    continue
+                addr = getattr(ep, "bEndpointAddress", None)
+                if addr is None:
+                    continue
+                try:
+                    self._dev.clear_halt(addr)
+                    cleared_any = True
+                except Exception as exc:
+                    err_no = getattr(exc, "errno", None)
+                    if err_no in _LIBUSB_DISCONNECT_ERRNOS:
+                        disconnected = True
+            if disconnected:
+                self.close()
+                return False
+            return cleared_any
+
+    def reset_device(self) -> bool:
+        with self._io_lock:
+            self._rx_buf.clear()
+            if self._dev is None:
+                return False
+            ok = False
+            try:
+                self._dev.reset()
+                ok = True
+            except Exception:
+                ok = False
+            finally:
+                self.close()
+            return ok
+
+    def _raise_libusb_error(self, op_label: str, exc: Exception) -> None:
+        err_no = getattr(exc, "errno", None)
+        backend_code = getattr(exc, "backend_error_code", None)
+        exc_name = type(exc).__name__
+        msg_low = str(exc).lower()
+        if (
+            err_no in _LIBUSB_TIMEOUT_ERRNOS
+            or backend_code == -7
+            or exc_name == "USBTimeoutError"
+            or "timed out" in msg_low
+        ):
+            # Keep handle open on timeout so _drain_short_reply() and wait_until_warm() continue cleanly.
+            raise EpsonTransportError(
+                f"Epson libusb {op_label} 실패: {exc}",
+                errno=err_no,
+                timeout=True,
+            ) from exc
+        if err_no in _LIBUSB_OVERFLOW_ERRNOS or backend_code == -8 or "overflow" in msg_low:
+            self._rx_buf.clear()
+            if self._dev is not None and self._ep_in is not None:
+                addr = getattr(self._ep_in, "bEndpointAddress", None)
+                if addr is not None:
+                    try:
+                        self._dev.clear_halt(addr)
+                    except Exception:
+                        pass
+            raise EpsonTransportError(
+                f"Epson libusb {op_label} 실패: {exc}",
+                errno=err_no,
+                aborted=True,
+            ) from exc
+        if err_no in _LIBUSB_PIPE_ERRNOS or backend_code == -9 or "pipe" in msg_low:
+            self._rx_buf.clear()
+            raise EpsonTransportError(
+                f"Epson libusb {op_label} 실패: {exc}",
+                errno=err_no,
+                aborted=True,
+            ) from exc
+        self.close()
+        raise EpsonTransportError(
+            f"Epson libusb {op_label} 실패: {exc}",
+            errno=err_no,
+            disconnected=True,
+        ) from exc
+
+    def _aligned_req_size(self, needed: int) -> int:
+        max_pkt = max(64, int(self._max_packet_size or 512))
+        req = ((max(1, int(needed)) + max_pkt - 1) // max_pkt) * max_pkt
+        return min(65536, max(max_pkt, req))
+
     def write(self, data: bytes) -> int:
-        if self._ep_out is None:
-            raise EpsonTransportError("Epson libusb 장치가 열려 있지 않습니다.", disconnected=True)
-        try:
-            return int(self._ep_out.write(data, timeout=self._write_timeout_s * 1000))
-        except Exception as exc:
-            self.close()
-            raise EpsonTransportError(f"Epson libusb 쓰기 실패: {exc}", disconnected=True) from exc
+        with self._io_lock:
+            if self._ep_out is None:
+                raise EpsonTransportError("Epson libusb 장치가 열려 있지 않습니다.", disconnected=True)
+            # Clear stale unread tail bytes before starting a new half-duplex command.
+            self._rx_buf.clear()
+            try:
+                return int(self._ep_out.write(data, timeout=max(1, self._write_timeout_s) * 1000))
+            except Exception as exc:
+                self._raise_libusb_error("쓰기", exc)
+                raise  # unreachable
 
     def read(self, size: int, exact: bool = False) -> bytes:
-        if self._ep_in is None:
-            raise EpsonTransportError("Epson libusb 장치가 열려 있지 않습니다.", disconnected=True)
-        if size <= 0:
-            return b""
-        try:
-            if not exact:
-                return bytes(self._ep_in.read(size, timeout=self._read_timeout_s * 1000))
-            chunks: list[bytes] = []
-            remaining = int(size)
-            while remaining > 0:
-                pkt = bytes(self._ep_in.read(remaining, timeout=self._read_timeout_s * 1000))
-                if not pkt:
-                    break
-                chunks.append(pkt)
-                remaining -= len(pkt)
-            return b"".join(chunks)
-        except Exception as exc:
-            self.close()
-            raise EpsonTransportError(f"Epson libusb 읽기 실패: {exc}", disconnected=True) from exc
+        with self._io_lock:
+            if self._ep_in is None:
+                raise EpsonTransportError("Epson libusb 장치가 열려 있지 않습니다.", disconnected=True)
+            if size <= 0:
+                return b""
+            want = int(size)
+            timeout_ms = max(1, self._read_timeout_s) * 1000
+            try:
+                if not exact:
+                    if not self._rx_buf:
+                        pkt = bytes(self._ep_in.read(self._aligned_req_size(want), timeout=timeout_ms))
+                        self._rx_buf.extend(pkt)
+                    take = min(want, len(self._rx_buf))
+                    out = bytes(self._rx_buf[:take])
+                    del self._rx_buf[:take]
+                    return out
+                while len(self._rx_buf) < want:
+                    needed = want - len(self._rx_buf)
+                    pkt = bytes(self._ep_in.read(self._aligned_req_size(needed), timeout=timeout_ms))
+                    if not pkt:
+                        break
+                    self._rx_buf.extend(pkt)
+                take = min(want, len(self._rx_buf))
+                out = bytes(self._rx_buf[:take])
+                del self._rx_buf[:take]
+                return out
+            except Exception as exc:
+                self._raise_libusb_error("읽기", exc)
+                raise  # unreachable
 
 
 def discover_epson_scanners(include_all_epson: bool = False) -> list[EpsonDeviceSummary]:
