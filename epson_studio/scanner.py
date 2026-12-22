@@ -285,6 +285,9 @@ class EpsonScanner(EpsonScannerBase):
     def _drain_short_reply(self, max_chunks: int = 8) -> bytes:
         """Drain pending Bulk-IN bytes using current short timeout without leaking stale handles."""
         drained: list[bytes] = []
+        buffered = self.transport.flush_rx_buffer()
+        if buffered:
+            drained.append(buffered)
         for _ in range(max_chunks):
             try:
                 chunk = self.transport.read(65536, exact=False)
@@ -409,6 +412,32 @@ class EpsonScanner(EpsonScannerBase):
                 except EpsonTransportError:
                     recovered = False
 
+            # Stage 3b: libusb-only low-level USB device reset when soft handle reopen still fails
+            if not recovered:
+                try:
+                    if self.transport.reset_device():
+                        stage = "usb_device_reset"
+                        self._identity = None
+                        self._status = None
+                        self._settle_delay(self.REOPEN_RECOVERY_DELAY_S, cancel_event)
+                        summary = self.open()
+                        if summary.product_code in EPSON_PROFILES:
+                            self.profile = EPSON_PROFILES[summary.product_code]
+                        self.transport.set_timeouts(2, 2, 2)
+                        d5 = self._drain_short_reply(max_chunks=8)
+                        if d5:
+                            drained_all.append(d5)
+                        recovered, fsf_hex = self._probe_fs_status_ok()
+                        if not recovered and self.transport.is_open:
+                            self.transport.write(bytes([CAN]))
+                            d6 = self._drain_short_reply(max_chunks=8)
+                            if d6:
+                                drained_all.append(d6)
+                            self._settle_delay(self.RECOVERY_STEP_SETTLE_S, cancel_event)
+                            recovered, fsf_hex = self._probe_fs_status_ok()
+                except EpsonTransportError:
+                    recovered = False
+
             drained_bytes = b"".join(drained_all)
             append_scan_debug_log(
                 "epson_can_session_recovery",
@@ -447,7 +476,7 @@ class EpsonScanner(EpsonScannerBase):
                 self.close()
                 append_scan_debug_log(
                     "epson_usb_auto_recover",
-                    {"op": op_name, "winerror": exc.winerror, "error": str(exc)},
+                    {"op": op_name, "winerror": exc.winerror, "errno": exc.errno, "error": str(exc)},
                 )
                 self._settle_delay(self.RECONNECT_SETTLE_S)
                 self.open()
@@ -459,7 +488,7 @@ class EpsonScanner(EpsonScannerBase):
             if last_exc is not None and (last_exc.is_aborted or last_exc.is_timeout):
                 append_scan_debug_log(
                     "epson_usb_auto_recover",
-                    {"op": op_name, "winerror": last_exc.winerror, "error": str(last_exc)},
+                    {"op": op_name, "winerror": last_exc.winerror, "errno": last_exc.errno, "error": str(last_exc)},
                 )
                 if self.recover_stuck_session():
                     self._settle_delay(self.POST_RECOVERY_RETRY_SETTLE_S)
@@ -470,10 +499,16 @@ class EpsonScanner(EpsonScannerBase):
                         last_exc = retry_exc
                 if last_exc is not None:
                     self.close()
-                    we = f" (WinError={last_exc.winerror})" if last_exc.winerror is not None else ""
+                    if last_exc.winerror is not None:
+                        err_tag = f" (WinError={last_exc.winerror})"
+                    elif last_exc.errno is not None:
+                        err_tag = f" (Errno={last_exc.errno})"
+                    else:
+                        err_tag = ""
                     raise EpsonTransportError(
-                        f"스캐너 USB 펌웨어가 응답하지 않습니다. 스캐너 전원을 껐다 켠 뒤 '연결 / 진단'을 눌러주세요.{we}",
+                        f"스캐너 USB 펌웨어가 응답하지 않습니다. 스캐너 전원을 껐다 켠 뒤 '연결 / 진단'을 눌러주세요.{err_tag}",
                         winerror=last_exc.winerror,
+                        errno=last_exc.errno,
                         disconnected=last_exc.is_disconnected,
                         aborted=last_exc.is_aborted,
                         timeout=last_exc.is_timeout,
@@ -559,7 +594,13 @@ class EpsonScanner(EpsonScannerBase):
                     except EpsonTransportError as exc:
                         if exc.is_disconnected and not (exc.is_timeout or exc.is_aborted):
                             raise
-                        return None, f"transient_err:winerror={exc.winerror}", exc.winerror
+                        if exc.winerror is not None:
+                            reason = f"transient_err:winerror={exc.winerror}"
+                        elif exc.errno is not None:
+                            reason = f"transient_err:errno={exc.errno}"
+                        else:
+                            reason = "transient_err:timeout"
+                        return None, reason, exc.winerror
                     if not part:
                         break
                     raw += part
@@ -574,7 +615,13 @@ class EpsonScanner(EpsonScannerBase):
         except EpsonTransportError as exc:
             if exc.is_disconnected and not (exc.is_timeout or exc.is_aborted):
                 raise
-            return None, f"transient_err:winerror={exc.winerror}", exc.winerror
+            if exc.winerror is not None:
+                reason = f"transient_err:winerror={exc.winerror}"
+            elif exc.errno is not None:
+                reason = f"transient_err:errno={exc.errno}"
+            else:
+                reason = "transient_err:timeout"
+            return None, reason, exc.winerror
         finally:
             try:
                 if self.transport.is_open:
@@ -616,7 +663,7 @@ class EpsonScanner(EpsonScannerBase):
             st, transient_reason, transient_winerror = self._query_status_nondestructive()
             if st is None:
                 consecutive_transient += 1
-                if transient_winerror is not None:
+                if transient_winerror is not None or transient_reason.startswith("transient_err:"):
                     consecutive_io_errors += 1
                 else:
                     consecutive_io_errors = 0
@@ -638,8 +685,18 @@ class EpsonScanner(EpsonScannerBase):
                     raise EpsonTransportError(
                         f"Epson 램프 예열 상태 조회 실패({transient_reason}, {elapsed:.0f}s)",
                         winerror=transient_winerror,
-                        timeout=(transient_winerror == 121 or transient_winerror is None),
-                        aborted=(transient_winerror == 995),
+                        timeout=(
+                            transient_winerror == 121
+                            or transient_winerror is None
+                            or "errno=60" in transient_reason
+                            or "errno=110" in transient_reason
+                        ),
+                        aborted=(
+                            transient_winerror == 995
+                            or "errno=84" in transient_reason
+                            or "errno=75" in transient_reason
+                            or "errno=32" in transient_reason
+                        ),
                     )
                 if cancel_event is not None:
                     cancel_event.wait(poll_interval_s)
@@ -825,7 +882,7 @@ class EpsonScanner(EpsonScannerBase):
                     )
                     append_scan_debug_log(
                         "epson_fsg_auto_retry",
-                        {"label": label, "winerror": exc.winerror, "recovered": recovered},
+                        {"label": label, "winerror": exc.winerror, "errno": exc.errno, "recovered": recovered},
                     )
                     if recovered:
                         if progress_cb is not None:
@@ -1087,6 +1144,12 @@ class EpsonScanner(EpsonScannerBase):
                     f"ESC/I-2 FS G 잘못된 블록 헤더(STX=0x{hdr.stx:02x}, hex={hdr_raw.hex(' ')}): {label}"
                 )
             if hdr.is_empty_error:
+                trailing = self.transport.flush_rx_buffer()
+                if trailing:
+                    append_scan_debug_log(
+                        "epson_fsg_trailing_bytes_flushed",
+                        {"label": label, "status": hdr.status, "trailing_hex": trailing.hex(" ")},
+                    )
                 self._settle_delay(self.STATUS_146_PRE_PROBE_SETTLE_S, cancel_event)
                 st, transient_reason, _ = self._query_status_nondestructive()
                 if st is None and hdr.status == 146:

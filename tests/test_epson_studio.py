@@ -3975,6 +3975,249 @@ class TestEpsonStudioGui(unittest.TestCase):
         avg_lock = float(np.mean(lock_lums))
         self.assertLess(abs(avg_lock - avg_unlock), 18.0)
 
+    def test_libusb_aligned_buffered_read_prevents_overflow_and_flushes_status146_trailing_ack(self) -> None:
+        from epson_studio.transport import EpsonLibUsbTransport
+
+        w_px, h_px = 4, 2
+        expected_rgb = np.arange(h_px * w_px * 3, dtype="<u2").reshape((h_px, w_px, 3))
+        row_bytes = w_px * 3 * 2  # 24 bytes/row -> total 48B + 1B err = 49B (not multiple of 512)
+        hdr_146_plus_ack = bytes.fromhex("029200000000000000000000000006")  # 15B real macOS GT-X900 reply
+        hdr_ok = struct.pack("<BBIII", STX, 0x12, row_bytes * h_px, 1, 0)
+        block_ok = expected_rgb.tobytes() + b"\x00"
+        fsf_warm = bytes.fromhex("0300c000000000000080000000000000")
+        fsf_ready = bytes.fromhex("0100c000000000000080000000000000")
+
+        class _OverflowErr(OSError):
+            errno = 84
+
+        class _StrictEpIn:
+            wMaxPacketSize = 512
+            bEndpointAddress = 0x81
+
+            def __init__(self) -> None:
+                self.packets: list[bytes] = []
+                self.read_sizes: list[int] = []
+
+            def read(self, size: int, timeout: int = 1000) -> bytes:
+                self.read_sizes.append(int(size))
+                if size % 512 != 0:
+                    raise _OverflowErr("[Errno 84] Overflow (unaligned request)")
+                if not self.packets:
+                    return b""
+                pkt = self.packets.pop(0)
+                if size < len(pkt):
+                    raise _OverflowErr("[Errno 84] Overflow (buffer smaller than packet)")
+                return pkt
+
+        class _MockEpOut:
+            bEndpointAddress = 0x02
+
+            def __init__(self, ep_in: _StrictEpIn) -> None:
+                self.ep_in = ep_in
+                self.fsg_calls = 0
+                self.fsf_calls = 0
+
+            def write(self, data: bytes, timeout: int = 1000) -> int:
+                payload = bytes(data)
+                if payload == CMD_FS_SET_PARAMS or len(payload) == 64:
+                    self.ep_in.packets.append(bytes([ACK]))
+                elif payload == CMD_FS_SCAN:
+                    self.fsg_calls += 1
+                    if self.fsg_calls == 1:
+                        self.ep_in.packets.append(hdr_146_plus_ack)
+                    else:
+                        self.ep_in.packets.append(hdr_ok)
+                        self.ep_in.packets.append(block_ok)
+                elif payload == CMD_FS_STATUS:
+                    self.fsf_calls += 1
+                    self.ep_in.packets.append(fsf_warm if self.fsf_calls == 1 else fsf_ready)
+                return len(payload)
+
+        class _MockDev:
+            def clear_halt(self, addr: int) -> None:
+                return
+
+            def reset(self) -> None:
+                return
+
+        tr = EpsonLibUsbTransport(device_path="libusb:0:9")
+        tr._dev = _MockDev()
+        tr._ep_in = _StrictEpIn()
+        tr._ep_out = _MockEpOut(tr._ep_in)
+        tr._max_packet_size = 512
+        tr.summary = EpsonDeviceSummary(
+            device_path="libusb:0:9",
+            model_name="GT-X900",
+            product_code="V700",
+            max_packet_size=512,
+        )
+
+        sc = EpsonScanner(tr)
+        delays: list[float] = []
+        sc._settle_delay = lambda secs, cancel_event=None: delays.append(float(secs))  # type: ignore[method-assign]
+        orig_wait = sc.wait_until_warm
+        wait_init_flags: list[bool] = []
+
+        def _spy_wait(**kw):
+            wait_init_flags.append(bool(kw.get("initial_delay", False)))
+            return orig_wait(poll_interval_s=0.001, **kw)
+
+        sc.wait_until_warm = _spy_wait  # type: ignore[method-assign]
+
+        raw = sc._run_esci2_pass(
+            x_px=0, y_px=0, w_px=w_px, h_px=h_px, dpi=150,
+            color_mode="rgb", film_type="color_negative",
+            cancel_event=None, progress_cb=None, label="mock-libusb-150",
+        )
+        np.testing.assert_array_equal(unpack_epson_16bit_rgb(raw, w_px, h_px), expected_rgb)
+        self.assertTrue(tr._ep_in.read_sizes)
+        self.assertTrue(all(sz % 512 == 0 for sz in tr._ep_in.read_sizes))
+        self.assertEqual(tr._ep_out.fsg_calls, 2)
+        self.assertEqual(tr._ep_out.fsf_calls, 2)
+        self.assertEqual(wait_init_flags, [True])
+
+    def test_libusb_timeout_overflow_recovery_clear_halt_and_device_reset(self) -> None:
+        from epson_studio.transport import EpsonLibUsbTransport
+
+        real_v700_fs_i = bytes.fromhex(
+            "42380000c01200001900000000320000609f0000609f000060db000000000000"
+            "00000000a06e0000e0b50000870047542d58393030202020202020202020312e"
+            "303610100096000080bb000000000000"
+        )
+        fsf_ready = bytes.fromhex("0100c000000000000080000000000000")
+
+        class _TimeoutErr(OSError):
+            errno = 60
+
+        class _OverflowErr(OSError):
+            errno = 84
+
+        class _PipeErr(OSError):
+            errno = 32
+
+        # 1. Errno 60 keeps handle open, is_timeout=True, is_disconnected=False -> _drain_short_reply breaks & FS F succeeds
+        class _TimeoutEpIn:
+            wMaxPacketSize = 512
+            bEndpointAddress = 0x81
+
+            def __init__(self) -> None:
+                self.packets: list[bytes] = []
+
+            def read(self, size: int, timeout: int = 1000) -> bytes:
+                if not self.packets:
+                    raise _TimeoutErr("[Errno 60] Operation timed out")
+                return self.packets.pop(0)
+
+        class _SimpleEpOut:
+            bEndpointAddress = 0x02
+
+            def __init__(self, ep_in: _TimeoutEpIn) -> None:
+                self.ep_in = ep_in
+
+            def write(self, data: bytes, timeout: int = 1000) -> int:
+                if bytes(data) == CMD_FS_STATUS:
+                    self.ep_in.packets.append(fsf_ready)
+                return len(data)
+
+        class _SpyDev:
+            def __init__(self) -> None:
+                self.clear_halt_addrs: list[int] = []
+                self.reset_calls = 0
+
+            def clear_halt(self, addr: int) -> None:
+                self.clear_halt_addrs.append(int(addr))
+
+            def reset(self) -> None:
+                self.reset_calls += 1
+
+        tr1 = EpsonLibUsbTransport(device_path="libusb:0:9")
+        tr1._dev = _SpyDev()
+        tr1._ep_in = _TimeoutEpIn()
+        tr1._ep_out = _SimpleEpOut(tr1._ep_in)
+        tr1.summary = EpsonDeviceSummary(device_path="libusb:0:9", model_name="GT-X900", product_code="V700")
+        with self.assertRaises(EpsonTransportError) as ctx_tmo:
+            tr1.read(14, exact=False)
+        self.assertTrue(ctx_tmo.exception.is_timeout)
+        self.assertFalse(ctx_tmo.exception.is_disconnected)
+        self.assertEqual(ctx_tmo.exception.errno, 60)
+        self.assertTrue(tr1.is_open)
+
+        sc1 = EpsonScanner(tr1)
+        sc1._settle_delay = lambda secs, cancel_event=None: None  # type: ignore[method-assign]
+        self.assertTrue(sc1.recover_stuck_session())
+        self.assertTrue(tr1.is_open)
+
+        # 2. Errno 84 Overflow & Errno 32 Pipe classify as is_aborted=True; overflow clears halt
+        with self.assertRaises(EpsonTransportError) as ctx_ovf:
+            tr1._raise_libusb_error("읽기", _OverflowErr("[Errno 84] Overflow"))
+        self.assertTrue(ctx_ovf.exception.is_aborted)
+        self.assertEqual(ctx_ovf.exception.errno, 84)
+        self.assertIn(0x81, tr1._dev.clear_halt_addrs)
+
+        with self.assertRaises(EpsonTransportError) as ctx_pipe:
+            tr1._raise_libusb_error("읽기", _PipeErr("[Errno 32] Pipe error"))
+        self.assertTrue(ctx_pipe.exception.is_aborted)
+        self.assertEqual(ctx_pipe.exception.errno, 32)
+
+        # 3. Full recovery: clear_halt + soft reopen fail -> Stage 3b dev.reset() recovers FS I cleanly
+        class _ResetNeededLibUsb(EpsonLibUsbTransport):
+            def __init__(self) -> None:
+                super().__init__(device_path="libusb:0:9")
+                self.did_reset = False
+                self.clear_halt_calls = 0
+                self.reset_device_calls = 0
+                self._rx = bytearray()
+                self.summary = EpsonDeviceSummary(device_path="libusb:0:9", model_name="GT-X900", product_code="V700")
+                self._opened = True
+
+            @property
+            def is_open(self) -> bool:
+                return self._opened
+
+            def open(self) -> EpsonDeviceSummary:
+                self._opened = True
+                self.summary = EpsonDeviceSummary(device_path="libusb:0:9", model_name="GT-X900", product_code="V700")
+                return self.summary
+
+            def close(self) -> None:
+                self._opened = False
+                self._rx.clear()
+
+            def reset_pipe(self) -> bool:
+                self.clear_halt_calls += 1
+                return True
+
+            def reset_device(self) -> bool:
+                self.reset_device_calls += 1
+                self.did_reset = True
+                self.close()
+                return True
+
+            def write(self, data: bytes) -> int:
+                if not self.did_reset:
+                    raise EpsonTransportError("Epson libusb 쓰기 실패: [Errno 60] Operation timed out", errno=60, timeout=True)
+                if bytes(data) == CMD_FS_IDENTITY:
+                    self._rx.extend(real_v700_fs_i)
+                elif bytes(data) == CMD_FS_STATUS:
+                    self._rx.extend(fsf_ready)
+                return len(data)
+
+            def read(self, size: int, exact: bool = False) -> bytes:
+                if not self.did_reset:
+                    raise EpsonTransportError("Epson libusb 읽기 실패: [Errno 60] Operation timed out", errno=60, timeout=True)
+                out = bytes(self._rx[:size])
+                del self._rx[:size]
+                return out
+
+        tr2 = _ResetNeededLibUsb()
+        sc2 = EpsonScanner(tr2)
+        sc2.REOPEN_RECOVERY_DELAY_S = 0.001
+        sc2._settle_delay = lambda secs, cancel_event=None: None  # type: ignore[method-assign]
+        ident = sc2.query_identity()
+        self.assertEqual(ident.model_name, "GT-X900")
+        self.assertGreaterEqual(tr2.clear_halt_calls, 1)
+        self.assertEqual(tr2.reset_device_calls, 1)
+
 
 if __name__ == "__main__":
     unittest.main()
