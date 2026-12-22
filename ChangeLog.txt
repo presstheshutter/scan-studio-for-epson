@@ -1,6 +1,6 @@
 # ChangeLog — Scan Studio for Epson
 
-## [Unreleased]
+## [v0.3.0] - 2026-12-23
 
 ### Tab 1 프리뷰 · 프레임 편집
 - **프레임 자유 회전·다중 선택·추가/제거**: `epson_studio/gui/flatbed_canvas.py`, `epson_studio/frame_geometry.py`
@@ -14,10 +14,10 @@
 - **홀더 컬러·노출 잠금 및 오버뷰**: 안전 내부 마진·유효 필름 마스크 통합, 잠금 ON/OFF 밝기 일치, 홀더 경계 반음영 번짐 제거.
 - **UI**: Tab 2 슬라이더 수치 표시·방향 통일·더블클릭 초기화, 저장 옵션/로그 패널 자동 확대 방지.
 
-### USB 안정성
-- `epson_studio/scanner.py`, `epson_studio/transport.py`
-  - 세션 복구 순서 교정(비파괴 핸들 재오픈 우선, `reset_pipe` 최후 수단), `FS G` 블록 읽기 타임아웃 60s, 세로 스트립 원샷 예산 350 MiB, RGB→IR 전환·컷 간 안정화 딜레이, macOS `libusb` 정렬 읽기/`errno` 복구.
-  - 규격서 `docs/ESCI2_SIGNAL_SPEC.md` 동기화.
+### USB 안정성 · 릴리즈 정비
+- `epson_studio/scanner.py`, `epson_studio/transport.py`, `epson_studio/gui/workers.py`
+  - 세션 복구 순서 교정(비파괴 핸들 재오픈 우선, `reset_pipe` 최후 수단), `FS G` 블록 읽기 타임아웃 60s, 세로 스트립 원샷 예산 350 MiB, RGB→IR 전환·컷 간 안정화 딜레이, 2단계 배치 IR 스캔, macOS `libusb` 정렬 읽기/`errno` 복구.
+  - 규격서 `docs/ESCI2_SIGNAL_SPEC.md`, 릴리즈 스킬 `.agents/skills/epson-release-cut/SKILL.md` 및 `AGENTS.md` 선확인 규칙 동기화.
 
 ### 회귀 테스트
 - `python -m unittest discover -s tests -v`: **63건 전체 통과**.
