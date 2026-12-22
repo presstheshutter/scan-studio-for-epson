@@ -195,6 +195,10 @@ class EpsonScanner(EpsonScannerBase):
     STATUS_146_RETRY_DELAY_S: float = 2.5
     IR_STATUS_146_RETRY_DELAY_S: float = 2.5
     REOPEN_RECOVERY_DELAY_S: float = 1.5
+    RECOVERY_STEP_SETTLE_S: float = 0.3
+    POST_RECOVERY_RETRY_SETTLE_S: float = 0.5
+    RECONNECT_SETTLE_S: float = 0.5
+    STATUS_146_PRE_PROBE_SETTLE_S: float = 0.3
 
     def _set_transport_timeouts(self, read_s: int, write_s: int, event_s: int = 5) -> None:
         if not self.transport.is_open:
@@ -340,6 +344,7 @@ class EpsonScanner(EpsonScannerBase):
                 d1 = self._drain_short_reply(max_chunks=16)
                 if d1:
                     drained_all.append(d1)
+                self._settle_delay(self.RECOVERY_STEP_SETTLE_S, cancel_event)
                 recovered, fsf_hex = self._probe_fs_status_ok()
                 if not recovered and fsf_hex == "15":
                     # Still NAK after CAN: try ESC @ soft reset
@@ -348,6 +353,7 @@ class EpsonScanner(EpsonScannerBase):
                     d_rst = self._drain_short_reply(max_chunks=2)
                     if d_rst:
                         drained_all.append(d_rst)
+                    self._settle_delay(self.RECOVERY_STEP_SETTLE_S, cancel_event)
                     recovered, fsf_hex = self._probe_fs_status_ok()
             except EpsonTransportError:
                 recovered = False
@@ -360,6 +366,7 @@ class EpsonScanner(EpsonScannerBase):
                         self.open()
                         self.transport.set_timeouts(2, 2, 2)
                     self.transport.reset_pipe()
+                    self._settle_delay(self.RECOVERY_STEP_SETTLE_S, cancel_event)
                     d_pre = self._drain_short_reply(max_chunks=16)
                     if d_pre:
                         drained_all.append(d_pre)
@@ -370,6 +377,7 @@ class EpsonScanner(EpsonScannerBase):
                     d2 = self._drain_short_reply(max_chunks=16)
                     if d2:
                         drained_all.append(d2)
+                    self._settle_delay(self.RECOVERY_STEP_SETTLE_S, cancel_event)
                     recovered, fsf_hex = self._probe_fs_status_ok()
                 except EpsonTransportError:
                     recovered = False
@@ -396,6 +404,7 @@ class EpsonScanner(EpsonScannerBase):
                         d4 = self._drain_short_reply(max_chunks=8)
                         if d4:
                             drained_all.append(d4)
+                        self._settle_delay(self.RECOVERY_STEP_SETTLE_S, cancel_event)
                         recovered, fsf_hex = self._probe_fs_status_ok()
                 except EpsonTransportError:
                     recovered = False
@@ -440,6 +449,7 @@ class EpsonScanner(EpsonScannerBase):
                     "epson_usb_auto_recover",
                     {"op": op_name, "winerror": exc.winerror, "error": str(exc)},
                 )
+                self._settle_delay(self.RECONNECT_SETTLE_S)
                 self.open()
                 try:
                     raw = _exchange()
@@ -452,6 +462,7 @@ class EpsonScanner(EpsonScannerBase):
                     {"op": op_name, "winerror": last_exc.winerror, "error": str(last_exc)},
                 )
                 if self.recover_stuck_session():
+                    self._settle_delay(self.POST_RECOVERY_RETRY_SETTLE_S)
                     try:
                         raw = _exchange()
                         last_exc = None
@@ -474,7 +485,8 @@ class EpsonScanner(EpsonScannerBase):
 
         assert raw is not None
         if raw == bytes([NAK]) or len(raw) < 16:
-            self.recover_stuck_session()
+            if self.recover_stuck_session():
+                self._settle_delay(self.POST_RECOVERY_RETRY_SETTLE_S)
             try:
                 raw = _exchange()
             except EpsonTransportError as exc:
@@ -818,6 +830,7 @@ class EpsonScanner(EpsonScannerBase):
                     if recovered:
                         if progress_cb is not None:
                             progress_cb(0.0, f"{label} (USB 복구 후 재시도 중...)")
+                        self._settle_delay(self.POST_RECOVERY_RETRY_SETTLE_S, cancel_event)
                         continue
                 raise
         raise EpsonTransportError(f"ESC/I-2 스캔 재시도 실패: {label}")
@@ -929,7 +942,7 @@ class EpsonScanner(EpsonScannerBase):
                         self._drain_short_reply(max_chunks=4)
                     except EpsonTransportError:
                         pass
-                    time.sleep(0.5)
+                    self._settle_delay(0.5, cancel_event)
                     continue
                 if len(ack) != 1 or ack[0] != ACK:
                     raise EpsonTransportError(
@@ -996,6 +1009,7 @@ class EpsonScanner(EpsonScannerBase):
                         "epson_usb_auto_recover",
                         {"op": "esci2_handshake", "label": label, "winerror": exc.winerror, "error": str(exc)},
                     )
+                    self._settle_delay(self.RECONNECT_SETTLE_S, cancel_event)
                     self.open()
                     continue
                 raise
@@ -1073,6 +1087,7 @@ class EpsonScanner(EpsonScannerBase):
                     f"ESC/I-2 FS G 잘못된 블록 헤더(STX=0x{hdr.stx:02x}, hex={hdr_raw.hex(' ')}): {label}"
                 )
             if hdr.is_empty_error:
+                self._settle_delay(self.STATUS_146_PRE_PROBE_SETTLE_S, cancel_event)
                 st, transient_reason, _ = self._query_status_nondestructive()
                 if st is None and hdr.status == 146:
                     append_scan_debug_log(
@@ -1216,6 +1231,7 @@ class EpsonScanner(EpsonScannerBase):
                                 "is_open": self.transport.is_open,
                             },
                         )
+                        time.sleep(self.RECOVERY_STEP_SETTLE_S)
                     raise InterruptedError("사용자 요청으로 Epson 스캔이 중단되었습니다.")
 
                 if block_err != 0:

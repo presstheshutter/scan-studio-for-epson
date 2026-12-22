@@ -47,7 +47,7 @@ class FlatbedScanWorker(QThread):
     """Background worker executing Epson flatbed/TPU I/O off the UI thread."""
 
     INTER_FRAME_EXPORT_SETTLE_S: float = 1.5
-    RGB_PHASE_INTER_FRAME_SETTLE_S: float = 0.25
+    RGB_PHASE_INTER_FRAME_SETTLE_S: float = 0.35
     TWO_PHASE_RGB_BUDGET_BYTES: int = DEFAULT_RGB_BATCH_BUDGET_BYTES
     TWO_PHASE_MAX_CHUNK_FRAMES: int = DEFAULT_MAX_BATCH_CHUNK_FRAMES
 

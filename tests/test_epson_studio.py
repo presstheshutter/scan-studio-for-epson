@@ -3310,6 +3310,203 @@ class TestEpsonStudioGui(unittest.TestCase):
         QCoreApplication.processEvents()
         self.assertEqual([t for t, _ in ops], ["rgb", "rgb", "ir", "ir", "rgb", "rgb", "ir", "ir"])
 
+    def test_recovery_and_status146_backoff_delays(self) -> None:
+        from epson_studio.esci2 import CMD_ESC_RESET
+        from epson_studio.gui.workers import FlatbedScanWorker
+
+        self.assertGreaterEqual(EpsonScanner.RECOVERY_STEP_SETTLE_S, 0.3)
+        self.assertGreaterEqual(EpsonScanner.POST_RECOVERY_RETRY_SETTLE_S, 0.5)
+        self.assertGreaterEqual(EpsonScanner.RECONNECT_SETTLE_S, 0.5)
+        self.assertGreaterEqual(EpsonScanner.STATUS_146_PRE_PROBE_SETTLE_S, 0.3)
+        self.assertGreaterEqual(FlatbedScanWorker.RGB_PHASE_INTER_FRAME_SETTLE_S, 0.3)
+
+        # 1. recover_stuck_session settles after CAN, ESC @, and reset_pipe before FS F probes
+        events: list[tuple[str, float]] = []
+
+        class _BackoffRecoveryTransport(EpsonTransport):
+            def __init__(self) -> None:
+                super().__init__()
+                self._open = False
+                self._rx = bytearray()
+                self._stage_step = 0
+
+            @property
+            def is_open(self) -> bool:
+                return self._open
+
+            def open(self) -> EpsonDeviceSummary:
+                self._open = True
+                self.summary = EpsonDeviceSummary(device_path="mock://v700", model_name="GT-X900", product_code="V700")
+                return self.summary
+
+            def close(self) -> None:
+                self._open = False
+
+            def set_timeouts(self, read_s: int, write_s: int, event_s: int = 5) -> None:
+                return
+
+            def reset_pipe(self) -> bool:
+                events.append(("RESET_PIPE", 0.0))
+                return True
+
+            def reopen(self, delay_s: float = 1.5, cancel_event=None) -> EpsonDeviceSummary:
+                events.append(("REOPEN", float(delay_s)))
+                self._open = True
+                return self.open()
+
+            def write(self, data: bytes) -> int:
+                payload = bytes(data)
+                if payload == bytes([CAN]):
+                    events.append(("CAN", 0.0))
+                elif payload == CMD_ESC_RESET:
+                    events.append(("ESC_RESET", 0.0))
+                elif payload == CMD_FS_STATUS:
+                    self._stage_step += 1
+                    events.append(("FS_F", float(self._stage_step)))
+                    if self._stage_step == 1:
+                        self._rx.append(NAK)  # triggers ESC @
+                    elif self._stage_step == 2:
+                        self._rx.append(NAK)  # triggers Stage 2 reset_pipe
+                    else:
+                        self._rx.extend(bytes.fromhex("0100c000000000000080000000000000"))
+                return len(payload)
+
+            def read(self, size: int, exact: bool = False) -> bytes:
+                out = bytes(self._rx[:size])
+                del self._rx[:size]
+                return out
+
+        sc_rec = EpsonScanner(_BackoffRecoveryTransport())
+        sc_rec.open()
+        sc_rec._settle_delay = lambda secs, cancel_event=None: events.append(("DELAY", float(secs)))  # type: ignore[method-assign]
+        self.assertTrue(sc_rec.recover_stuck_session())
+
+        idx_can1 = next(i for i, e in enumerate(events) if e[0] == "CAN")
+        idx_fsf1 = next(i for i, e in enumerate(events) if e == ("FS_F", 1.0))
+        idx_esc = next(i for i, e in enumerate(events) if e[0] == "ESC_RESET")
+        idx_fsf2 = next(i for i, e in enumerate(events) if e == ("FS_F", 2.0))
+        idx_rst = next(i for i, e in enumerate(events) if e[0] == "RESET_PIPE")
+        idx_can2 = next(i for i in range(idx_rst + 1, len(events)) if events[i][0] == "CAN")
+        idx_fsf3 = next(i for i, e in enumerate(events) if e == ("FS_F", 3.0))
+
+        self.assertIn(("DELAY", EpsonScanner.RECOVERY_STEP_SETTLE_S), events[idx_can1:idx_fsf1])
+        self.assertIn(("DELAY", EpsonScanner.RECOVERY_STEP_SETTLE_S), events[idx_esc:idx_fsf2])
+        self.assertIn(("DELAY", EpsonScanner.RECOVERY_STEP_SETTLE_S), events[idx_rst:idx_can2])
+        self.assertIn(("DELAY", EpsonScanner.RECOVERY_STEP_SETTLE_S), events[idx_can2:idx_fsf3])
+
+        # 2. _run_esci2_pass waits POST_RECOVERY_RETRY_SETTLE_S after successful recovery before retry
+        pass_events: list[tuple[str, float]] = []
+        sc_p = EpsonScanner(EpsonTransport())
+        sc_p._settle_delay = lambda secs, cancel_event=None: pass_events.append(("DELAY", float(secs)))  # type: ignore[method-assign]
+        attempts = 0
+
+        def _fake_once(**_kw):
+            nonlocal attempts
+            attempts += 1
+            pass_events.append(("ONCE", float(attempts)))
+            if attempts == 1:
+                raise EpsonTransportError("timeout", winerror=121, timeout=True)
+            return b"\x00" * 12
+
+        sc_p._run_esci2_pass_once = _fake_once  # type: ignore[method-assign]
+        sc_p.recover_stuck_session = lambda cancel_event=None: (pass_events.append(("RECOVER", 0.0)) or True)  # type: ignore[method-assign]
+        sc_p._run_esci2_pass(
+            x_px=0, y_px=0, w_px=2, h_px=1, dpi=300,
+            color_mode="rgb", film_type="color_negative",
+            cancel_event=None, progress_cb=None, label="mock-post-rec",
+        )
+        self.assertEqual(
+            pass_events,
+            [("ONCE", 1.0), ("RECOVER", 0.0), ("DELAY", EpsonScanner.POST_RECOVERY_RETRY_SETTLE_S), ("ONCE", 2.0)],
+        )
+
+        # 3. 02 92 waits STATUS_146_PRE_PROBE_SETTLE_S before first FS F, and FS W NAK delay is cancellable
+        s146_events: list[tuple[str, float]] = []
+        w_px = mm_to_epson_px(2.0, 300)
+        h_px = mm_to_epson_px(2.0, 300)
+        hdr_146 = bytes.fromhex("0292000000000000000000000000")
+        hdr_ok = struct.pack("<BBIII", STX, 0x12, w_px * h_px * 3 * 2, 1, 0)
+        blk_ok = np.zeros((h_px, w_px, 3), dtype="<u2").tobytes() + b"\x00"
+        fsf_ready = bytes.fromhex("0100c000000000000080000000000000")
+
+        class _PreProbeTransport(EpsonTransport):
+            def __init__(self, *, nak_fsw: bool = False) -> None:
+                super().__init__()
+                self._open = False
+                self._rx = bytearray()
+                self._fsg = 0
+                self._nak_fsw = nak_fsw
+
+            @property
+            def is_open(self) -> bool:
+                return self._open
+
+            def open(self) -> EpsonDeviceSummary:
+                self._open = True
+                self.summary = EpsonDeviceSummary(device_path="mock://v700", model_name="GT-X900", product_code="V700")
+                return self.summary
+
+            def close(self) -> None:
+                self._open = False
+
+            def set_timeouts(self, read_s: int, write_s: int, event_s: int = 5) -> None:
+                return
+
+            def write(self, data: bytes) -> int:
+                payload = bytes(data)
+                if payload == CMD_FS_SET_PARAMS:
+                    self._rx.append(NAK if self._nak_fsw else ACK)
+                elif len(payload) == 64:
+                    self._rx.append(ACK)
+                elif payload == CMD_FS_SCAN:
+                    self._fsg += 1
+                    if self._fsg == 1:
+                        s146_events.append(("FS_G_146", 0.0))
+                        self._rx.extend(hdr_146)
+                    else:
+                        s146_events.append(("FS_G_OK", 0.0))
+                        self._rx.extend(hdr_ok)
+                        self._rx.extend(blk_ok)
+                elif payload == CMD_FS_STATUS:
+                    s146_events.append(("FS_F", 0.0))
+                    self._rx.extend(fsf_ready)
+                return len(payload)
+
+            def read(self, size: int, exact: bool = False) -> bytes:
+                out = bytes(self._rx[:size])
+                del self._rx[:size]
+                return out
+
+        sc_146 = EpsonScanner(_PreProbeTransport())
+        sc_146.open()
+        sc_146._settle_delay = lambda secs, cancel_event=None: s146_events.append(("DELAY", float(secs)))  # type: ignore[method-assign]
+        sc_146._run_esci2_pass(
+            x_px=0, y_px=0, w_px=w_px, h_px=h_px, dpi=300,
+            color_mode="rgb", film_type="color_negative",
+            cancel_event=None, progress_cb=None, label="mock-pre-probe",
+        )
+        i_146 = s146_events.index(("FS_G_146", 0.0))
+        i_fsf = s146_events.index(("FS_F", 0.0))
+        self.assertIn(("DELAY", EpsonScanner.STATUS_146_PRE_PROBE_SETTLE_S), s146_events[i_146:i_fsf])
+
+        cancel_ev = threading.Event()
+        sc_nak = EpsonScanner(_PreProbeTransport(nak_fsw=True))
+        sc_nak.open()
+        orig_settle = sc_nak._settle_delay
+
+        def _cancel_on_delay(secs: float, ce=None) -> None:
+            if ce is not None:
+                ce.set()
+            orig_settle(secs, ce)
+
+        sc_nak._settle_delay = _cancel_on_delay  # type: ignore[method-assign]
+        with self.assertRaises(InterruptedError):
+            sc_nak._run_esci2_pass_once(
+                x_px=0, y_px=0, w_px=w_px, h_px=h_px, dpi=300,
+                color_mode="rgb", film_type="color_negative",
+                cancel_event=cancel_ev, progress_cb=None, label="mock-nak-cancel",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

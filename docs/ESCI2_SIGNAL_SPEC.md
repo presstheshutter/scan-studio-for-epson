@@ -27,8 +27,12 @@
 | `STATUS_146_RETRY_DELAY_S` | `2.5 s` | `status=146` 수신(비예열 상태) 재시도 대기 | `scanner.py:195` |
 | `IR_STATUS_146_RETRY_DELAY_S` | `2.5 s` | IR 모드 `status=146` 재시도/예열 후 대기 | `scanner.py:196` |
 | `REOPEN_RECOVERY_DELAY_S` | `1.5 s` | 핸들 `close() → open()` 재오픈 및 비동기 헤더 재동기화 대기 | `scanner.py:197` |
+| `RECOVERY_STEP_SETTLE_S` | `0.3 s` | `recover_stuck_session` 내 `CAN` / `ESC @` / `reset_pipe` / 블록 경계 취소 `CAN` 직후 안정화 대기 | `scanner.py:198` |
+| `POST_RECOVERY_RETRY_SETTLE_S` | `0.5 s` | 세션 복구 성공 직후 다음 명령/패스 재시도 전 안정화 대기 | `scanner.py:199` |
+| `RECONNECT_SETTLE_S` | `0.5 s` | `is_disconnected` 복구 시 `close() → open()` 간 안정화 대기 | `scanner.py:200` |
+| `STATUS_146_PRE_PROBE_SETTLE_S` | `0.3 s` | `FS G` `status=146(02 92)` 수신 직후 첫 `FS F` 조회 전 안정화 대기 | `scanner.py:201` |
 | `INTER_FRAME_EXPORT_SETTLE_S` | `1.5 s` | 직전 컷 현상·저장 완료 후 다음 컷 USB 스캔 시작 전 대기 | `workers.py:49` |
-| `RGB_PHASE_INTER_FRAME_SETTLE_S` | `0.25 s` | 2단계 배치 1단계(RGB 연속 스캔) 컷 간 대기 | `workers.py:50` |
+| `RGB_PHASE_INTER_FRAME_SETTLE_S` | `0.35 s` | 2단계 배치 1단계(RGB 연속 스캔) 컷 간 대기 | `workers.py:50` |
 | `TWO_PHASE_RGB_BUDGET_BYTES` | `700 MiB` | 2단계 배치 묶음당 RGB 캐시 메모리 상한 | `frame_geometry.py:485` |
 | `TWO_PHASE_MAX_CHUNK_FRAMES` | `12 프레임` | 2단계 배치 묶음당 최대 프레임 수 | `frame_geometry.py:486` |
 
@@ -78,22 +82,22 @@ flowchart TD
 | 명령어/단계 | 방향 | 역할 | 정상 응답/에러 코드 | Write/Read 타임아웃 | 대기 시간(Delay/Backoff) | 재시도 횟수 | 관련 함수(파일명) |
 | :--- | :---: | :--- | :--- | :---: | :---: | :---: | :--- |
 | USB 탐색·오픈·프로브 (`IOCTL_GET_DEVICE_DESCRIPTOR`, `IOCTL_GET_PIPE_CONFIGURATION`, `IOCTL_SET_TIMEOUT`) | Host ↔ `usbscan.sys` | VID `0x04B8` / PID `0x012C`,`0x0151` 탐색, 파이프 최대 패킷 확인, 기본 타임아웃 설정 | 성공(`ok=True`) / `WinError=2,6,22,31,1117,1167` | 기본 `15s` / `120s` (event `5s`) | 없음 | `\\.\usbscan0..15` 순회 | `EpsonUsbScanTransport.discover`, `open`, `probe` (`transport.py`) |
-| `FS I` (`1C 49`) | Host → Dev → Host | 식별·광학 DPI·최대 평판/TPU1/TPU2 영역(px) 조회 (최대 80B) | 정상 `>=16B` (실기 ~80B) / `NAK(0x15)`, 짧은 응답, `WinError=121/995` | 진단 시 `5s` / `5s` (평시 `15s` / `120s`) | 없음 | `is_disconnected` 시 1회 재오픈; `NAK`/짧은 응답/`121`/`995` 시 `recover_stuck_session()` 후 1회 | `query_identity`, `_exchange_with_session_recovery` (`scanner.py`), `parse_fs_identity` (`esci2.py`) |
-| `FS F` (`1C 46`, 일반 복구형) | Host → Dev → Host | 확장 상태(TPU/덮개/예열/치명 오류) 조회 (32B 요청, 실응답 16B) | 정상 `>=16B` (`raw[0]` `0x80`=FER, `0x02`=WU) / `NAK(0x15)`, `WinError=121/995` | 진단 시 `5s` / `5s` (평시 `15s` / `120s`) | 없음 | `is_disconnected` 시 1회 재오픈; 비정상 시 `recover_stuck_session()` 후 1회 | `query_status`, `_exchange_with_session_recovery` (`scanner.py`), `parse_fs_status` (`esci2.py`) |
+| `FS I` (`1C 49`) | Host → Dev → Host | 식별·광학 DPI·최대 평판/TPU1/TPU2 영역(px) 조회 (최대 80B) | 정상 `>=16B` (실기 ~80B) / `NAK(0x15)`, 짧은 응답, `WinError=121/995` | 진단 시 `5s` / `5s` (평시 `15s` / `120s`) | 재오픈 전 `0.5s`, 복구 성공 후 `0.5s` | `is_disconnected` 시 1회 재오픈; `NAK`/짧은 응답/`121`/`995` 시 `recover_stuck_session()` 후 1회 | `query_identity`, `_exchange_with_session_recovery` (`scanner.py`), `parse_fs_identity` (`esci2.py`) |
+| `FS F` (`1C 46`, 일반 복구형) | Host → Dev → Host | 확장 상태(TPU/덮개/예열/치명 오류) 조회 (32B 요청, 실응답 16B) | 정상 `>=16B` (`raw[0]` `0x80`=FER, `0x02`=WU) / `NAK(0x15)`, `WinError=121/995` | 진단 시 `5s` / `5s` (평시 `15s` / `120s`) | 재오픈 전 `0.5s`, 복구 성공 후 `0.5s` | `is_disconnected` 시 1회 재오픈; 비정상 시 `recover_stuck_session()` 후 1회 | `query_status`, `_exchange_with_session_recovery` (`scanner.py`), `parse_fs_status` (`esci2.py`) |
 | `FS F` (`1C 46`, 비파괴 예열 폴링) | Host → Dev → Host | 예열 대기 중 `CAN`/`reset_pipe` 없이 상태 폴링 + `1~15B` 분할 패킷 재조립 | 정상 `>=16B` (`!= NAK`) / 일시 `NAK`, 짧은 응답, `WinError=121/995` | `10s` / `25s` (분할 재조립 `2s`/`2s`, 잔여 드레인 `2s`/`1s`) | `initial_delay=True` 시 첫 폴링 전 `3.0s`, 이후 폴링 간 `3.0s`, 예열 완료 시 `min(0.4, poll)` | 분할 이어 읽기 최대 2회(+드레인 2청크); 전체 `timeout_s=90s`, 연속 비정상 `10회`, 연속 I/O 오류 `3회` 시 승격 | `_query_status_nondestructive`, `wait_until_warm` (`scanner.py`) |
 | `FS S` (`1C 53`) | Host → Dev → Host | 현재 64B 스캔 파라미터 조회 (IR 잠금 해제 XOR 입력) | 정상 `64B` (최소 `32B`) / 길이 부족 시 `ValueError` | 핸드셰이크 `10s` / `25s` | 선행 `0.5s` (`IR_MODE_PRE_UNLOCK_DELAY_S`) | 상위 `_run_esci2_pass_once` 루프 (`attempt < 4`)에 포함 | `enable_infrared` (`scanner.py`), `build_ir_unlock_payload` (`esci2.py`) |
 | `ESC #` (`1B 23`) + `32B XOR 페이로드` | Host → Dev → Host | V700/V850 IR 램프 잠금 해제 (`FS S[:32] ^ ESCI2_IR_UNLOCK_KEY`) | `ESC #` → `ACK(0x06)`, `32B` → `ACK(0x06)` / 미응답 시 `disconnected=True` | 핸드셰이크 `10s` / `25s` | 후행 `0.1s` (`IR_MODE_POST_UNLOCK_DELAY_S`) | 상위 `_run_esci2_pass_once` 루프 (`attempt < 4`)에 포함 | `enable_infrared` (`scanner.py`), `build_ir_unlock_payload` (`esci2.py`) |
-| `FS W` (`1C 57`) + `64B params` | Host → Dev → Host | 해상도·좌표·색상·옵션유닛·블록라인·선형감마 설정 | `FS W` → `ACK(0x06)`, `64B` → `ACK(0x06)` / `NAK(0x15)` 거부 | 핸드셰이크 `10s` / `25s` | `NAK` 시 `CAN`+드레인 후 `0.5s` (`time.sleep(0.5)`) | `FS W` `NAK` 전용 1회 (`recovered_nak`), 전체 `attempt < 4` | `_run_esci2_pass_once` (`scanner.py`), `build_fs_scan_params` (`esci2.py`) |
-| `FS G` (`1C 47`) 14B 헤더 | Host → Dev → Host | 스캔 시작 및 14B 블록 헤더(`<BBIII`) 원자적 수신 | `STX=0x02`, `status=0x12`, `total_bytes>=expected` / `NAK(0x15)`, `status=0x92(146)`, 짧은 헤더, `02 00 ... 02 12 01 00` | 핸드셰이크 `10s` / `25s` | `status=146`+예열완료 후 IR만 `2.5s`; `status=146`+비예열 시 RGB/IR `2.5s`; `FS F` 1차 실패 시 `1.0s`; 비동기 헤더 시 `1.5s` | `while attempt < 4` (최대 4회 시도), 바깥 `_run_esci2_pass` `range(2)` (최대 2패스) | `_run_esci2_pass_once`, `_resync_after_desync_header` (`scanner.py`), `parse_fs_scan_header` (`esci2.py`) |
-| `FS G` 블록 데이터 + `ACK(0x06)` | Dev → Host → Dev | 블록당 `cur_data_len + 1B(err)` 수신(`65536B` 청크) 및 다음 블록 요청 | `block_err == 0` / `block_err != 0`, 빈 수신, `WinError=121/995/31` | 원복 타임아웃 `15s` / `120s` | 없음 (연속 스트리밍) | 패스 단위 `recover_stuck_session()` 후 1회 재시도 (`pass_attempt` 0→1) | `_run_esci2_pass_once`, `_run_esci2_pass` (`scanner.py`) |
-| 블록 경계 정상 중단 `CAN(0x18)` | Host → Dev → Host | 사용자 취소 시 현재 블록 완료 후 안전 중단 | `02 12 01 00` 드레인, 핸들 유지 (`cancel_io`/`reset_pipe` 미호출) | `3s` / `3s` (event `3s`) | 없음 | 1회 (`max_chunks=4` 드레인) | `_run_esci2_pass_once` (`scanner.py:995-1020`) |
-| 비동기 헤더 재동기화 | Host ↔ Dev | 짧은 헤더/잘못된 `STX`/`total_bytes` 불일치/`02 12 01 00` 에코 시 잔류 바이트 제거 | 드레인 후 `CAN` 재송신 | `2s` / `2s` (event `2s`) | `1.5s` (`REOPEN_RECOVERY_DELAY_S`) | 드레인 `max_chunks=4` (전/후 각 1회) | `_resync_after_desync_header` (`scanner.py:825-848`) |
-| 세션 복구 Stage 0 (선드레인) | Dev → Host | 미수신 512 KiB 블록 FIFO 배출로 Bulk-OUT 잠김 해제 | 드레인 성공 또는 타임아웃/중단 무시 | `2s` / `1s` (event `2s`) | 없음 | `max_chunks=16` (최대 1 MiB) | `recover_stuck_session` (`scanner.py:323-331`) |
-| 세션 복구 Stage 1 (`CAN` / `ESC @` `1B 40`) | Host ↔ Dev | 비파괴 `CAN(0x18)` + 드레인 + `FS F` 확인, 여전히 `NAK(0x15)`면 `ESC @` 소프트 리셋 | `FS F` `>=16B` (`!= NAK`) | `2s` / `2s` (event `2s`) | 없음 | `CAN` 드레인 `16청크`, `ESC @` 드레인 `2청크`, 각 `FS F` 1회 | `recover_stuck_session` (`scanner.py:337-353`) |
-| 세션 복구 Stage 2 (`IOCTL_RESET_PIPE`) | Host ↔ `usbscan.sys` ↔ Dev | 최후 수단 파이프 리셋(`PIPE_RESET_ALL=3`) + 선드레인 + `CAN` + `FS F` | `FS F` `>=16B` (`!= NAK`) | `2s` / `2s` (event `2s`) | 없음 | 드레인 전/후 각 `16청크`, `FS F` 1회 | `recover_stuck_session` (`scanner.py:355-375`), `reset_pipe` (`transport.py:457-466`) |
-| 세션 복구 Stage 3 (핸들 재오픈) | Host ↔ `usbscan.sys` ↔ Dev | `cancel_io() → close() → 대기 → open()` 후 드레인 + `FS F` (필요 시 `CAN` 추가) | `FS F` `>=16B` (`!= NAK`) | `2s` / `2s` (event `2s`) | `1.5s` (`REOPEN_RECOVERY_DELAY_S`) | 드레인 `8청크`, `FS F` 최대 2회 | `recover_stuck_session` (`scanner.py:377-401`), `EpsonTransport.reopen` (`transport.py:154-172`) |
-| 강제 I/O 취소 (`IOCTL_CANCEL_IO`, `CancelIoEx`) | Host → `usbscan.sys` | 블로킹 `ReadFile`/`WriteFile` 즉시 해제(UI 스레드 락 회피) | 예외 무시 | 즉시 IOCTL | 없음 | 1회 | `cancel_io`, `_invalidate_on_io_error` (`transport.py:424-438, 468-482`) |
-| 컷/패스 간 쿨다운 & 저장 직렬화 | Host 내부 | IR 후 다음 RGB 쿨다운, 2단계 RGB 컷 간 대기, 직전 컷 현상·저장 완료 후 USB 재개 | 취소 시 `InterruptedError` | `wait_until_idle(120s)` | IR→RGB `2.0s`, 1단계 RGB 간 `0.25s`, Phase 2 저장 후 `1.5s` | `_export_sync_event.wait(0.05)` 최대 60회 (`3s`) | `_run_esci2_pass_once` (`scanner.py:866-872`), `_wait_export_and_settle` (`workers.py:96-112`) |
+| `FS W` (`1C 57`) + `64B params` | Host → Dev → Host | 해상도·좌표·색상·옵션유닛·블록라인·선형감마 설정 | `FS W` → `ACK(0x06)`, `64B` → `ACK(0x06)` / `NAK(0x15)` 거부 | 핸드셰이크 `10s` / `25s` | `NAK` 시 `CAN`+드레인 후 `0.5s` (`_settle_delay`, 취소 가능) | `FS W` `NAK` 전용 1회 (`recovered_nak`), 전체 `attempt < 4` | `_run_esci2_pass_once` (`scanner.py`), `build_fs_scan_params` (`esci2.py`) |
+| `FS G` (`1C 47`) 14B 헤더 | Host → Dev → Host | 스캔 시작 및 14B 블록 헤더(`<BBIII`) 원자적 수신 | `STX=0x02`, `status=0x12`, `total_bytes>=expected` / `NAK(0x15)`, `status=0x92(146)`, 짧은 헤더, `02 00 ... 02 12 01 00` | 핸드셰이크 `10s` / `25s` | `02 92` 첫 `FS F` 전 `0.3s`; `status=146`+예열완료 후 IR만 `2.5s`; `status=146`+비예열 시 RGB/IR `2.5s`; `FS F` 1차 실패 시 `1.0s`; 비동기 헤더 시 `1.5s`; `recover_stuck_session` 성공 후 `0.5s` | `while attempt < 4` (최대 4회 시도), 바깥 `_run_esci2_pass` `range(2)` (최대 2패스) | `_run_esci2_pass_once`, `_resync_after_desync_header` (`scanner.py`), `parse_fs_scan_header` (`esci2.py`) |
+| `FS G` 블록 데이터 + `ACK(0x06)` | Dev → Host → Dev | 블록당 `cur_data_len + 1B(err)` 수신(`65536B` 청크) 및 다음 블록 요청 | `block_err == 0` / `block_err != 0`, 빈 수신, `WinError=121/995/31` | 원복 타임아웃 `15s` / `120s` | 없음 (연속 스트리밍); 복구 성공 재시도 전 `0.5s` | 패스 단위 `recover_stuck_session()` 후 1회 재시도 (`pass_attempt` 0→1) | `_run_esci2_pass_once`, `_run_esci2_pass` (`scanner.py`) |
+| 블록 경계 정상 중단 `CAN(0x18)` | Host → Dev → Host | 사용자 취소 시 현재 블록 완료 후 안전 중단 | `02 12 01 00` 드레인, 핸들 유지 (`cancel_io`/`reset_pipe` 미호출) | `3s` / `3s` (event `3s`) | `CAN` 드레인 후 `0.3s` (`time.sleep`) | 1회 (`max_chunks=4` 드레인) | `_run_esci2_pass_once` (`scanner.py`) |
+| 비동기 헤더 재동기화 | Host ↔ Dev | 짧은 헤더/잘못된 `STX`/`total_bytes` 불일치/`02 12 01 00` 에코 시 잔류 바이트 제거 | 드레인 후 `CAN` 재송신 | `2s` / `2s` (event `2s`) | `1.5s` (`REOPEN_RECOVERY_DELAY_S`) | 드레인 `max_chunks=4` (전/후 각 1회) | `_resync_after_desync_header` (`scanner.py`) |
+| 세션 복구 Stage 0 (선드레인) | Dev → Host | 미수신 512 KiB 블록 FIFO 배출로 Bulk-OUT 잠김 해제 | 드레인 성공 또는 타임아웃/중단 무시 | `2s` / `1s` (event `2s`) | 없음 | `max_chunks=16` (최대 1 MiB) | `recover_stuck_session` (`scanner.py`) |
+| 세션 복구 Stage 1 (`CAN` / `ESC @` `1B 40`) | Host ↔ Dev | 비파괴 `CAN(0x18)` + 드레인 + `FS F` 확인, 여전히 `NAK(0x15)`면 `ESC @` 소프트 리셋 | `FS F` `>=16B` (`!= NAK`) | `2s` / `2s` (event `2s`) | `CAN` / `ESC @` 드레인 후 각 `0.3s` | `CAN` 드레인 `16청크`, `ESC @` 드레인 `2청크`, 각 `FS F` 1회 | `recover_stuck_session` (`scanner.py`) |
+| 세션 복구 Stage 2 (`IOCTL_RESET_PIPE`) | Host ↔ `usbscan.sys` ↔ Dev | 최후 수단 파이프 리셋(`PIPE_RESET_ALL=3`) + 선드레인 + `CAN` + `FS F` | `FS F` `>=16B` (`!= NAK`) | `2s` / `2s` (event `2s`) | `reset_pipe()` 직후 `0.3s`, `CAN` 드레인 후 `0.3s` | 드레인 전/후 각 `16청크`, `FS F` 1회 | `recover_stuck_session` (`scanner.py`), `reset_pipe` (`transport.py`) |
+| 세션 복구 Stage 3 (핸들 재오픈) | Host ↔ `usbscan.sys` ↔ Dev | `cancel_io() → close() → 대기 → open()` 후 드레인 + `FS F` (필요 시 `CAN` 추가) | `FS F` `>=16B` (`!= NAK`) | `2s` / `2s` (event `2s`) | `reopen` `1.5s`, 폴백 `CAN` 드레인 후 `0.3s` | 드레인 `8청크`, `FS F` 최대 2회 | `recover_stuck_session` (`scanner.py`), `EpsonTransport.reopen` (`transport.py`) |
+| 강제 I/O 취소 (`IOCTL_CANCEL_IO`, `CancelIoEx`) | Host → `usbscan.sys` | 블로킹 `ReadFile`/`WriteFile` 즉시 해제(UI 스레드 락 회피) | 예외 무시 | 즉시 IOCTL | 없음 | 1회 | `cancel_io`, `_invalidate_on_io_error` (`transport.py`) |
+| 컷/패스 간 쿨다운 & 저장 직렬화 | Host 내부 | IR 후 다음 RGB 쿨다운, 2단계 RGB 컷 간 대기, 직전 컷 현상·저장 완료 후 USB 재개 | 취소 시 `InterruptedError` | `wait_until_idle(120s)` | IR→RGB `2.0s`, 1단계 RGB 간 `0.35s`, Phase 2 저장 후 `1.5s` | `_export_sync_event.wait(0.05)` 최대 60회 (`3s`) | `_run_esci2_pass_once` (`scanner.py`), `_wait_export_and_settle` (`workers.py`) |
 
 > 참고: `CMD_ESC_IDENTITY = b"\x1bI"` (`esci2.py:21`)는 상수로 정의되어 있으나 현재 호출 경로에서는 사용하지 않고 `FS I` (`1C 49`)만 사용합니다.
 
@@ -131,25 +135,29 @@ flowchart TD
 
 ---
 
-## 4. 점검이 필요한 항목 (0 ms ~ 250 ms 짧은 구간 및 플랫폼 차이)
+## 4. 점검 현황 (보강 완료 및 잔여 항목)
 
-### 4.1 0 ms 무지연 연속 USB 명령 구간
-| 구간 | 위치 | 설명 / 점검 의견 |
-| :--- | :--- | :--- |
-| `FS G (02 92)` 직후 첫 `FS F` 조회 | `scanner.py:1076` | `02 92` 헤더 수신 직후 대기 없이 즉시 `_query_status_nondestructive()` 전송. 현재까지 안정적이지만 추후 문제 재발 시 짧은 대기(`0.3s`) 검토 가능. |
-| Stage 2 `reset_pipe()` 직후 드레인 / `CAN` / `FS F` | `scanner.py:362-373` | `IOCTL_RESET_PIPE` 직후 0 ms 대기. 펌웨어 안정화 대기(`0.2~0.3s`) 추가 여지 있음. |
-| `is_disconnected` 복구 시 `close()` → `open()` | `scanner.py:438-443, 994-1002` | 핸들 재열거/재오픈 시 `delay_s=0`으로 즉시 `open()` 호출. USB 재열거가 느린 환경에서는 `transport.reopen(delay_s=1.5)` 통합 검토 가능. |
-| `collect_diagnostics()` 내 `FS I` → `FS F` | `scanner.py:674-675` | 연결 진단 시 대기 없이 연속 호출. 경량 조회 명령으로 실기 문제 미발생. |
-| *(참고 — 정상 파이프라인)* `FS S → ESC # → 32B`, `FS W → 64B → FS G`, 블록 간 `ACK`, 64 KiB `ReadFile` 루프 | `scanner.py:743-765, 921-954, 1173-1240` | ESC/I-2 표준 명령-응답 핸드셰이크 내부 구간으로 지연 추가 불필요. |
+### 4.1 보강 완료된 복구·전환 구간 (0 ms 연타 해소)
+| 구간 | 적용된 대기 | 위치 |
+| :--- | :---: | :--- |
+| `recover_stuck_session` Stage 1 (`CAN`, `ESC @`) → `FS F` | `0.3 s` (`RECOVERY_STEP_SETTLE_S`) | `scanner.py` |
+| `recover_stuck_session` Stage 2 (`reset_pipe`, `CAN`) → 다음 명령 / `FS F` | `0.3 s` (`RECOVERY_STEP_SETTLE_S`) | `scanner.py` |
+| `recover_stuck_session` Stage 3 폴백 `CAN` → `FS F` | `0.3 s` (`RECOVERY_STEP_SETTLE_S`) | `scanner.py` |
+| `_run_esci2_pass` / `_exchange_with_session_recovery` 복구 성공 후 재시도 | `0.5 s` (`POST_RECOVERY_RETRY_SETTLE_S`) | `scanner.py` |
+| `is_disconnected` 복구 시 `close()` → `open()` | `0.5 s` (`RECONNECT_SETTLE_S`) | `scanner.py` |
+| `FS G (02 92)` 수신 직후 첫 `FS F` 조회 | `0.3 s` (`STATUS_146_PRE_PROBE_SETTLE_S`) | `scanner.py` |
+| 블록 경계 정상 취소 `CAN` 드레인 후 종료 | `0.3 s` (`time.sleep(RECOVERY_STEP_SETTLE_S)`) | `scanner.py` |
+| `FS W` `NAK` 재시도 대기 (취소 가능화) | `0.5 s` (`_settle_delay(0.5, cancel_event)`) | `scanner.py` |
+| 2단계 배치 Phase 1 RGB 컷 간 대기 | `0.35 s` (`RGB_PHASE_INTER_FRAME_SETTLE_S`) | `workers.py:50` |
 
-### 4.2 50 ms ~ 250 ms 짧은 폴링·대기 구간
-| 항목 | 값 | 위치 | 구분 / 점검 의견 |
+### 4.2 의도적 고속/유지 권장 구간
+| 항목 | 값 | 위치 | 구분 / 사유 |
 | :--- | :---: | :--- | :--- |
-| `_export_sync_event.wait(0.05)` | `50 ms` (최대 60회 = `3 s`) | `workers.py:99-103` | **내부 스레드 동기화 전용** (USB 통신 무관, 안전). |
-| `ExportWorker.wait_until_idle()` `_idle_event.wait(0.1)` | `100 ms` | `workers.py:570` | **내부 큐 유휴 확인 전용** (USB 통신 무관, 안전). |
-| `IR_MODE_POST_UNLOCK_DELAY_S` | `100 ms` | `scanner.py:188` | `ESC #` → `FS W` 간 최소 패킷 간격. 실기 로그에서 정상 동작 확인(`0.001s` 내 `ACK`). |
-| `RGB_PHASE_INTER_FRAME_SETTLE_S` | `250 ms` | `workers.py:50` | 2단계 배치 Phase 1 RGB 컷 간 대기. `AGENTS.md` 권장(`0.3~0.5s`)보다 약간 짧아 24컷 장시간 배치 테스트 시 필요에 따라 `0.3~0.5s` 조정 검토 가능. |
+| `FS G` 블록 스트리밍 + 블록 간 `ACK` + 64 KiB `ReadFile` 루프 | `0 ms` | `scanner.py`, `transport.py` | 정상 이미지 고속 벌크 전송(지연 추가 금지). |
+| 표준 1:1 핸드셰이크 (`FS I → FS F`, `FS S → ESC # → 32B`, `FS W → 64B → FS G`) | `0 ms` (`ESC #` 후 `0.1 s`) | `scanner.py` | ESC/I-2 정상 요청-응답 파이프라인. |
+| `_export_sync_event.wait(0.05)` | `50 ms` (최대 60회 = `3 s`) | `workers.py:99-103` | 내부 스레드 동기화 전용(USB 무관). |
+| `ExportWorker.wait_until_idle()` `_idle_event.wait(0.1)` | `100 ms` | `workers.py:570` | 내부 큐 유휴 확인 전용(USB 무관). |
+| `IR_MODE_POST_UNLOCK_DELAY_S` | `100 ms` | `scanner.py:188` | 실기 4컷(`F37~F40`) 정상 확인 완료. |
 
-### 4.3 기타 소소한 점검 사항
+### 4.3 잔여 참고 사항
 - **`EpsonLibUsbTransport` 기능 격차** (`transport.py:561-720`): `reset_pipe()` / `cancel_io()` 미구현 상태이며 모든 예외를 `disconnected=True`로 분류합니다. macOS/Linux 실기 검증 시 타임아웃/중단 예외 구분 보강을 권장합니다.
-- **`FS W` `NAK` 재시도 대기** (`scanner.py:932`): `time.sleep(0.5)`가 `cancel_event`를 확인하지 않으므로 `self._settle_delay(0.5, cancel_event)`로 통일할 수 있습니다.
