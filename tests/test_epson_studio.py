@@ -3697,6 +3697,284 @@ class TestEpsonStudioGui(unittest.TestCase):
         self.assertEqual([c[0] for c in calls], ["rgb", "rgb", "ir", "ir"])
         self.assertEqual([f for f, _ in emitted], [1, 2, 3, 4])
 
+    def test_safe_inner_crop_excludes_bright_glass_dark_holder_and_rotated_corners(self) -> None:
+        from epson_studio.frame_geometry import compute_rotated_aabb_mm, extract_rotated_scan_result
+        from epson_studio.models import ScanResult
+
+        # Clean 16-bit C-41 film interior
+        ih, iw = 240, 300
+        gy = np.linspace(0.28, 0.92, ih, dtype=np.float32)[:, None]
+        gx = np.linspace(0.86, 0.42, iw, dtype=np.float32)[None, :]
+        tone = np.clip(gy * 0.72 + gx * 0.28, 0.22, 0.96)
+        base_c41 = np.array([0.66, 0.40, 0.29], dtype=np.float32)
+        clean_rgb = np.clip(tone[..., None] * base_c41[None, None, :] * 65535.0, 0, 65535).astype(np.uint16)
+
+        diag_clean: dict = {}
+        dev_clean = develop_film_frame(
+            clean_rgb,
+            RenderParams(film_type="color_negative", ir_dust_removal=False),
+            output_16bit=False,
+            ir_diag=diag_clean,
+        )
+        med_clean = float(np.median(dev_clean[48:192, 60:240]))
+
+        # Variant (a): 8% bright saturated white glass leak + dark holder plastic border (lum ~ 0.018)
+        pad_y, pad_x = 24, 30  # ~8% of padded dims
+        bh, bw = ih + 2 * pad_y, iw + 2 * pad_x
+        bordered = np.full((bh, bw, 3), 1200, dtype=np.uint16)
+        bordered[: pad_y // 2, :] = 65200
+        bordered[-(pad_y // 2) :, :] = 65200
+        bordered[:, : pad_x // 2] = 65200
+        bordered[:, -(pad_x // 2) :] = 65200
+        bordered[pad_y : pad_y + ih, pad_x : pad_x + iw] = clean_rgb
+
+        diag_b: dict = {}
+        dev_b = develop_film_frame(
+            bordered,
+            RenderParams(film_type="color_negative", ir_dust_removal=False),
+            output_16bit=False,
+            ir_diag=diag_b,
+        )
+        med_b = float(np.median(dev_b[pad_y + 24 : pad_y + ih - 24, pad_x + 30 : pad_x + iw - 30]))
+        self.assertLess(abs(med_b - med_clean), 15.0)
+        self.assertLess(diag_b["applied_base_rgb_norm"][0], 0.75)
+        self.assertLess(diag_b["applied_base_rgb_norm"][2], 0.40)
+        self.assertGreaterEqual(diag_b["border_margin"], 0.08)
+        self.assertEqual(diag_b["exposure_cal_mode"], "per_frame_recalculated")
+        self.assertIsNotNone(diag_b["stats_valid_film_ratio"])
+        self.assertGreater(diag_b["stats_valid_film_ratio"], 0.5)
+
+        # Variant (b): Same bordered frame WITH near-saturated IR channel (glass=65535, holder=200)
+        ir_b = np.full((bh, bw), 65200, dtype=np.uint16)
+        ir_b[:pad_y, :] = 200
+        ir_b[-pad_y:, :] = 200
+        ir_b[:, :pad_x] = 200
+        ir_b[:, -pad_x:] = 200
+        ir_b[: pad_y // 2, :] = 65535  # bare glass saturates V700 IR!
+        diag_ir: dict = {}
+        dev_ir = develop_film_frame(
+            bordered,
+            RenderParams(film_type="color_negative", ir_dust_removal=True),
+            raw_ir=ir_b,
+            dpi=600,
+            output_16bit=False,
+            ir_diag=diag_ir,
+        )
+        med_ir = float(np.median(dev_ir[pad_y + 24 : pad_y + ih - 24, pad_x + 30 : pad_x + iw - 30]))
+        self.assertLess(abs(med_ir - med_clean), 15.0)
+        self.assertLess(diag_ir["applied_base_rgb_norm"][2], 0.40)
+        self.assertGreaterEqual(diag_ir["border_margin"], 0.08)
+
+        # Variant (c): Rotated frame extracted via extract_rotated_scan_result with black corners & bright glass
+        dpi = 300
+        px_per_mm = dpi / 25.4
+        bed_w_mm, bed_h_mm = 120.0, 120.0
+        bed_w_px, bed_h_px = mm_to_epson_px(bed_w_mm, dpi), mm_to_epson_px(bed_h_mm, dpi)
+        bed = np.full((bed_h_px, bed_w_px, 3), 65000, dtype=np.uint16)
+        box = FrameBox(1, 35.0, 35.0, 30.0, 24.0, True, rotation_deg=12.0)
+        cx_p = (box.x_mm + box.w_mm * 0.5) * px_per_mm
+        cy_p = (box.y_mm + box.h_mm * 0.5) * px_per_mm
+        fw_p = mm_to_epson_px(box.w_mm * 0.88, dpi)
+        fh_p = mm_to_epson_px(box.h_mm * 0.88, dpi)
+        film_rot = cv2.resize(clean_rgb, (fw_p, fh_p), interpolation=cv2.INTER_LINEAR)
+        rad = np.deg2rad(box.rotation_deg)
+        mat = cv2.getRotationMatrix2D((fw_p * 0.5, fh_p * 0.5), -box.rotation_deg, 1.0)
+        mat[0, 2] += cx_p - fw_p * 0.5
+        mat[1, 2] += cy_p - fh_p * 0.5
+        warped_film = cv2.warpAffine(film_rot.astype(np.float32), mat, (bed_w_px, bed_h_px), borderValue=0)
+        warped_mask = cv2.warpAffine(np.ones((fh_p, fw_p), dtype=np.uint8), mat, (bed_w_px, bed_h_px), borderValue=0)
+        bed[warped_mask > 0] = np.clip(np.rint(warped_film[warped_mask > 0]), 0, 65535).astype(np.uint16)
+        ax, ay, aw, ah = compute_rotated_aabb_mm(box, bed_w_mm, bed_h_mm, dpi)
+        x0_p, y0_p = mm_to_epson_px(ax, dpi), mm_to_epson_px(ay, dpi)
+        w_p = min(bed_w_px - x0_p, mm_to_epson_px(aw, dpi))
+        h_p = min(bed_h_px - y0_p, mm_to_epson_px(ah, dpi))
+        raw_res = ScanResult(
+            rgb=bed[y0_p : y0_p + h_p, x0_p : x0_p + w_p].copy(),
+            ir=None,
+            dpi=dpi,
+            bit_depth=16,
+            width_px=w_p,
+            height_px=h_p,
+            x_mm=ax,
+            y_mm=ay,
+            w_mm=w_p / px_per_mm,
+            h_mm=h_p / px_per_mm,
+        )
+        upright = extract_rotated_scan_result(raw_res, box)
+        diag_rot: dict = {}
+        dev_rot = develop_film_frame(
+            upright.rgb,
+            RenderParams(film_type="color_negative", ir_dust_removal=False),
+            output_16bit=False,
+            ir_diag=diag_rot,
+        )
+        rh, rw = dev_rot.shape[:2]
+        med_rot = float(np.median(dev_rot[rh // 4 : (3 * rh) // 4, rw // 4 : (3 * rw) // 4]))
+        self.assertLess(abs(med_rot - med_clean), 18.0)
+        self.assertLess(diag_rot["applied_base_rgb_norm"][2], 0.40)
+
+    def test_color_lock_ir_consistency_and_tab1_export_parity(self) -> None:
+        from epson_studio.models import ScanResult
+        from epson_studio.processing import extract_strip_calibration
+
+        # Build two synthetic C-41 frames where frame B has lower blue base (like F38 B=0.273 vs lock B=0.341)
+        h, w = 220, 280
+        gy = np.linspace(0.25, 0.90, h, dtype=np.float32)[:, None]
+        gx = np.linspace(0.85, 0.45, w, dtype=np.float32)[None, :]
+        tone = np.clip(gy * 0.70 + gx * 0.30, 0.20, 0.95)
+        frame_a = np.clip(tone[..., None] * np.array([0.69, 0.44, 0.34], dtype=np.float32) * 65535.0, 0, 65535).astype(np.uint16)
+        frame_b = np.clip(tone[..., None] * np.array([0.68, 0.42, 0.27], dtype=np.float32) * 65535.0, 0, 65535).astype(np.uint16)
+        ir_b = np.full((h, w), 65200, dtype=np.uint16)
+
+        cal = extract_strip_calibration([frame_a, frame_b], film_type="color_negative")
+        self.assertIn("border_margin", cal)
+        self.assertIn("valid_film_ratio", cal)
+        frame_b_base_b = float(np.percentile(frame_b[22:-22, 28:-28, 2].astype(np.float32) / 65535.0, 99.6))
+        self.assertGreater(cal["base_rgb_norm"][2], frame_b_base_b + 0.03)
+
+        p_lock_ir = RenderParams(film_type="color_negative", ir_dust_removal=True, locked_calibration=cal)
+        p_lock_no_ir = RenderParams(film_type="color_negative", ir_dust_removal=False, locked_calibration=cal)
+        diag_ir: dict = {}
+        diag_no_ir: dict = {}
+        out_ir = develop_film_frame(frame_b, p_lock_ir, raw_ir=ir_b, dpi=600, output_16bit=False, ir_diag=diag_ir)
+        out_no_ir = develop_film_frame(frame_b, p_lock_no_ir, raw_ir=None, output_16bit=False, ir_diag=diag_no_ir)
+
+        # Clean pixels MUST match identically with zero blue shadow-floor lift!
+        diff = np.abs(out_ir.astype(np.int16) - out_no_ir.astype(np.int16))
+        self.assertLessEqual(float(np.median(diff)), 1.0)
+        self.assertEqual(diag_ir["exposure_cal_mode"], "locked_reused")
+        self.assertEqual(diag_no_ir["exposure_cal_mode"], "locked_reused")
+        self.assertEqual(diag_ir["applied_base_rgb_norm"], diag_no_ir["applied_base_rgb_norm"])
+        self.assertEqual(diag_ir["applied_d_low"], diag_no_ir["applied_d_low"])
+        self.assertEqual(diag_ir["applied_d_high"], diag_no_ir["applied_d_high"])
+
+        # Tab 1 render_graded_overview MUST match develop_film_frame when raw_overview_rgb is passed
+        ov_raw = np.full((300, 620, 3), 1200, dtype=np.uint16)
+        ov_raw[40 : 40 + h, 20 : 20 + w] = frame_a
+        ov_raw[40 : 40 + h, 320 : 320 + w] = frame_b
+        box_a = FrameBox(1, 20.0, 40.0, float(w), float(h), True, 0.0)
+        box_b = FrameBox(2, 320.0, 40.0, float(w), float(h), True, 0.0)
+        base_u8 = np.zeros((300, 620, 3), dtype=np.uint8)
+        graded, _ = render_graded_overview(
+            base_u8,
+            ov_raw,
+            [box_a, box_b],
+            {1: RenderParams(film_type="color_negative"), 2: RenderParams(film_type="color_negative")},
+            bed_w_mm=620.0,
+            bed_h_mm=300.0,
+            film_type="color_negative",
+            locked_cal=cal,
+        )
+        tab1_b = graded[40 : 40 + h, 320 : 320 + w]
+        self.assertLessEqual(float(np.median(np.abs(tab1_b.astype(np.int16) - out_no_ir.astype(np.int16)))), 1.0)
+
+        # Rotated box in Tab 1 overview must also render cleanly with raw_overview_rgb
+        box_rot = FrameBox(3, 320.0, 40.0, float(w), float(h), True, 8.0)
+        graded_rot, anns_rot = render_graded_overview(
+            base_u8,
+            ov_raw,
+            [box_rot],
+            {3: RenderParams(film_type="color_negative")},
+            bed_w_mm=620.0,
+            bed_h_mm=300.0,
+            film_type="color_negative",
+            locked_cal=cal,
+        )
+        self.assertIn("∠+8.0°", anns_rot[3])
+        self.assertGreater(float(graded_rot[100:200, 400:500].mean()), 20.0)
+
+        # MainWindow lifecycle: new overview refreshes lock; source switch clears stale lock
+        with tempfile.TemporaryDirectory() as tmpdir:
+            s = QSettings(os.path.join(tmpdir, "epson_lock.ini"), QSettings.IniFormat)
+            win = EpsonMainWindow(initial_simulation=True, auto_connect=False, settings=s)
+            try:
+                ov1 = win.sim_scanner.scan_overview(dpi=150, option_unit="tpu")
+                win._on_overview_ready(ov1)
+                win._on_color_lock_toggled(True)
+                self.assertIsNotNone(win._locked_calibration)
+                old_cal = dict(win._locked_calibration)
+
+                # Simulate new overview with different exposure scale -> lock refreshes automatically
+                ov2 = ScanResult(
+                    np.clip(ov1.rgb.astype(np.float32) * 0.72, 0, 65535).astype(np.uint16),
+                    None,
+                    ov1.dpi,
+                    16,
+                    ov1.width_px,
+                    ov1.height_px,
+                    0.0,
+                    0.0,
+                    ov1.w_mm,
+                    ov1.h_mm,
+                    option_unit="tpu",
+                )
+                win._on_overview_ready(ov2)
+                self.assertIsNotNone(win._locked_calibration)
+                self.assertNotEqual(win._locked_calibration["base_rgb_norm"], old_cal["base_rgb_norm"])
+
+                # Switching source from tpu to tpu2 clears stale lock
+                win._combo_source.setCurrentIndex(win._combo_source.findData("tpu2"))
+                self.assertIsNone(win._locked_calibration)
+            finally:
+                win.close()
+                QCoreApplication.processEvents()
+
+    def test_develop_overview_preview_suppresses_holder_notch_and_glass_penumbra(self) -> None:
+        h, w = 240, 320
+        raw = np.full((h, w, 3), 63500, dtype=np.uint16)  # bare glass (lum ~ 0.97)
+        raw[:160, :] = (600, 600, 600)  # black plastic holder
+        cv2.circle(raw, (220, 160), 22, (63500, 63500, 63500), -1)  # circular finger notch exposing glass
+        raw = cv2.GaussianBlur(raw, (11, 11), 2.5)  # optical flare / penumbra transition band
+        # Paint C-41 film frame inside holder with lighter base and denser subject
+        raw[20:130, 30:140] = (40000, 24000, 16000)
+        raw[40:110, 50:120] = (18000, 12000, 8000)
+
+        prev = develop_overview_preview(raw, film_type="color_negative")
+        self.assertEqual(prev.dtype, np.uint8)
+        # Entire blurred holder-glass boundary & circular notch band must stay dark neutral (no orange/white glare)
+        self.assertLess(int(prev[140:195, :].max()), 80)
+        # C-41 film interior retains positive contrast
+        self.assertGreater(int(prev[45:105, 55:115].mean()), int(prev[25:35, 35:135].mean()) + 20)
+
+    def test_multi_frame_color_lock_preserves_average_brightness_with_outlier_frame(self) -> None:
+        from epson_studio.processing import extract_strip_calibration
+
+        h, w = 160, 200
+        gy = np.linspace(0.0, 1.0, h, dtype=np.float32)[:, None]
+        gx = np.linspace(0.0, 1.0, w, dtype=np.float32)[None, :]
+        grad = 0.7 * gy + 0.3 * gx
+        base_c41 = np.array([0.68, 0.43, 0.34], dtype=np.float32)
+
+        def _make_frame(d_lo: float, d_hi: float, base: np.ndarray = base_c41) -> np.ndarray:
+            d = d_lo + (d_hi - d_lo) * grad
+            rgb = np.clip(base[None, None, :] * (10.0 ** (-d[..., None])), 0.0, 1.0)
+            return np.clip(rgb * 65535.0, 0, 65535).astype(np.uint16)
+
+        # 3 normal frames + 1 high-contrast outlier (~2x wider density span)
+        frames = [
+            _make_frame(0.02, 0.36, np.array([0.66, 0.40, 0.29], dtype=np.float32)),
+            _make_frame(0.01, 0.72, np.array([0.68, 0.42, 0.27], dtype=np.float32)),  # outlier
+            _make_frame(0.01, 0.28, np.array([0.70, 0.45, 0.37], dtype=np.float32)),
+            _make_frame(0.01, 0.42, np.array([0.69, 0.44, 0.31], dtype=np.float32)),
+        ]
+        cal = extract_strip_calibration(frames, film_type="color_negative", border_margin_frac=0.0)
+
+        unlock_lums = []
+        lock_lums = []
+        for fr in frames:
+            u = develop_film_frame(fr, RenderParams(film_type="color_negative", ir_dust_removal=False), output_16bit=False)
+            l = develop_film_frame(
+                fr,
+                RenderParams(film_type="color_negative", ir_dust_removal=False, locked_calibration=cal),
+                output_16bit=False,
+            )
+            unlock_lums.append(float(np.median(u[24:-24, 30:-30].reshape(-1, 3), axis=0).mean()))
+            lock_lums.append(float(np.median(l[24:-24, 30:-30].reshape(-1, 3), axis=0).mean()))
+
+        avg_unlock = float(np.mean(unlock_lums))
+        avg_lock = float(np.mean(lock_lums))
+        self.assertLess(abs(avg_lock - avg_unlock), 18.0)
+
 
 if __name__ == "__main__":
     unittest.main()

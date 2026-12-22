@@ -361,7 +361,15 @@ def extract_holder_calibration(
         elif film_crops:
             selected_crops = film_crops
 
-    return extract_strip_calibration(selected_crops, film_type=film_type), len(selected_crops)
+    return (
+        extract_strip_calibration(
+            selected_crops,
+            film_type=film_type,
+            border_margin_frac=0.0,
+            reported_border_margin=0.12,
+        ),
+        len(selected_crops),
+    )
 
 
 def format_frame_list_label(box: FrameBox, scanned: bool, params: Optional[RenderParams]) -> str:

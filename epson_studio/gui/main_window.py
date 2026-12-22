@@ -269,6 +269,10 @@ class EpsonMainWindow(QMainWindow):
         if self._last_overview is not None and getattr(self._last_overview, "option_unit", "tpu") != opt:
             self._last_overview, self._base_overview_u8 = None, None
             self._canvas.set_bed_image(None, bed_width_mm=w_mm, bed_height_mm=h_mm)
+            if self._locked_calibration is not None:
+                self._locked_calibration = None
+                self._develop_panel.set_locked_calibration(None)
+                self._sync_grade_bar()
         self._canvas.set_bed_area(optics.active_lens, w_mm, h_mm, sub_rect_mm=(149.86, 246.38) if opt != "tpu" else None)
         self._canvas.set_optics_badge(
             f"{optics.active_lens} · 초점 {optics.focus_plane_mm:.1f}mm",
@@ -341,10 +345,11 @@ class EpsonMainWindow(QMainWindow):
     def _apply_overview_grading(self) -> None:
         ft = str(self._combo_film.currentData() or "color_negative")
         res = self._last_overview
+        raw_ov = res.rgb if (res is not None and self._chk_overview_dev.isChecked()) else None
         w_mm = res.w_mm if res is not None else self._canvas.bed_width_mm
         h_mm = res.h_mm if res is not None else self._canvas.bed_height_mm
         graded, annotations = render_graded_overview(
-            self._base_overview_u8, res.rgb if res is not None else None, self._canvas.frames,
+            self._base_overview_u8, raw_ov, self._canvas.frames,
             self._develop_panel.all_params(), w_mm, h_mm, film_type=ft, locked_cal=self._locked_calibration,
         )
         if res is not None and graded.size > 0:
@@ -353,6 +358,18 @@ class EpsonMainWindow(QMainWindow):
 
     def _on_overview_ready(self, res: ScanResult) -> None:
         self._last_overview = res
+        if self._locked_calibration is not None:
+            ft = str(self._combo_film.currentData() or "color_negative")
+            cal, count = extract_holder_calibration(self._last_overview, self._scanned_frames, self._canvas.frames, ft)
+            if cal is not None:
+                self._locked_calibration = cal
+                self._develop_panel.set_locked_calibration(cal)
+                self._log(f"[컬러 잠금] 새 프리뷰 기준 갱신됨 ({count}컷 기준)")
+            else:
+                self._locked_calibration = None
+                self._develop_panel.set_locked_calibration(None)
+                self._log("[컬러 잠금] 새 프리뷰에서 유효 필름을 찾지 못해 잠금을 해제했습니다.")
+            self._sync_grade_bar()
         self._rebuild_base_overview()
 
     def _enqueue_frame_export(self, frame_idx: int) -> None:

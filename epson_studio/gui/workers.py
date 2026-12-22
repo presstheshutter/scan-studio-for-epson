@@ -762,6 +762,12 @@ class ExportWorker(QThread):
                     "rotation_deg": int(params.rotation_deg),
                     "fine_rotation_deg": float(params.fine_rotation_deg),
                     "color_lock": lock_cfg is not None,
+                    "color_lock_source": ir_diag.get(
+                        "exposure_cal_mode",
+                        "locked_reused" if lock_cfg is not None else "per_frame_recalculated",
+                    ),
+                    "border_margin": ir_diag.get("border_margin"),
+                    "valid_film_ratio": ir_diag.get("stats_valid_film_ratio", ir_diag.get("valid_film_ratio")),
                     "ir_dust_removal": params.ir_dust_removal,
                     "raw_ir_stats": compute_raw_ir_stats(res.ir),
                     "ir_diag": ir_diag,
