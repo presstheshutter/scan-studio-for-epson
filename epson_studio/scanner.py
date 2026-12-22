@@ -315,7 +315,7 @@ class EpsonScanner(EpsonScannerBase):
             return False, ""
 
     def recover_stuck_session(self, cancel_event: Optional[threading.Event] = None) -> bool:
-        """Recover an Epson V700/V850 stuck mid-FS-G via pre-drain, CAN/ESC @, reset_pipe, and handle reopen."""
+        """Recover an Epson V700/V850 stuck mid-FS-G via pre-drain, CAN/ESC @, handle reopen, and last-resort reset_pipe."""
         try:
             self._ensure_open()
         except EpsonTransportError:
@@ -362,31 +362,8 @@ class EpsonScanner(EpsonScannerBase):
             except EpsonTransportError:
                 recovered = False
 
-            # Stage 2: Last-resort reset_pipe + pre-drain Bulk-IN (up to 1 MiB) + CAN + FS F
-            if not recovered:
-                stage = "reset_pipe_can"
-                try:
-                    if not self.transport.is_open:
-                        self.open()
-                        self.transport.set_timeouts(2, 2, 2)
-                    self.transport.reset_pipe()
-                    self._settle_delay(self.RECOVERY_STEP_SETTLE_S, cancel_event)
-                    d_pre = self._drain_short_reply(max_chunks=16)
-                    if d_pre:
-                        drained_all.append(d_pre)
-                    if not self.transport.is_open:
-                        self.open()
-                        self.transport.set_timeouts(2, 2, 2)
-                    self.transport.write(bytes([CAN]))
-                    d2 = self._drain_short_reply(max_chunks=16)
-                    if d2:
-                        drained_all.append(d2)
-                    self._settle_delay(self.RECOVERY_STEP_SETTLE_S, cancel_event)
-                    recovered, fsf_hex = self._probe_fs_status_ok()
-                except EpsonTransportError:
-                    recovered = False
-
-            # Stage 3: Full USB handle close() -> settle delay -> reopen() + FS F re-probe fallback
+            # Stage 2: Non-destructive full USB handle close() -> settle delay -> reopen() + FS F re-probe
+            # (Tried before IOCTL_RESET_PIPE so DATA0/DATA1 USB toggles stay synced whenever possible.)
             if not recovered:
                 stage = "reopen_handle"
                 try:
@@ -410,6 +387,30 @@ class EpsonScanner(EpsonScannerBase):
                             drained_all.append(d4)
                         self._settle_delay(self.RECOVERY_STEP_SETTLE_S, cancel_event)
                         recovered, fsf_hex = self._probe_fs_status_ok()
+                except EpsonTransportError:
+                    recovered = False
+
+            # Stage 3: Last-resort reset_pipe + pre-drain Bulk-IN (up to 1 MiB) + CAN + FS F
+            if not recovered:
+                stage = "reset_pipe_can"
+                try:
+                    if not self.transport.is_open:
+                        self.open()
+                        self.transport.set_timeouts(2, 2, 2)
+                    self.transport.reset_pipe()
+                    self._settle_delay(self.RECOVERY_STEP_SETTLE_S, cancel_event)
+                    d_pre = self._drain_short_reply(max_chunks=16)
+                    if d_pre:
+                        drained_all.append(d_pre)
+                    if not self.transport.is_open:
+                        self.open()
+                        self.transport.set_timeouts(2, 2, 2)
+                    self.transport.write(bytes([CAN]))
+                    d2 = self._drain_short_reply(max_chunks=16)
+                    if d2:
+                        drained_all.append(d2)
+                    self._settle_delay(self.RECOVERY_STEP_SETTLE_S, cancel_event)
+                    recovered, fsf_hex = self._probe_fs_status_ok()
                 except EpsonTransportError:
                     recovered = False
 

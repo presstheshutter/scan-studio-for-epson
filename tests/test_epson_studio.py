@@ -1394,14 +1394,60 @@ class TestEpsonStudioCore(unittest.TestCase):
                 del self._rx[:size]
                 return out
 
+        # Sub-case 1: non-destructive Stage 2 reopen_handle recovers WITHOUT calling reset_pipe()
         tr = _ReopenRecoveryTransport()
         sc = EpsonScanner(tr)
         sc.open()
         self.assertTrue(sc.recover_stuck_session())
-        self.assertEqual(tr._reset_calls, 1)
+        self.assertEqual(tr._reset_calls, 0)
         self.assertTrue(tr.is_open)
         reopen_delays = [v for k, v in events if k == "reopen_delay"]
         self.assertTrue(reopen_delays and reopen_delays[0] >= 1.5)
+
+        # Sub-case 2: if reopen_handle still fails, Stage 3 reset_pipe() runs AFTER reopen_handle as last resort
+        events2: list[tuple[str, float]] = []
+
+        class _ResetLastResortTransport(_ReopenRecoveryTransport):
+            def __init__(self) -> None:
+                super().__init__()
+                self._pipe_reset_done = False
+
+            def reset_pipe(self) -> bool:
+                self._reset_calls += 1
+                self._pipe_reset_done = True
+                events2.append(("reset_pipe", time.monotonic()))
+                return True
+
+            def reopen(self, delay_s: float = 1.5, cancel_event=None) -> EpsonDeviceSummary:
+                events2.append(("reopen_delay", float(delay_s)))
+                self.close()
+                self._reopened = True
+                return self.open()
+
+            def write(self, data: bytes) -> int:
+                if not self._pipe_reset_done:
+                    raise EpsonTransportError("Epson USB 쓰기 실패 (WinError=995)", winerror=995)
+                if data == CMD_FS_STATUS:
+                    self._rx.extend(real_v700_fs_f)
+                elif data == bytes([CAN]):
+                    self._rx.append(ACK)
+                return len(data)
+
+            def read(self, size: int, exact: bool = False) -> bytes:
+                if not self._pipe_reset_done:
+                    raise EpsonTransportError("Epson USB 읽기 실패 (WinError=995)", winerror=995)
+                out = bytes(self._rx[:size])
+                del self._rx[:size]
+                return out
+
+        tr2 = _ResetLastResortTransport()
+        sc2 = EpsonScanner(tr2)
+        sc2.open()
+        self.assertTrue(sc2.recover_stuck_session())
+        self.assertEqual(tr2._reset_calls, 1)
+        idx_reopen = next(i for i, e in enumerate(events2) if e[0] == "reopen_delay")
+        idx_reset = next(i for i, e in enumerate(events2) if e[0] == "reset_pipe")
+        self.assertLess(idx_reopen, idx_reset)
 
     def test_ir_fsg_desync_header_immediate_resync_and_retry(self) -> None:
         w_px = mm_to_epson_px(4.0, 300)
@@ -3366,10 +3412,8 @@ class TestEpsonStudioGui(unittest.TestCase):
                 elif payload == CMD_FS_STATUS:
                     self._stage_step += 1
                     events.append(("FS_F", float(self._stage_step)))
-                    if self._stage_step == 1:
-                        self._rx.append(NAK)  # triggers ESC @
-                    elif self._stage_step == 2:
-                        self._rx.append(NAK)  # triggers Stage 2 reset_pipe
+                    if self._stage_step <= 4:
+                        self._rx.append(NAK)  # triggers ESC @, Stage 2 reopen + CAN, then Stage 3 reset_pipe
                     else:
                         self._rx.extend(bytes.fromhex("0100c000000000000080000000000000"))
                 return len(payload)
@@ -3388,14 +3432,19 @@ class TestEpsonStudioGui(unittest.TestCase):
         idx_fsf1 = next(i for i, e in enumerate(events) if e == ("FS_F", 1.0))
         idx_esc = next(i for i, e in enumerate(events) if e[0] == "ESC_RESET")
         idx_fsf2 = next(i for i, e in enumerate(events) if e == ("FS_F", 2.0))
+        idx_reopen = next(i for i, e in enumerate(events) if e[0] == "REOPEN")
+        idx_can_reopen = next(i for i in range(idx_reopen + 1, len(events)) if events[i][0] == "CAN")
+        idx_fsf4 = next(i for i, e in enumerate(events) if e == ("FS_F", 4.0))
         idx_rst = next(i for i, e in enumerate(events) if e[0] == "RESET_PIPE")
-        idx_can2 = next(i for i in range(idx_rst + 1, len(events)) if events[i][0] == "CAN")
-        idx_fsf3 = next(i for i, e in enumerate(events) if e == ("FS_F", 3.0))
+        idx_can_rst = next(i for i in range(idx_rst + 1, len(events)) if events[i][0] == "CAN")
+        idx_fsf5 = next(i for i, e in enumerate(events) if e == ("FS_F", 5.0))
 
+        self.assertLess(idx_reopen, idx_rst)
         self.assertIn(("DELAY", EpsonScanner.RECOVERY_STEP_SETTLE_S), events[idx_can1:idx_fsf1])
         self.assertIn(("DELAY", EpsonScanner.RECOVERY_STEP_SETTLE_S), events[idx_esc:idx_fsf2])
-        self.assertIn(("DELAY", EpsonScanner.RECOVERY_STEP_SETTLE_S), events[idx_rst:idx_can2])
-        self.assertIn(("DELAY", EpsonScanner.RECOVERY_STEP_SETTLE_S), events[idx_can2:idx_fsf3])
+        self.assertIn(("DELAY", EpsonScanner.RECOVERY_STEP_SETTLE_S), events[idx_can_reopen:idx_fsf4])
+        self.assertIn(("DELAY", EpsonScanner.RECOVERY_STEP_SETTLE_S), events[idx_rst:idx_can_rst])
+        self.assertIn(("DELAY", EpsonScanner.RECOVERY_STEP_SETTLE_S), events[idx_can_rst:idx_fsf5])
 
         # 2. _run_esci2_pass waits POST_RECOVERY_RETRY_SETTLE_S after successful recovery before retry
         pass_events: list[tuple[str, float]] = []
