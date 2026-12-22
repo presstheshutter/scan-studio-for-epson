@@ -1,5 +1,29 @@
 # ChangeLog — Scan Studio for Epson
 
+## [Unreleased]
+
+### Tab 1 프리뷰 · 프레임 편집
+- **프레임 자유 회전·다중 선택·추가/제거**: `epson_studio/gui/flatbed_canvas.py`, `epson_studio/frame_geometry.py`
+  - 회전 핸들(Shift 15° 스냅), Ctrl+클릭 다중 선택 일괄 회전, `+`/`-`/`Delete` 프레임 관리, 회전 프레임 AABB 스캔 후 RGB/IR 자동 회전·크롭, 스캔 좌표 Interlock.
+- **120 필름 홀더 프리셋 3종 + 프레임 경계 자동 맞춤**: `epson_studio/gui/holder_presets.py`, `epson_studio/frame_autofit.py`
+  - `120 6×4.5`(4컷), `120 6×9`(2컷), `120 6×10`(2컷) 추가, `프레임 경계 자동 맞춤`(안쪽 여백 0.0~3.0mm, 회전·다중 선택 지원).
+
+### 현상 · 노출
+- **포지티브 슬라이드(E-6)**: `epson_studio/processing.py`
+  - Epson `FS W` 감마 인코딩 출력에 대한 중복 `1/2.2` 감마 제거, `pos_lo`/`pos_hi` 통계 영역·마스크 교정(홀더/유리면 테두리, 빈 슬롯 제외).
+- **홀더 컬러·노출 잠금 및 오버뷰**: 안전 내부 마진·유효 필름 마스크 통합, 잠금 ON/OFF 밝기 일치, 홀더 경계 반음영 번짐 제거.
+- **UI**: Tab 2 슬라이더 수치 표시·방향 통일·더블클릭 초기화, 저장 옵션/로그 패널 자동 확대 방지.
+
+### USB 안정성
+- `epson_studio/scanner.py`, `epson_studio/transport.py`
+  - 세션 복구 순서 교정(비파괴 핸들 재오픈 우선, `reset_pipe` 최후 수단), `FS G` 블록 읽기 타임아웃 60s, 세로 스트립 원샷 예산 350 MiB, RGB→IR 전환·컷 간 안정화 딜레이, macOS `libusb` 정렬 읽기/`errno` 복구.
+  - 규격서 `docs/ESCI2_SIGNAL_SPEC.md` 동기화.
+
+### 회귀 테스트
+- `python -m unittest discover -s tests -v`: **63건 전체 통과**.
+
+---
+
 ## [v0.2.0] - 2026-12-18
 
 ### 하드웨어 프로토콜 · IR 먼지 제거 · USB 안정화
