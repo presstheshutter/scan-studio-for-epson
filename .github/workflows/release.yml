@@ -1,4 +1,4 @@
-name: Release Build (macOS arm64)
+name: Release Windows & macOS
 
 on:
   push:
@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Release tag to attach macOS artifact to (e.g. v0.3.0)"
+        description: "Release tag to build & publish (e.g. v0.3.0)"
         required: false
         default: "v0.3.0"
 
@@ -15,8 +15,143 @@ permissions:
   contents: write
 
 jobs:
+  build-windows:
+    runs-on: windows-latest
+    outputs:
+      app_version: ${{ steps.meta.outputs.app_ver }}
+      tag: ${{ steps.meta.outputs.tag }}
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+
+      - name: Resolve and validate release version
+        id: meta
+        env:
+          INPUT_TAG: ${{ github.event.inputs.release_tag }}
+        run: |
+          $ver = (python -c "import epson_studio; print(epson_studio.__version__)").Trim()
+          if ($env:GITHUB_REF -like 'refs/tags/v*') {
+            $tag = $env:GITHUB_REF_NAME
+          } elseif (-not [string]::IsNullOrWhiteSpace($env:INPUT_TAG)) {
+            $tag = $env:INPUT_TAG.Trim()
+          } else {
+            $tag = "v$ver"
+          }
+          "APP_VERSION=$ver" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "app_ver=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          if ($tag -ne "v$ver") {
+            throw "Tag '$tag' does not match epson_studio.__version__ 'v$ver'."
+          }
+
+      - name: Run unit & headless GUI tests
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: python -m unittest discover -s tests -v
+
+      - name: Generate Windows PE version info
+        run: python build_version_info.py --output build/version_info.txt
+
+      - name: Build Windows onefile EXE and portable onedir ZIP
+        run: |
+          $ver = $env:APP_VERSION
+          $commonArgs = @(
+            '--noconfirm', '--clean', '--windowed',
+            '--name', "ScanStudioForEpson_v$ver",
+            '--version-file', 'build/version_info.txt',
+            '--add-data', 'LICENSE;.',
+            '--add-data', 'NOTICE;.',
+            '--add-data', 'THIRD_PARTY_LICENSES.md;.',
+            '--hidden-import', 'epson_studio.it8_calibration',
+            '--hidden-import', 'epson_studio.gui.focus_cal_dialog',
+            '--exclude-module', 'matplotlib', '--exclude-module', 'scipy', '--exclude-module', 'pandas',
+            '--exclude-module', 'sklearn', '--exclude-module', 'IPython', '--exclude-module', 'jupyter',
+            '--exclude-module', 'tkinter', '--exclude-module', '_tkinter', '--exclude-module', 'sympy',
+            '--exclude-module', 'trimesh', '--exclude-module', 'onnxruntime', '--exclude-module', 'fitz',
+            '--exclude-module', 'pymupdf', '--exclude-module', 'build123d', '--exclude-module', 'OCP',
+            '--exclude-module', 'openpyxl', '--exclude-module', 'networkx', '--exclude-module', 'pytest',
+            '--exclude-module', 'PySide6', '--exclude-module', 'PySide2', '--exclude-module', 'PyQt6'
+          )
+
+          foreach ($dll in @('msvcp140.dll', 'msvcp140_1.dll', 'vcruntime140.dll', 'vcruntime140_1.dll')) {
+            $dllPath = "C:\Windows\System32\$dll"
+            if (Test-Path $dllPath) {
+              $commonArgs += @('--add-binary', "$dllPath;.")
+            }
+          }
+
+          Write-Host "=== Building onefile EXE ==="
+          python -m PyInstaller --onefile @commonArgs main.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          Write-Host "=== Building onedir Portable ZIP ==="
+          $portableRoot = "dist/portable"
+          Remove-Item $portableRoot -Recurse -Force -ErrorAction SilentlyContinue
+          python -m PyInstaller --onedir --distpath $portableRoot @commonArgs main.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $portableAppDir = "$portableRoot/ScanStudioForEpson_v$ver"
+          foreach ($doc in @('LICENSE', 'NOTICE', 'THIRD_PARTY_LICENSES.md', 'README.md', 'ChangeLog.txt')) {
+            if (Test-Path $doc) {
+              Copy-Item $doc -Destination $portableAppDir -Force
+            }
+          }
+          $zipPath = "dist/ScanStudioForEpson_v${ver}_win64_portable.zip"
+          Compress-Archive -Path $portableAppDir -DestinationPath $zipPath -Force
+
+      - name: Verify PE version metadata and compute SHA-256
+        run: |
+          $ver = $env:APP_VERSION
+          $exe = "dist/ScanStudioForEpson_v$ver.exe"
+          $zip = "dist/ScanStudioForEpson_v${ver}_win64_portable.zip"
+          if (-not (Test-Path $exe)) { throw "Missing EXE: $exe" }
+          if (-not (Test-Path $zip)) { throw "Missing Portable ZIP: $zip" }
+
+          $vi = (Get-Item $exe).VersionInfo
+          Write-Host ($vi | Format-List FileVersion, ProductVersion, ProductName, FileDescription, OriginalFilename, LegalCopyright | Out-String)
+          if (-not $vi.ProductVersion.StartsWith($ver)) {
+            throw "ProductVersion mismatch: $($vi.ProductVersion)"
+          }
+          if ($vi.ProductName -ne 'Scan Studio for Epson') {
+            throw "ProductName mismatch: $($vi.ProductName)"
+          }
+
+          $exeHash = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLower()
+          "$exeHash  ScanStudioForEpson_v$ver.exe" | Out-File -FilePath "$exe.sha256" -Encoding ascii
+
+          $zipHash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+          "$zipHash  ScanStudioForEpson_v${ver}_win64_portable.zip" | Out-File -FilePath "$zip.sha256" -Encoding ascii
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: ScanStudioForEpson-${{ steps.meta.outputs.tag }}-win64
+          path: |
+            dist/ScanStudioForEpson_v*.exe
+            dist/ScanStudioForEpson_v*.exe.sha256
+            dist/ScanStudioForEpson_v*_win64_portable.zip
+            dist/ScanStudioForEpson_v*_win64_portable.zip.sha256
+
   build-macos-arm64:
     runs-on: macos-15
+    outputs:
+      app_version: ${{ steps.meta.outputs.app_ver }}
+      tag: ${{ steps.meta.outputs.tag }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -72,6 +207,11 @@ jobs:
             --name ScanStudioForEpson \
             --osx-bundle-identifier "org.scanstudio.epson" \
             --add-binary "${LIBUSB_DYLIB}:." \
+            --hidden-import usb.backend.libusb1 \
+            --hidden-import usb.core \
+            --hidden-import usb.util \
+            --hidden-import epson_studio.it8_calibration \
+            --hidden-import epson_studio.gui.focus_cal_dialog \
             --exclude-module matplotlib \
             --exclude-module tkinter \
             --exclude-module pytest \
@@ -112,17 +252,65 @@ jobs:
             dist/ScanStudioForEpson_${{ steps.meta.outputs.tag }}_macos_arm64.zip
             dist/ScanStudioForEpson_${{ steps.meta.outputs.tag }}_macos_arm64.zip.sha256
 
-      - name: Attach artifact to GitHub Release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ steps.meta.outputs.tag }}
+  publish-release:
+    runs-on: ubuntu-latest
+    needs: [build-windows, build-macos-arm64]
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      APP_VERSION: ${{ needs.build-windows.outputs.app_version }}
+      TAG: ${{ needs.build-windows.outputs.tag }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v8
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Publish GitHub Release
         run: |
-          ZIP_PATH="dist/ScanStudioForEpson_${TAG}_macos_arm64.zip"
-          SHA_PATH="${ZIP_PATH}.sha256"
-          if gh release view "${TAG}" >/dev/null 2>&1; then
-            gh release upload "${TAG}" "${ZIP_PATH}" "${SHA_PATH}" --clobber
+          ver="${APP_VERSION}"
+          tag="${TAG}"
+          ls -lh release-assets/
+          cat << 'EOF' > release_notes.md
+          ## Scan Studio for Epson v__VER__ (Windows x64 / macOS arm64)
+
+          Python 설치 없이 바로 실행할 수 있는 Windows 64-bit 및 macOS Apple Silicon 배포본입니다.
+
+          ### 다운로드 선택 가이드
+          - **Windows 포터블 ZIP (권장):** `ScanStudioForEpson_v__VER___win64_portable.zip` — 압축 해제 후 폴더 내 `ScanStudioForEpson_v__VER__.exe` 실행 (즉시 실행 · 백신 오탐 최소화)
+          - **Windows 단일 실행 파일:** `ScanStudioForEpson_v__VER__.exe` — 파일 1개로 실행 (`--onefile`, 첫 실행 시 임시 폴더 압축 해제로 수 초 소요)
+          - **macOS Apple Silicon (M1~M4):** `ScanStudioForEpson_v__VER___macos_arm64.zip` — 압축 해제 후 `ScanStudioForEpson.app` 실행
+
+          ### 지원 스캐너 & 광학 경로
+          - **Epson Perfection V700 / V750 / V800 / V850** (`GT-X900 / GT-X970 / GT-X980`, Windows `usbscan.sys` / macOS `libusb`)
+          - **광학 경로:** TPU1 필름 홀더 (`6400 DPI` · 초점 `3.0mm` · 하드웨어 IR) / TPU2 8×10 글래스 (`4800 DPI`) / 평판 반사 원고 (`4800 DPI`)
+          - **홀더 프리셋:** `35mm 12컷` · `120 6×4.5` · `120 6×6` · `120 6×7` · `120 6×9` · `120 6×10` · `4×5 2매` · `슬라이드 12컷`
+
+          ### 주요 변경 내역
+          - 상세 변경사항은 [ChangeLog.txt](https://github.com/presstheshutter/scan-studio-for-epson/blob/v__VER__/ChangeLog.txt)를 참고해 주세요.
+
+          ### 실행 및 문제 진단 안내
+          - **Windows:** SmartScreen 경고가 표시되는 경우 **추가 정보 → 실행**을 클릭해 주세요. 일부 백신 오탐 시 **포터블 ZIP**을 사용하거나 허용 목록에 추가해 주세요.
+          - **macOS Gatekeeper:** 공증 전 오픈소스 앱이므로 처음 실행 시 앱을 `/Applications`로 옮긴 뒤 터미널에서 `xattr -cr /Applications/ScanStudioForEpson.app`을 실행해 주세요.
+          - 실행 중 오류가 발생하면 실행 파일과 같은 폴더의 `logs\startup_diag.log` 및 `logs\scan_debug.log`가 자동 생성됩니다.
+
+          ### 라이선스 및 고지
+          - GNU General Public License v3.0 or later (`GPL-3.0-or-later`)
+          - 독립 오픈소스 프로젝트이며 어떠한 스캐너 제조사와도 제휴·보증 관계가 없습니다.
+          EOF
+          sed -i "s/^          //" release_notes.md
+          sed -i "s/__VER__/${ver}/g" release_notes.md
+          if gh release view "${tag}" >/dev/null 2>&1; then
+            gh release edit "${tag}" --title "Scan Studio for Epson ${tag}" --notes-file release_notes.md
+            gh release upload "${tag}" release-assets/* --clobber
           else
-            gh release create "${TAG}" "${ZIP_PATH}" "${SHA_PATH}" \
-              --title "Scan Studio for Epson ${TAG}" \
-              --generate-notes
+            gh release create "${tag}" release-assets/* \
+              --title "Scan Studio for Epson ${tag}" \
+              --notes-file release_notes.md
           fi
