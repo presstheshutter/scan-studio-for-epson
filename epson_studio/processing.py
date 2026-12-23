@@ -440,6 +440,12 @@ POSITIVE_BLACK_FLOOR_MAX_DELTA: float = 0.085
 POSITIVE_TONE_GAMMA: float = 1.14
 POSITIVE_TOE_KNEE: float = 0.28
 POSITIVE_TOE_STRENGTH: float = 0.20
+C41_LOCK_HI_PCT: float = 98.5
+C41_LOCK_LO_QUANTILE: float = 15.0
+C41_LOCK_D_LOW_CAP: float = 0.025
+C41_LOCK_EXP_STRIP_WEIGHT: float = 0.45
+C41_LOCK_EXP_SCALE_MIN: float = 0.65
+C41_LOCK_EXP_SCALE_MAX: float = 1.35
 
 
 def _compute_film_stats_mask(
@@ -2188,41 +2194,74 @@ def extract_strip_calibration(
         roi_valid = np.concatenate(active_crops, axis=0)
 
         if ft in ("color_negative", "bw_negative"):
-            base_rgb_norm = np.maximum(np.percentile(roi_valid, 99.6, axis=0), 0.03).astype(np.float32)
+            per_crop_bases = [
+                np.maximum(np.percentile(v, 99.6, axis=0), 0.03).astype(np.float32)
+                for v in per_crop_valid
+                if len(v) >= 32
+            ]
+            if per_crop_bases:
+                base_rgb_norm = np.max(np.stack(per_crop_bases, axis=0), axis=0).astype(np.float32)
+            else:
+                base_rgb_norm = np.maximum(np.percentile(roi_valid, 99.6, axis=0), 0.03).astype(np.float32)
             roi_d_pooled = (-np.log10(np.clip(roi_valid / base_rgb_norm[None, :], 1e-4, 1.0))).astype(np.float32)
             lo_pct = max(float(black_clip_pct), 0.5)
-            hi_pct = 100.0 - max(float(white_clip_pct), 0.5)
-            d_low = np.percentile(roi_d_pooled, lo_pct, axis=0).astype(np.float32)
+            hi_pct = min(100.0 - max(float(white_clip_pct), 0.5), C41_LOCK_HI_PCT)
 
+            exposed_d_lows: list[np.ndarray] = []
             exposed_d_highs: list[np.ndarray] = []
+            exposed_d_crops: list[np.ndarray] = []
+            all_d_lows: list[np.ndarray] = []
             all_d_highs: list[np.ndarray] = []
+            all_d_crops: list[np.ndarray] = []
             for v in per_crop_valid:
                 if len(v) < 32:
                     continue
                 d_f = (-np.log10(np.clip(v / base_rgb_norm[None, :], 1e-4, 1.0))).astype(np.float32)
                 fl, fh = np.percentile(d_f, [lo_pct, hi_pct], axis=0)
+                all_d_lows.append(fl.astype(np.float32))
                 all_d_highs.append(fh.astype(np.float32))
+                all_d_crops.append(d_f)
                 if float(np.mean(fh - fl)) >= 0.06:
+                    exposed_d_lows.append(fl.astype(np.float32))
                     exposed_d_highs.append(fh.astype(np.float32))
+                    exposed_d_crops.append(d_f)
 
+            src_d_lows = exposed_d_lows if exposed_d_lows else all_d_lows
             src_d_highs = exposed_d_highs if exposed_d_highs else all_d_highs
+            src_d_crops = exposed_d_crops if exposed_d_crops else all_d_crops
+
+            if src_d_lows:
+                d_low = np.minimum(
+                    np.percentile(np.stack(src_d_lows, axis=0), C41_LOCK_LO_QUANTILE, axis=0),
+                    np.float32(C41_LOCK_D_LOW_CAP),
+                ).astype(np.float32)
+            else:
+                d_low = np.minimum(
+                    np.percentile(roi_d_pooled, lo_pct, axis=0),
+                    np.float32(C41_LOCK_D_LOW_CAP),
+                ).astype(np.float32)
             if src_d_highs:
-                d_high = np.percentile(np.stack(src_d_highs, axis=0), 75.0, axis=0).astype(np.float32)
+                d_high = np.median(np.stack(src_d_highs, axis=0), axis=0).astype(np.float32)
             else:
                 d_high = np.percentile(roi_d_pooled, hi_pct, axis=0).astype(np.float32)
             span = np.maximum(d_high - d_low, np.float32(0.14)).astype(np.float32)
 
             gamma_blend = np.ones(3, dtype=np.float32)
             if ft == "color_negative":
-                pos_roi = _filmic_shadow_toe(
-                    _filmic_shoulder((roi_d_pooled - d_low[None, :]) / span[None, :], knee=0.84, roll=0.32),
-                    toe_knee=0.36,
-                    toe_strength=0.32,
-                )
-                med = np.clip(np.median(pos_roi, axis=0), 0.05, 0.95)
-                med_gray = float(np.mean(med))
-                gamma_ch = np.clip(np.log(med_gray) / np.log(med), 0.80, 1.25)
-                gamma_blend = (1.0 + 0.65 * (gamma_ch - 1.0)).astype(np.float32)
+                gam_list: list[np.ndarray] = []
+                for d_f in src_d_crops:
+                    pos_f = _filmic_shadow_toe(
+                        _filmic_shoulder((d_f - d_low[None, :]) / span[None, :], knee=0.84, roll=0.32),
+                        toe_knee=0.36,
+                        toe_strength=0.32,
+                    )
+                    med = np.clip(np.median(pos_f, axis=0), 0.05, 0.95)
+                    med_gray = float(np.mean(med))
+                    gamma_ch = np.clip(np.log(med_gray) / np.log(med), 0.85, 1.18)
+                    gam_list.append(gamma_ch.astype(np.float32))
+                if gam_list:
+                    gamma_med = np.median(np.stack(gam_list, axis=0), axis=0).astype(np.float32)
+                    gamma_blend = (1.0 + 0.55 * (gamma_med - 1.0)).astype(np.float32)
 
             return {
                 "film_type": ft,
@@ -2230,6 +2269,7 @@ def extract_strip_calibration(
                 "d_low": [float(x) for x in d_low],
                 "d_high": [float(x) for x in d_high],
                 "gamma_blend": [float(x) for x in gamma_blend],
+                "exposure_assist": True,
                 "border_margin": margin_out,
                 "valid_film_ratio": round(float(valid_ratio), 6),
             }
@@ -2419,6 +2459,58 @@ def _develop_to_pos_f32(
                     and rgb_src.shape[:2] == (H, W)
                     and rgb_src.dtype in (np.uint16, np.uint8)
                 )
+            strip_span = np.maximum(d_high - d_low, np.float32(0.14)).astype(np.float32)
+            if bool(lock.get("exposure_assist", False)):
+                roi_d_lock: Optional[np.ndarray] = None
+                if D_use is not None:
+                    roi_d_cur = D_use[y0:y1:stride, x0:x1:stride]
+                    if base_rgb_norm is not None:
+                        roi_s_ea = np.clip(base_rgb_norm[None, None, :] * np.power(10.0, -roi_d_cur), 1e-5, 1.0)
+                    elif rgb_src is not None:
+                        max_dn_ea = 65535.0 if rgb_src.dtype == np.uint16 else 255.0
+                        roi_s_ea = np.clip(
+                            rgb_src[y0:y1:stride, x0:x1:stride].astype(np.float32) / np.float32(max_dn_ea),
+                            1e-5,
+                            1.0,
+                        )
+                    else:
+                        roi_s_ea = np.full(roi_d_cur.shape, 0.5, dtype=np.float32)
+                    vm_ea, _ = _compute_film_stats_mask(
+                        roi_s_ea, film_type=film_type, valid_film_mask=roi_vm
+                    )
+                    roi_d_lock = np.clip(
+                        roi_d_cur[vm_ea] + ir_density_delta[None, :],
+                        np.float32(0.0),
+                        np.float32(4.0),
+                    )
+                elif rgb_src is not None:
+                    max_dn_ea = 65535.0 if rgb_src.dtype == np.uint16 else 255.0
+                    roi_s_ea = np.clip(
+                        rgb_src[y0:y1:stride, x0:x1:stride].astype(np.float32) / np.float32(max_dn_ea),
+                        1e-5,
+                        1.0,
+                    )
+                    vm_ea, _ = _compute_film_stats_mask(
+                        roi_s_ea, film_type=film_type, valid_film_mask=roi_vm
+                    )
+                    roi_d_lock = (-np.log10(np.clip(roi_s_ea[vm_ea] / lock_base[None, :], 1e-4, 1.0))).astype(
+                        np.float32
+                    )
+                if roi_d_lock is not None and len(roi_d_lock) >= 32:
+                    hi_pct_c = min(100.0 - max(white_clip_pct, 0.5), C41_LOCK_HI_PCT)
+                    frame_fh = np.percentile(roi_d_lock, hi_pct_c, axis=0).astype(np.float32)
+                    strip_span_mean = float(np.mean(strip_span))
+                    span_ratio = strip_span / np.float32(max(strip_span_mean, 1e-4))
+                    frame_span_mean = float(np.mean(np.maximum(frame_fh - d_low, np.float32(0.06))))
+                    eff_span_mean = float(
+                        np.clip(
+                            C41_LOCK_EXP_STRIP_WEIGHT * strip_span_mean
+                            + (1.0 - C41_LOCK_EXP_STRIP_WEIGHT) * frame_span_mean,
+                            C41_LOCK_EXP_SCALE_MIN * strip_span_mean,
+                            C41_LOCK_EXP_SCALE_MAX * strip_span_mean,
+                        )
+                    )
+                    d_high = (d_low + np.float32(eff_span_mean) * span_ratio).astype(np.float32)
             span = np.maximum(d_high - d_low, np.float32(0.14)).astype(np.float32)
         else:
             ir_density_delta = np.zeros(3, dtype=np.float32)
