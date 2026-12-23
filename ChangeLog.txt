@@ -1,5 +1,27 @@
 # ChangeLog — Scan Studio for Epson
 
+## [v0.5.0] - 2026-12-23
+
+### 포지티브 슬라이드(E-6) 암부 색균형 · 톤 커브 튜닝
+- `epson_studio/processing.py`, `epson_studio/gui/workers.py`
+  - `_compute_positive_levels()` 추가: 유효 슬라이드 ROI 휘도 하위 1% 중앙값 기반 채널별 암부 블랙 플로어 정렬(`pos_lo_rgb`, 최소 채널 대비 편차 `0.085` 상한 클램핑, `pos_hi` 스칼라 유지)로 Epson TPU 원시 센서의 적색 암부 베일 제거 및 단색 장면 색붕괴 방지.
+  - `_apply_positive_tone_curve()` 추가: 후보 D E-6 톤 커브(`gamma 1.14` + `_filmic_shadow_toe(0.28, 0.20)`) 적용으로 깊은 Dmax와 중간톤·하이라이트 후보정 여유 동시 확보.
+  - 홀더 컬러·노출 잠금(`extract_strip_calibration` `pos_lo_rgb`, 구형 스칼라 잠금 하위 호환), `ExportWorker` 진단 로그 `lock_cal.pos_lo_rgb`, Tab 1 전체 프리뷰(`develop_overview_preview`) 일관 적용 (`linear_raw_mode` 및 IT8 ICC 경로는 100% 우회 보존).
+
+### C-41 컬러 네거티브 홀더 컬러·노출 잠금 개선
+- `epson_studio/processing.py`
+  - `extract_strip_calibration()`: 다중 프레임 베이스 희석을 차단하는 `Max-Base`(프레임별 `p99.6` 최대값), 과노출 아웃라이어 내성을 높인 `98.5%` 중앙값 `d_high`, `p15`(`<= 0.025`) `d_low`, 프레임별 중앙값 `gamma_blend`(`0.55` 블렌딩, `[0.85, 1.18]` 클램핑) 적용.
+  - `_develop_to_pos_f32()`: `exposure_assist=True` 시 스트립의 베이스·화밸·채널 스팬 비율(`span_ratio`)은 100% 잠금 유지하고 전체 노출 스케일만 프레임별로 완만하게 보정(`0.45×strip + 0.55×frame`, `0.65~1.35×` 클램핑)하여 역광 하이라이트 날림과 저노출 암부 뭉개짐 완화.
+
+### 문서 · 릴리즈 정비
+- `README.md`, `.github/workflows/release.yml`
+  - `v0.5.0` 다운로드 파일명·제품 버전(`0.5.0.0`)·워크플로우 기본 태그 동기화.
+
+### 회귀 테스트
+- `python -X faulthandler -m unittest discover -s tests -v`: **73건 전체 통과**.
+
+---
+
 ## [v0.4.0] - 2026-12-23
 
 ### macOS `libusb` 통신 · 복구 안정화
