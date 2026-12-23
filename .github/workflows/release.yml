@@ -149,7 +149,7 @@ jobs:
             dist/ScanStudioForEpson_v*_win64_portable.zip.sha256
 
   build-macos-arm64:
-    runs-on: macos-15
+    runs-on: macos-latest
     outputs:
       app_version: ${{ steps.meta.outputs.app_ver }}
       tag: ${{ steps.meta.outputs.tag }}
