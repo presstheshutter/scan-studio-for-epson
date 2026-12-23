@@ -5230,16 +5230,16 @@ class TestPresetsAndFrameAutoFit(unittest.TestCase):
         raw = np.clip(np.rint(img_f * 65535.0), 0, 65535).astype(np.uint16)
 
         ov = develop_overview_preview(raw, film_type="positive")
-        self.assertLess(float(ov[:10].mean()), 45.0)
-        self.assertAlmostEqual(float(ov[h // 2 - 2 : h // 2 + 2].mean()), 126.0, delta=6.0)
+        self.assertLess(float(ov[:10].mean()), 15.0)
+        self.assertAlmostEqual(float(ov[h // 2 - 2 : h // 2 + 2].mean()), 116.0, delta=6.0)
 
         out_no_al = develop_film_frame(raw, RenderParams(film_type="positive", slide_auto_levels=False), output_16bit=False)
         self.assertLess(float(out_no_al[:10].mean()), 45.0)
         self.assertAlmostEqual(float(out_no_al[h // 2 - 2 : h // 2 + 2].mean()), 126.0, delta=6.0)
 
         out_al = develop_film_frame(raw, RenderParams(film_type="positive", slide_auto_levels=True), output_16bit=False)
-        self.assertLess(float(out_al[:10].mean()), 30.0)
-        self.assertAlmostEqual(float(out_al[h // 2 - 2 : h // 2 + 2].mean()), 128.0, delta=8.0)
+        self.assertLess(float(out_al[:10].mean()), 15.0)
+        self.assertAlmostEqual(float(out_al[h // 2 - 2 : h // 2 + 2].mean()), 116.0, delta=8.0)
 
         res = ScanResult(
             rgb=raw, ir=None, dpi=150, bit_depth=16,
@@ -5250,6 +5250,101 @@ class TestPresetsAndFrameAutoFit(unittest.TestCase):
         assert base_u8 is not None
         self.assertLess(float(base_u8[:10].mean()), 45.0)
         self.assertAlmostEqual(float(base_u8[h // 2 - 2 : h // 2 + 2].mean()), 126.0, delta=6.0)
+
+    def test_positive_slide_candidate_d_black_floor_and_tone_curve(self) -> None:
+        from unittest.mock import patch
+
+        from epson_studio.gui.workers import ExportWorker
+        from epson_studio.models import ScanResult
+        from epson_studio.processing import (
+            POSITIVE_BLACK_FLOOR_MAX_DELTA,
+            RenderParams,
+            develop_film_frame,
+            extract_strip_calibration,
+        )
+
+        # 1. Synthetic E-6 slide with realistic Epson red shadow leak (R~0.17, G~0.11, B~0.13) and neutral highlight (~0.88).
+        h, w = 160, 160
+        t = np.linspace(0.0, 1.0, h, dtype=np.float32)[:, None]
+        t = np.repeat(t, w, axis=1)
+        r = 0.17 + (0.88 - 0.17) * t
+        g = 0.11 + (0.88 - 0.11) * t
+        b = 0.13 + (0.88 - 0.13) * t
+        slide = np.clip(np.rint(np.stack([r, g, b], axis=-1) * 65535.0), 0, 65535).astype(np.uint16)
+
+        diag: dict = {}
+        out_f = develop_film_frame(
+            slide, RenderParams(film_type="positive"), output_16bit=True, ir_diag=diag
+        ).astype(np.float32) / 65535.0
+        lo_rgb = diag["applied_pos_lo_rgb"]
+        self.assertEqual(len(lo_rgb), 3)
+        self.assertGreater(lo_rgb[0] - lo_rgb[1], 0.045)
+        self.assertLess(lo_rgb[0] - lo_rgb[1], 0.068)
+        shadow = out_f[:16, :]
+        self.assertLess(float(np.mean(np.abs(shadow[..., 0] - shadow[..., 1]))), 0.015)
+        self.assertLess(float(np.percentile(out_f, 1.0)), 0.015)
+        hi = out_f[-16:, :]
+        self.assertLess(float(np.mean(np.abs(hi[..., 0] - hi[..., 1]))), 0.025)
+        self.assertLess(float(np.mean(np.abs(hi[..., 2] - hi[..., 1]))), 0.025)
+
+        # 2. Monochrome / all-red frame safety: delta_c clamped to POSITIVE_BLACK_FLOOR_MAX_DELTA (0.085).
+        red_frame = np.zeros((100, 100, 3), dtype=np.uint16)
+        red_frame[..., 0] = int(0.65 * 65535)
+        red_frame[..., 1] = int(0.12 * 65535)
+        red_frame[..., 2] = int(0.12 * 65535)
+        d_red: dict = {}
+        out_red = develop_film_frame(
+            red_frame, RenderParams(film_type="positive"), output_16bit=False, ir_diag=d_red
+        )
+        lo_red = d_red["applied_pos_lo_rgb"]
+        self.assertLessEqual(lo_red[0] - lo_red[1], POSITIVE_BLACK_FLOOR_MAX_DELTA + 1e-3)
+        self.assertGreater(float(out_red[..., 0].mean()) - float(out_red[..., 1].mean()), 100.0)
+
+        # 3. Holder color-lock consistency and legacy scalar-only lock backwards compatibility.
+        cal = extract_strip_calibration(slide, film_type="positive")
+        self.assertIn("pos_lo_rgb", cal)
+        self.assertEqual(len(cal["pos_lo_rgb"]), 3)
+        out_locked = develop_film_frame(
+            slide, RenderParams(film_type="positive", locked_calibration=cal), output_16bit=True
+        ).astype(np.float32) / 65535.0
+        self.assertLess(float(np.mean(np.abs(out_locked - out_f))), 0.002)
+
+        legacy_lock = {"film_type": "positive", "pos_lo": 0.11, "pos_hi": 0.86}
+        out_legacy = develop_film_frame(
+            slide, RenderParams(film_type="positive", locked_calibration=legacy_lock), output_16bit=False
+        )
+        self.assertEqual(out_legacy.shape, slide.shape)
+
+        # 4. ExportWorker logs pos_lo_rgb inside lock_cal.
+        res = ScanResult(
+            rgb=slide, ir=None, dpi=300, bit_depth=16,
+            width_px=w, height_px=h, x_mm=0.0, y_mm=0.0, w_mm=36.0, h_mm=24.0,
+        )
+        logged: list[tuple[str, dict]] = []
+        with tempfile.TemporaryDirectory() as tmpdir:
+            worker = ExportWorker()
+            worker.enqueue({
+                "frame_index": 1,
+                "save_num": 1,
+                "result": res,
+                "params": RenderParams(film_type="positive", locked_calibration=cal),
+                "out_dir": tmpdir,
+                "prefix": "slide_d_test",
+                "fmt": "tif",
+            })
+            worker.stop()
+            with patch("epson_studio.gui.workers.append_scan_debug_log", side_effect=lambda ev, pl: logged.append((ev, pl))):
+                worker.run()
+        diag_events = [pl for ev, pl in logged if ev == "export_ir_diag"]
+        self.assertEqual(len(diag_events), 1)
+        self.assertIn("pos_lo_rgb", diag_events[0]["lock_cal"])
+        self.assertEqual(len(diag_events[0]["lock_cal"]["pos_lo_rgb"]), 3)
+
+        # 5. linear_raw_mode=True bypasses black-floor alignment and tone curve completely.
+        out_lin = develop_film_frame(
+            slide, RenderParams(film_type="positive", linear_raw_mode=True), output_16bit=True
+        )
+        self.assertLess(float(np.mean(np.abs(out_lin.astype(np.float32) - slide.astype(np.float32)))), 2.0)
 
 
 if __name__ == "__main__":

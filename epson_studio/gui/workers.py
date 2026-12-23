@@ -812,7 +812,7 @@ class ExportWorker(QThread):
                 if lock_cfg is not None:
                     lock_cal_log: dict[str, Any] = {
                         k: [round(float(v), 4) for v in lock_cfg[k]]
-                        for k in ("base_rgb_norm", "d_low", "d_high")
+                        for k in ("base_rgb_norm", "d_low", "d_high", "pos_lo_rgb")
                         if k in lock_cfg
                     }
                     for k in ("pos_lo", "pos_hi"):
