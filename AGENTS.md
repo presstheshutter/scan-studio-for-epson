@@ -14,3 +14,8 @@
    - 램프 예열·캘리브레이션 등 상태 전환이 끝난 직후에는 짧은 안정화 대기(`0.3~0.5s`)를 둔 뒤 다음 명령(`FS W` 등)을 전송하고, 상태 폴링(`FS F`)은 `1.0~1.5s` 이상 간격을 유지한다.
    - 단순 `NAK`나 일시 지연에는 `IOCTL_RESET_PIPE`(`reset_pipe`)를 즉시 호출하지 않고 비파괴 `CAN(0x18)` + 대기 재시도를 우선한다(`reset_pipe`는 USB 토글 불일치를 유발할 수 있으므로 최후 수단으로만 사용한다).
    - 장시간 벌크 전송(`FS G`) 중에는 불필요한 상태 조회를 섞지 않고 블록 경계 단위로만 제어 명령을 주고받는다.
+5. **릴리즈·CI 빌드 원칙**
+   - Windows x64(메인: Portable ZIP + 단일 EXE + `.sha256`)와 macOS arm64(`.zip` + `.sha256`)를 항상 함께 빌드·게시한다.
+   - `build-macos-arm64` 러너는 구형 고정 라벨(`macos-14` 종료, `macos-15` 구형 풀 용량 부족·15분 큐 취소 빈발)을 쓰지 않고 최신 Apple Silicon(`arm64`) 기본 풀인 `runs-on: macos-latest`를 사용한다.
+   - `requirements.txt`의 `PyQt5==5.15.11` 고정을 임의로 해제하지 않는다(`5.15.12`는 Windows access violation 및 macOS `offscreen` 플러그인 초기화 실패 회귀 발생; 버전 상향 시 Windows·macOS CI 테스트 통과를 먼저 확인한다).
+   - CI 단위/GUI 테스트는 `python -X faulthandler -m unittest discover -s tests -v`(Windows는 `QT_ASSUME_STDERR_HAS_CONSOLE=1` 포함)로 실행하며, 러너 용량 부족으로 한쪽 잡만 취소된 경우 전체 재실행 대신 `gh run rerun <run_id> --failed`로 실패 잡만 재시도한다.

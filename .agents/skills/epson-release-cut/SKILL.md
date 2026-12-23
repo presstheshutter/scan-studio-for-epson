@@ -37,8 +37,12 @@ description: >-
   - `<title>`, 헤더/브랜드 서브타이틀, 본문, 하단 푸터, 인터랙티브 JS 설명 내 `vX.Y.Z` 일괄 갱신
   - 신규 UI 옵션·단축키·홀더 프리셋·광학 경로(`TPU1`/`TPU2`/`Flatbed`) 안내를 매뉴얼 본문/위젯에 반영
 - [ ] `.github/workflows/release.yml` (도입 시)
+  - `build-windows`(`windows-latest`) + `build-macos-arm64`(`runs-on: macos-latest`, 구형 `macos-15` 고정 금지) 동시 빌드 및 `publish-release` 일괄 게시 구조 유지
+  - `workflow_dispatch`의 `release_tag` 기본값 `vX.Y.Z` 동기화, `-X faulthandler` 및 Windows `QT_ASSUME_STDERR_HAS_CONSOLE: "1"` 유지
   - `publish-release` 잡의 릴리즈 노트 본문(지원 기종 및 홀더·광학 경로 목록)이 최신 상태인지 확인
   - 태그명(`vX.Y.Z`)과 `epson_studio.__version__`(`X.Y.Z`) 일치 검증 스텝이 정상 동작하는 형태인지 확인
+- [ ] `requirements.txt`
+  - `PyQt5==5.15.11` 등 Windows·macOS CI에서 검증된 Qt 버전 고정이 유지되는지 확인 (`5.15.12` 회귀 주의; 상향 시 양 OS CI 테스트 선검증 필수)
 - [ ] `.github/ISSUE_TEMPLATE/bug_report.yml` (도입 시)
   - `scanner_model` 드롭다운에 지원 기종(`V700`, `V750`, `V800`, `V850`, `GT-X900`, `GT-X970`, `GT-X980`)이 포함되어 있는지 확인
 - [ ] `build_version_info.py` (도입 시)
@@ -65,4 +69,5 @@ description: >-
 1. `release/vX.Y.Z` 브랜치에 변경사항을 커밋한다.
 2. 사용자 승인 후 `origin/main`을 재동기화하고 푸시하여 PR을 머지한다.
 3. `main`에 머지된 커밋에 대해 사용자 승인 후 `vX.Y.Z` 태그를 생성·푸시한다.
-4. GitHub Actions(`release.yml` 도입 시)가 릴리즈 산출물 및 `.sha256` 파일을 정상 업로드했는지 확인한다.
+4. GitHub Actions(`release.yml` 도입 시)가 릴리즈 산출물(Windows Portable ZIP + 단일 EXE, macOS arm64 `.zip`, 각 `.sha256`)을 정상 업로드했는지 확인한다.
+   - 호스티드 러너 용량 부족(15분 큐 대기 타임아웃) 등으로 한쪽 플랫폼 잡만 취소된 경우, 이미 성공한 아티팩트를 보존하기 위해 전체 재실행 대신 `gh run rerun <run_id> --failed`로 실패 잡만 재시도한다.
