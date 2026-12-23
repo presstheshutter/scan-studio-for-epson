@@ -5,10 +5,15 @@ Epson Perfection V700 / V750 / V800 / V850 (`GT-X900 / GT-X970 / GT-X980`) 평�
 ## 주요 기능
 - **ESC/I-2 16-bit RGB + 하드웨어 IR 캡처** (Windows `usbscan.sys` / macOS `libusb`)
   - `FS S` + `ESC #` 핸드셰이크를 통한 V700/GT-X900 하드웨어 IR 잠금 해제 및 `1200 DPI` 고속 IR 취득 지원
-  - 세로 스트립 원샷·2단계 배치 IR 스캔, 비파괴 핸들 재오픈 우선 세션 복구(`CAN` / `ESC @` / `reopen` / `reset_pipe`), `macOS libusb` 정렬 읽기·`errno` 복구 및 `logs/scan_debug.log` 진단
+  - `256 KiB` 안전 블록 버퍼 상한, Windows 스캔 중 절전 방지(`SetThreadExecutionState`), 세로 스트립 원샷·2단계 배치 IR 스캔, 비파괴 핸들 재오픈 우선 세션 복구(`CAN` / `ESC @` / `reopen` / `reset_pipe`), macOS `libusb` 정렬 읽기·활성 구성 보호(`set_configuration` 생략)·`errno` 복구 및 `logs/scan_debug.log` 진단
 - **듀얼 렌즈 광학 경로 & 2D 평판 프리뷰**: High-Res 6400 DPI(TPU1 3.0mm) / Wide-Area 4800 DPI(TPU2 8×10 / Flatbed) 전환, 홀더 프리셋(`35mm 12컷`, `120 6×4.5`, `120 6×6`, `120 6×7`, `120 6×9`, `120 6×10`, `4×5 2매`, `슬라이드 12컷`), 프레임 자유 회전·다중 선택, 프레임 경계 자동 맞춤, 프리뷰 확대·축소·패닝
 - **고정 초점 우회 포커스 캘리브레이션 도우미**: 홀더 높이를 바꿔가며 중앙 100% 크롭의 라플라시안 분산 선예도 점수와 그래프 비교
 - **비파괴 필름 현상 & V700 보정 IR 먼지 제거**: 노리츠 CMYD 패드, 미세 회전 보정, 실시간 IR 먼지 마스크 프리뷰, 시작 번호 순번 카운터, JPEG 화질(1~100%), 16-bit Linear Raw 및 Raw RGB+IR 덤프 출력
+
+## 다운로드 (v0.4.0)
+- **Windows 포터블 ZIP (권장):** `ScanStudioForEpson_v0.4.0_win64_portable.zip` — 압축 해제 후 폴더 내 `ScanStudioForEpson_v0.4.0.exe` 실행 (즉시 실행 · 백신 오탐 최소화)
+- **Windows 단일 실행 파일:** `ScanStudioForEpson_v0.4.0.exe` — 파일 속성 제품 버전 `0.4.0.0`
+- **macOS Apple Silicon (M1~M4):** `ScanStudioForEpson_v0.4.0_macos_arm64.zip` — 압축 해제 후 `ScanStudioForEpson.app` 실행
 
 ## 실행 방법
 ```bash
@@ -26,6 +31,27 @@ python scripts/probe_epson_v700.py
 ```bash
 python -m unittest discover -s tests -v
 ```
+
+## USB 연결·케이블 및 절전 모드 주의사항
+대용량 고해상도(2400~3200 DPI+) 필름 스캔은 USB 2.0 벌크 전송을 장시간 연속으로 사용하므로, 통신 끊김(`WinError=121/995`, macOS `[Errno 60]`)을 예방하기 위해 아래 사항을 권장합니다.
+
+### USB 케이블 및 포트 연결 (공통)
+- **메인보드 후면 직결:** USB 허브, 도킹 스테이션, PC 케이스 전면 포트 대신 **PC 본체 메인보드 후면 USB 포트(가능하면 USB 2.0 포트)**에 직접 연결해 주세요.
+- **짧은 차폐 케이블 사용:** 2m를 초과하는 긴 케이블, 노후 케이블, 연장 케이블은 신호 감쇠로 중도 끊김을 유발할 수 있습니다. **페라이트 코어가 부착된 짧은(1.0~1.8m) 차폐 USB-B 케이블**을 권장합니다.
+
+### Windows 전원 및 USB 절전 모드 설정
+- 본 앱은 프리뷰·본스캔 중 Windows 시스템 절전 진입을 자동으로 차단(`SetThreadExecutionState`)하지만, **OS의 USB 포트 전원 절약 정책은 별도로 동작**합니다. 아래 두 설정을 함께 해제해 주세요.
+  1. **제어판 → 전원 옵션 → 설정 변경 → 고급 전원 관리 설정 변경** → **USB 설정 → USB 선택적 절전 모드 설정: `사용 안 함`**
+  2. **장치 관리자 → 범용 직렬 버스 컨트롤러** → **USB 루트 허브 / xHCI 호스트 컨트롤러** 우클릭 → **속성 → 전원 관리 탭** → **`전원을 절약하기 위해 컴퓨터가 이 장치를 끌 수 있음` 체크 해제**
+
+### macOS 연결 및 백그라운드 앱 주의사항
+- 공증 전 오픈소스 앱이므로 처음 실행 시 앱을 `/Applications`로 이동한 뒤 터미널에서 `xattr -cr /Applications/ScanStudioForEpson.app`을 실행해 주세요.
+- **이미지 캡처(Image Capture), 미리보기(Preview), Epson Scan, Epson Scanner Monitor** 등 다른 스캐너 앱이 실행 중이면 USB 인터페이스 점유 오류(`EBUSY`/`EACCES`)가 발생할 수 있으므로 완전히 종료한 뒤 실행해 주세요.
+- 장시간 배치 스캔 중 디스플레이 꺼짐과 함께 자동 잠자기 진입이 동작하지 않도록 **시스템 설정 → 에너지 / 배터리** 옵션을 확인해 주세요.
+
+### 통신 복구 불가 시 대응
+- 스캐너 펌웨어가 응답하지 않는 경우 **스캐너 전원을 완전히 껐다 켠 뒤 `연결 / 진단`**을 다시 눌러주세요.
+- 동일 증상이 반복되면 실행 폴더의 `logs/scan_debug.log`(Windows)를 함께 첨부해 제보해 주세요.
 
 ## 변경 이력
 - 상세 변경 내역은 [ChangeLog.txt](ChangeLog.txt)를 참고하세요.

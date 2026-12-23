@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Release tag to build & publish (e.g. v0.3.0)"
+        description: "Release tag to build & publish (e.g. v0.4.0)"
         required: false
-        default: "v0.3.0"
+        default: "v0.4.0"
 
 permissions:
   contents: write
@@ -299,6 +299,7 @@ jobs:
           ### 실행 및 문제 진단 안내
           - **Windows:** SmartScreen 경고가 표시되는 경우 **추가 정보 → 실행**을 클릭해 주세요. 일부 백신 오탐 시 **포터블 ZIP**을 사용하거나 허용 목록에 추가해 주세요.
           - **macOS Gatekeeper:** 공증 전 오픈소스 앱이므로 처음 실행 시 앱을 `/Applications`로 옮긴 뒤 터미널에서 `xattr -cr /Applications/ScanStudioForEpson.app`을 실행해 주세요.
+          - **USB 연결·절전 권장:** USB 허브/전면 포트 대신 메인보드 후면 직결 및 짧은 차폐 USB-B 케이블을 사용하고, Windows의 경우 'USB 선택적 절전 모드'와 장치 관리자 USB 루트 허브 전원 절약을 해제해 주세요. (자세한 내용은 README.md 참고)
           - 실행 중 오류가 발생하면 실행 파일과 같은 폴더의 `logs\startup_diag.log` 및 `logs\scan_debug.log`가 자동 생성됩니다.
 
           ### 라이선스 및 고지

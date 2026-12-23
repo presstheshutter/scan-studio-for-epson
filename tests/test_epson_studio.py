@@ -4202,17 +4202,23 @@ class TestEpsonStudioGui(unittest.TestCase):
         self.assertTrue(sc1.recover_stuck_session())
         self.assertTrue(tr1.is_open)
 
-        # 2. Errno 84 Overflow & Errno 32 Pipe classify as is_aborted=True; overflow clears halt
+        # 2. Errno 84 Overflow & Errno 32 Pipe classify as is_aborted=True; overflow must NOT auto-call clear_halt
         with self.assertRaises(EpsonTransportError) as ctx_ovf:
             tr1._raise_libusb_error("읽기", _OverflowErr("[Errno 84] Overflow"))
         self.assertTrue(ctx_ovf.exception.is_aborted)
         self.assertEqual(ctx_ovf.exception.errno, 84)
-        self.assertIn(0x81, tr1._dev.clear_halt_addrs)
+        self.assertEqual(tr1._dev.clear_halt_addrs, [])
 
         with self.assertRaises(EpsonTransportError) as ctx_pipe:
             tr1._raise_libusb_error("읽기", _PipeErr("[Errno 32] Pipe error"))
         self.assertTrue(ctx_pipe.exception.is_aborted)
         self.assertEqual(ctx_pipe.exception.errno, 32)
+        self.assertEqual(tr1._dev.clear_halt_addrs, [])
+
+        # Explicit reset_pipe() (Stage 3) clears halt on both Bulk IN and Bulk OUT
+        self.assertTrue(tr1.reset_pipe())
+        self.assertIn(0x81, tr1._dev.clear_halt_addrs)
+        self.assertIn(0x02, tr1._dev.clear_halt_addrs)
 
         # 3. Full recovery: clear_halt + soft reopen fail -> Stage 3b dev.reset() recovers FS I cleanly
         class _ResetNeededLibUsb(EpsonLibUsbTransport):
@@ -4272,6 +4278,578 @@ class TestEpsonStudioGui(unittest.TestCase):
         self.assertEqual(ident.model_name, "GT-X900")
         self.assertGreaterEqual(tr2.clear_halt_calls, 1)
         self.assertEqual(tr2.reset_device_calls, 1)
+
+    def test_libusb_open_skips_set_configuration_when_active_filters_bulk_and_wraps_busy(self) -> None:
+        import sys
+        import types
+        from unittest.mock import patch
+        from epson_studio.transport import EpsonLibUsbTransport
+
+        class _FakeEp:
+            def __init__(self, addr: int, attrs: int, max_pkt: int = 512) -> None:
+                self.bEndpointAddress = addr
+                self.bmAttributes = attrs
+                self.wMaxPacketSize = max_pkt
+
+        class _FakeIntf:
+            bInterfaceNumber = 0
+
+            def __init__(self, eps: list[_FakeEp]) -> None:
+                self._eps = eps
+
+            def __iter__(self):
+                return iter(self._eps)
+
+        class _FakeCfg:
+            def __init__(self, intf: _FakeIntf) -> None:
+                self._intf = intf
+
+            def __getitem__(self, key):
+                return self._intf
+
+        class _FakeDev:
+            idProduct = 0x012C
+            bcdDevice = 0x0106
+            bus = 0
+            address = 9
+
+            def __init__(self, active_cfg, intf: _FakeIntf) -> None:
+                self._active_cfg = active_cfg
+                self._intf = intf
+                self.set_configuration_calls = 0
+
+            def get_active_configuration(self):
+                if self._active_cfg is None:
+                    raise RuntimeError("Configuration not set")
+                return self._active_cfg
+
+            def set_configuration(self) -> None:
+                self.set_configuration_calls += 1
+                self._active_cfg = _FakeCfg(self._intf)
+
+        def _make_usb_mods(dev: _FakeDev, claim_exc: Optional[Exception] = None):
+            usb_mod = types.ModuleType("usb")
+            usb_core = types.ModuleType("usb.core")
+            usb_util = types.ModuleType("usb.util")
+            usb_core.find = lambda find_all=True, idVendor=None, backend=None: [dev]
+            usb_util.ENDPOINT_IN = 0x80
+            usb_util.ENDPOINT_OUT = 0x00
+            usb_util.ENDPOINT_TYPE_BULK = 2
+            usb_util.endpoint_direction = lambda addr: addr & 0x80
+            usb_util.endpoint_type = lambda attrs: attrs & 0x03
+
+            def _find_descriptor(intf, custom_match=None):
+                for ep in intf:
+                    if custom_match is None or custom_match(ep):
+                        return ep
+                return None
+
+            def _claim_interface(_dev, _intf_num) -> None:
+                if claim_exc is not None:
+                    raise claim_exc
+
+            usb_util.find_descriptor = _find_descriptor
+            usb_util.claim_interface = _claim_interface
+            usb_util.release_interface = lambda _dev, _intf_num: None
+            usb_util.dispose_resources = lambda _dev: None
+            usb_mod.core = usb_core
+            usb_mod.util = usb_util
+            return {"usb": usb_mod, "usb.core": usb_core, "usb.util": usb_util}
+
+        # Interrupt IN (0x83, attr=3) placed BEFORE Bulk IN (0x81, attr=2)
+        eps = [_FakeEp(0x83, 0x03, 8), _FakeEp(0x81, 0x02, 512), _FakeEp(0x02, 0x02, 512)]
+        intf = _FakeIntf(eps)
+
+        # 1. Active configuration exists -> set_configuration() NOT called, Bulk IN (0x81) chosen
+        dev_active = _FakeDev(_FakeCfg(intf), intf)
+        with patch.dict(sys.modules, _make_usb_mods(dev_active)):
+            tr = EpsonLibUsbTransport(device_path="libusb:0:9")
+            tr.open()
+            self.assertEqual(dev_active.set_configuration_calls, 0)
+            self.assertEqual(tr._ep_in.bEndpointAddress, 0x81)
+            self.assertEqual(tr._ep_out.bEndpointAddress, 0x02)
+            tr.close()
+
+        # 2. No active configuration -> set_configuration() IS called once
+        dev_unconf = _FakeDev(None, intf)
+        with patch.dict(sys.modules, _make_usb_mods(dev_unconf)):
+            tr = EpsonLibUsbTransport(device_path="libusb:0:9")
+            tr.open()
+            self.assertEqual(dev_unconf.set_configuration_calls, 1)
+            self.assertEqual(tr._ep_in.bEndpointAddress, 0x81)
+            tr.close()
+
+        # 3. claim_interface EBUSY -> wrapped EpsonTransportError with errno=16 and macOS app guidance
+        class _BusyErr(OSError):
+            errno = 16
+
+        dev_busy = _FakeDev(_FakeCfg(intf), intf)
+        with patch.dict(sys.modules, _make_usb_mods(dev_busy, claim_exc=_BusyErr(16, "Resource busy"))):
+            tr = EpsonLibUsbTransport(device_path="libusb:0:9")
+            with self.assertRaises(EpsonTransportError) as ctx:
+                tr.open()
+            self.assertTrue(ctx.exception.is_disconnected)
+            self.assertEqual(ctx.exception.errno, 16)
+            self.assertIn("Image Capture", str(ctx.exception))
+
+    def test_nondestructive_fsf_strips_stray_leading_ack_without_false_warmup(self) -> None:
+        fsf_ready = bytes.fromhex("0100c000000000000080000000000000")
+
+        class _AckQueueTransport(EpsonTransport):
+            def __init__(self, replies: list[bytes]) -> None:
+                super().__init__()
+                self._replies = list(replies)
+                self._opened = True
+                self._read_timeout_s = 120
+                self._write_timeout_s = 15
+                self.summary = EpsonDeviceSummary(device_path="libusb:0:9", model_name="GT-X900", product_code="V700")
+
+            @property
+            def is_open(self) -> bool:
+                return self._opened
+
+            def open(self) -> EpsonDeviceSummary:
+                self._opened = True
+                return self.summary
+
+            def close(self) -> None:
+                self._opened = False
+
+            def set_timeouts(self, read_s: int, write_s: int, event_s: int = 5) -> None:
+                self._read_timeout_s = int(read_s)
+                self._write_timeout_s = int(write_s)
+
+            def write(self, data: bytes) -> int:
+                return len(data)
+
+            def read(self, size: int, exact: bool = False) -> bytes:
+                if not self._replies:
+                    return b""
+                return self._replies.pop(0)
+
+        # Case (a): standalone stray 0x06 followed by 16-byte ready FS F
+        sc_a = EpsonScanner(_AckQueueTransport([bytes([ACK]), fsf_ready]))
+        st_a, reason_a, _ = sc_a._query_status_nondestructive()
+        self.assertIsNotNone(st_a)
+        assert st_a is not None
+        self.assertEqual(reason_a, "")
+        self.assertFalse(st_a.warming_up)
+        self.assertEqual(st_a.raw, fsf_ready)
+
+        # Case (b): 17-byte combined b"\x06" + 16-byte ready FS F
+        sc_b = EpsonScanner(_AckQueueTransport([bytes([ACK]) + fsf_ready]))
+        st_b, reason_b, _ = sc_b._query_status_nondestructive()
+        self.assertIsNotNone(st_b)
+        assert st_b is not None
+        self.assertEqual(reason_b, "")
+        self.assertFalse(st_b.warming_up)
+        self.assertEqual(st_b.raw, fsf_ready)
+
+    def test_collect_diagnostics_timeout_and_device_reset_reenumeration_polling(self) -> None:
+        import sys
+        from unittest.mock import patch
+        from epson_studio import __version__
+
+        real_v700_fs_i = bytes.fromhex(
+            "42380000c01200001900000000320000609f0000609f000060db000000000000"
+            "00000000a06e0000e0b50000870047542d58393030202020202020202020312e"
+            "303610100096000080bb000000000000"
+        )
+        fsf_ready = bytes.fromhex("0100c000000000000080000000000000")
+
+        class _DiagSpyTransport(EpsonTransport):
+            def __init__(self) -> None:
+                super().__init__()
+                self._opened = True
+                self._read_timeout_s = 120
+                self._write_timeout_s = 15
+                self.timeout_calls: list[tuple[int, int, int]] = []
+                self._rx = bytearray()
+                self.summary = EpsonDeviceSummary(device_path="libusb:0:9", model_name="GT-X900", product_code="V700")
+
+            @property
+            def is_open(self) -> bool:
+                return self._opened
+
+            def open(self) -> EpsonDeviceSummary:
+                self._opened = True
+                return self.summary
+
+            def close(self) -> None:
+                self._opened = False
+
+            def set_timeouts(self, read_s: int, write_s: int, event_s: int = 5) -> None:
+                self._read_timeout_s = int(read_s)
+                self._write_timeout_s = int(write_s)
+                self.timeout_calls.append((int(read_s), int(write_s), int(event_s)))
+
+            def write(self, data: bytes) -> int:
+                if bytes(data) == CMD_FS_IDENTITY:
+                    self._rx.extend(real_v700_fs_i)
+                elif bytes(data) == CMD_FS_STATUS:
+                    self._rx.extend(fsf_ready)
+                return len(data)
+
+            def read(self, size: int, exact: bool = False) -> bytes:
+                out = bytes(self._rx[:size])
+                del self._rx[:size]
+                return out
+
+        tr = _DiagSpyTransport()
+        sc = EpsonScanner(tr)
+        logged: list[tuple[str, dict]] = []
+        with patch("epson_studio.scanner.append_scan_debug_log", side_effect=lambda fn, data: logged.append((fn, dict(data)))):
+            diag = sc.collect_diagnostics()
+        self.assertEqual(diag.model_name, "GT-X900")
+        self.assertEqual(tr.timeout_calls[0], (15, 10, 5))
+        diag_logs = [d for fn, d in logged if fn == "epson_collect_diagnostics"]
+        self.assertEqual(len(diag_logs), 1)
+        self.assertEqual(diag_logs[0]["app_version"], __version__)
+        self.assertEqual(diag_logs[0]["platform"], sys.platform)
+        self.assertEqual(diag_logs[0]["transport"], "_DiagSpyTransport")
+
+        # Stage 3b reset_device() retries open() across 2 transient disconnects then succeeds on 3rd attempt
+        class _SlowEnumTransport(EpsonTransport):
+            def __init__(self) -> None:
+                super().__init__()
+                self._opened = True
+                self.did_reset = False
+                self.open_attempts_after_reset = 0
+                self._rx = bytearray()
+                self._read_timeout_s = 120
+                self._write_timeout_s = 15
+                self.summary = EpsonDeviceSummary(device_path="libusb:0:9", model_name="GT-X900", product_code="V700")
+
+            @property
+            def is_open(self) -> bool:
+                return self._opened
+
+            def open(self) -> EpsonDeviceSummary:
+                if self.did_reset:
+                    self.open_attempts_after_reset += 1
+                    if self.open_attempts_after_reset < 3:
+                        raise EpsonTransportError("device still re-enumerating", disconnected=True)
+                self._opened = True
+                self.summary = EpsonDeviceSummary(device_path="libusb:0:9", model_name="GT-X900", product_code="V700")
+                return self.summary
+
+            def close(self) -> None:
+                self._opened = False
+                self._rx.clear()
+
+            def set_timeouts(self, read_s: int, write_s: int, event_s: int = 5) -> None:
+                self._read_timeout_s = int(read_s)
+                self._write_timeout_s = int(write_s)
+
+            def reset_device(self) -> bool:
+                self.did_reset = True
+                self.close()
+                return True
+
+            def write(self, data: bytes) -> int:
+                if not self.did_reset:
+                    raise EpsonTransportError("timeout", errno=60, timeout=True)
+                if bytes(data) == CMD_FS_STATUS:
+                    self._rx.extend(fsf_ready)
+                return len(data)
+
+            def read(self, size: int, exact: bool = False) -> bytes:
+                if not self.did_reset:
+                    raise EpsonTransportError("timeout", errno=60, timeout=True)
+                out = bytes(self._rx[:size])
+                del self._rx[:size]
+                return out
+
+        tr_enum = _SlowEnumTransport()
+        sc_enum = EpsonScanner(tr_enum)
+        sc_enum._settle_delay = lambda secs, cancel_event=None: None  # type: ignore[method-assign]
+        self.assertTrue(sc_enum.recover_stuck_session())
+        self.assertEqual(tr_enum.open_attempts_after_reset, 3)
+        self.assertTrue(tr_enum.is_open)
+
+    def test_fsg_timeout_preserves_handle_for_nondestructive_recovery_and_closes_on_final_failure(self) -> None:
+        w_px, h_px = 4, 2
+        row_bytes = w_px * 3 * 2
+        hdr_ok = struct.pack("<BBIII", STX, 0x12, row_bytes * h_px, 1, 0)
+        block_ok = (b"\x01\x00" * (w_px * h_px * 3)) + b"\x00"
+        fsf_ready = bytes.fromhex("0100c000000000000080000000000000")
+
+        class _TimeoutKeepOpenTransport(EpsonTransport):
+            def __init__(self, always_fail: bool = False) -> None:
+                super().__init__()
+                self._opened = True
+                self.always_fail = always_fail
+                self.fsg_calls = 0
+                self.close_calls = 0
+                self.reopen_calls = 0
+                self._rx = bytearray()
+                self._read_timeout_s = 120
+                self._write_timeout_s = 15
+                self.summary = EpsonDeviceSummary(device_path="libusb:0:9", model_name="GT-X900", product_code="V700")
+
+            @property
+            def is_open(self) -> bool:
+                return self._opened
+
+            def open(self) -> EpsonDeviceSummary:
+                self._opened = True
+                return self.summary
+
+            def close(self) -> None:
+                self._opened = False
+                self.close_calls += 1
+                self._rx.clear()
+
+            def reopen(self, delay_s: float = 1.5, cancel_event=None) -> EpsonDeviceSummary:
+                self.reopen_calls += 1
+                self.close()
+                return self.open()
+
+            def set_timeouts(self, read_s: int, write_s: int, event_s: int = 5) -> None:
+                self._read_timeout_s = int(read_s)
+                self._write_timeout_s = int(write_s)
+
+            def write(self, data: bytes) -> int:
+                payload = bytes(data)
+                if payload == CMD_FS_SET_PARAMS or len(payload) == 64:
+                    self._rx.append(ACK)
+                elif payload == CMD_FS_SCAN:
+                    self.fsg_calls += 1
+                    if self.always_fail or self.fsg_calls == 1:
+                        raise EpsonTransportError("Epson libusb 읽기 실패: [Errno 60] Operation timed out", errno=60, timeout=True)
+                    self._rx.extend(hdr_ok + block_ok)
+                elif payload == CMD_FS_STATUS:
+                    if not self.always_fail:
+                        self._rx.extend(fsf_ready)
+                return len(payload)
+
+            def read(self, size: int, exact: bool = False) -> bytes:
+                if not self._rx:
+                    raise EpsonTransportError("Epson libusb 읽기 실패: [Errno 60] Operation timed out", errno=60, timeout=True)
+                out = bytes(self._rx[:size])
+                del self._rx[:size]
+                return out
+
+        # Case 1: timeout on attempt 0 keeps handle open for Stage 0/1 recovery -> no reopen, succeeds on retry
+        tr_ok = _TimeoutKeepOpenTransport(always_fail=False)
+        sc_ok = EpsonScanner(tr_ok)
+        sc_ok._settle_delay = lambda secs, cancel_event=None: None  # type: ignore[method-assign]
+        raw = sc_ok._run_esci2_pass(
+            x_px=0, y_px=0, w_px=w_px, h_px=h_px, dpi=150,
+            color_mode="rgb", film_type="color_negative",
+            cancel_event=None, progress_cb=None, label="timeout-keep-open",
+        )
+        self.assertEqual(len(raw), row_bytes * h_px)
+        self.assertEqual(tr_ok.close_calls, 0)
+        self.assertEqual(tr_ok.reopen_calls, 0)
+        self.assertEqual(tr_ok.fsg_calls, 2)
+
+        # Case 2: persistent timeout closes stale handle on final failure
+        tr_fail = _TimeoutKeepOpenTransport(always_fail=True)
+        sc_fail = EpsonScanner(tr_fail)
+        sc_fail._settle_delay = lambda secs, cancel_event=None: None  # type: ignore[method-assign]
+        with self.assertRaises(EpsonTransportError):
+            sc_fail._run_esci2_pass(
+                x_px=0, y_px=0, w_px=w_px, h_px=h_px, dpi=150,
+                color_mode="rgb", film_type="color_negative",
+                cancel_event=None, progress_cb=None, label="timeout-final-close",
+            )
+        self.assertFalse(tr_fail.is_open)
+
+    def test_fs_scan_params_caps_block_buffer_at_256kib(self) -> None:
+        from epson_studio.esci2 import MAX_FS_BLOCK_BUFFER_BYTES
+
+        self.assertEqual(MAX_FS_BLOCK_BUFFER_BYTES, 256 * 1024)
+
+        blk_3200 = build_fs_scan_params(0, 0, 7054, 7055, 3200, color_mode="rgb", option_unit="tpu", block_lines=32)
+        self.assertEqual(int(blk_3200[28]), 6)
+        self.assertLessEqual(int(blk_3200[28]) * 7054 * 6, 256 * 1024)
+
+        blk_2400 = build_fs_scan_params(0, 0, 5600, 5600, 2400, color_mode="rgb", option_unit="tpu", block_lines=32)
+        self.assertEqual(int(blk_2400[28]), 7)
+        self.assertLessEqual(int(blk_2400[28]) * 5600 * 6, 256 * 1024)
+
+        blk_ov = build_fs_scan_params(0, 0, 880, 1453, 150, color_mode="rgb", option_unit="tpu", block_lines=32)
+        self.assertEqual(int(blk_ov[28]), 32)
+
+    def test_fsg_read_error_logs_subblock_progress_and_unrecovered_guidance(self) -> None:
+        from unittest.mock import patch
+
+        block_size = 250000
+        hdr_ok = struct.pack("<BBIII", STX, 0x12, block_size, 1, 0)
+
+        class _MidBlockTimeoutTransport(EpsonTransport):
+            def __init__(self) -> None:
+                super().__init__()
+                self._opened = True
+                self._read_timeout_s = 120
+                self._write_timeout_s = 15
+                self._step = 0
+                self._recovering = False
+                self._rx = bytearray()
+                self.summary = EpsonDeviceSummary(device_path=r"\\.\usbscan0", model_name="GT-X900", product_code="V700")
+
+            @property
+            def is_open(self) -> bool:
+                return self._opened
+
+            def open(self) -> EpsonDeviceSummary:
+                self._opened = True
+                return self.summary
+
+            def close(self) -> None:
+                self._opened = False
+
+            def set_timeouts(self, read_s: int, write_s: int, event_s: int = 5) -> None:
+                self._read_timeout_s = int(read_s)
+                self._write_timeout_s = int(write_s)
+
+            def reset_pipe(self) -> bool:
+                return True
+
+            def write(self, data: bytes) -> int:
+                payload = bytes(data)
+                if self._recovering:
+                    self.close()
+                    raise EpsonTransportError("Epson USB 쓰기 실패 (WinError=995)", winerror=995)
+                if payload == CMD_FS_SET_PARAMS or len(payload) == 64:
+                    self._rx.append(ACK)
+                elif payload == CMD_FS_SCAN:
+                    self._rx.extend(hdr_ok)
+                return len(payload)
+
+            def read(self, size: int, exact: bool = False) -> bytes:
+                if self._recovering:
+                    self.close()
+                    raise EpsonTransportError("Epson USB 읽기 실패 (WinError=121)", winerror=121)
+                if self._rx:
+                    out = bytes(self._rx[:size])
+                    del self._rx[:size]
+                    return out
+                if self._step == 0:
+                    self._step = 1
+                    return b"\x01" * min(size, 65536)
+                self._recovering = True
+                self.close()
+                raise EpsonTransportError("Epson USB 읽기 실패 (WinError=121)", winerror=121)
+
+        tr = _MidBlockTimeoutTransport()
+        sc = EpsonScanner(tr)
+        sc._settle_delay = lambda secs, cancel_event=None: None  # type: ignore[method-assign]
+        logged: list[tuple[str, dict]] = []
+        with patch("epson_studio.scanner.append_scan_debug_log", side_effect=lambda fn, data: logged.append((fn, dict(data)))):
+            with self.assertRaises(EpsonTransportError) as ctx:
+                sc._run_esci2_pass(
+                    x_px=0, y_px=0, w_px=200, h_px=200, dpi=2400,
+                    color_mode="rgb", film_type="color_negative",
+                    cancel_event=None, progress_cb=None, label="midblock-timeout",
+                )
+
+        self.assertEqual(ctx.exception.winerror, 121)
+        self.assertIn("전원을 껐다 켠", str(ctx.exception))
+        self.assertIn("USB 선택적 절전 모드", str(ctx.exception))
+
+        read_errs = [d for fn, d in logged if fn == "epson_fsg_read_error"]
+        self.assertEqual(len(read_errs), 1)
+        self.assertEqual(read_errs[0]["block_size"], block_size)
+        self.assertEqual(read_errs[0]["block_bytes_read"], 65536)
+        self.assertEqual(read_errs[0]["block_remaining"], (block_size + 1) - 65536)
+        self.assertGreaterEqual(read_errs[0]["block_elapsed_s"], 0.0)
+
+        rec_logs = [d for fn, d in logged if fn == "epson_can_session_recovery"]
+        self.assertEqual(len(rec_logs), 1)
+        self.assertTrue(rec_logs[0]["stage_errors"])
+
+    def test_recover_stage3_sends_can_immediately_after_reset_pipe_without_closing_on_empty_drain(self) -> None:
+        fsf_ready = bytes.fromhex("0100c000000000000080000000000000")
+
+        class _StrictStage3Transport(EpsonTransport):
+            def __init__(self) -> None:
+                super().__init__()
+                self._opened = True
+                self.after_reset_pipe = False
+                self.read_before_can_after_reset = False
+                self.can_sent_after_reset = False
+                self.reopen_between_reset_and_can = False
+                self._rx = bytearray()
+                self._read_timeout_s = 120
+                self._write_timeout_s = 15
+                self.summary = EpsonDeviceSummary(device_path=r"\\.\usbscan0", model_name="GT-X900", product_code="V700")
+
+            @property
+            def is_open(self) -> bool:
+                return self._opened
+
+            def open(self) -> EpsonDeviceSummary:
+                if self.after_reset_pipe and not self.can_sent_after_reset:
+                    self.reopen_between_reset_and_can = True
+                self._opened = True
+                self.summary = EpsonDeviceSummary(device_path=r"\\.\usbscan0", model_name="GT-X900", product_code="V700")
+                return self.summary
+
+            def close(self) -> None:
+                self._opened = False
+                self._rx.clear()
+
+            def set_timeouts(self, read_s: int, write_s: int, event_s: int = 5) -> None:
+                self._read_timeout_s = int(read_s)
+                self._write_timeout_s = int(write_s)
+
+            def reset_pipe(self) -> bool:
+                self.after_reset_pipe = True
+                return True
+
+            def write(self, data: bytes) -> int:
+                payload = bytes(data)
+                if not self.after_reset_pipe:
+                    self.close()
+                    raise EpsonTransportError("Epson USB 쓰기 실패 (WinError=995)", winerror=995)
+                if payload == bytes([CAN]):
+                    self.can_sent_after_reset = True
+                    self._rx.append(ACK)
+                elif payload == CMD_FS_STATUS and self.can_sent_after_reset:
+                    self._rx.extend(fsf_ready)
+                return len(payload)
+
+            def read(self, size: int, exact: bool = False) -> bytes:
+                if self.after_reset_pipe and not self.can_sent_after_reset:
+                    self.read_before_can_after_reset = True
+                    self.close()
+                    raise EpsonTransportError("Epson USB 읽기 실패 (WinError=121)", winerror=121)
+                if not self._rx:
+                    self.close()
+                    raise EpsonTransportError("Epson USB 읽기 실패 (WinError=121)", winerror=121)
+                out = bytes(self._rx[:size])
+                del self._rx[:size]
+                return out
+
+        tr = _StrictStage3Transport()
+        sc = EpsonScanner(tr)
+        sc._settle_delay = lambda secs, cancel_event=None: None  # type: ignore[method-assign]
+        self.assertTrue(sc.recover_stuck_session())
+        self.assertFalse(tr.read_before_can_after_reset)
+        self.assertFalse(tr.reopen_between_reset_and_can)
+        self.assertTrue(tr.can_sent_after_reset)
+        self.assertTrue(tr.is_open)
+
+    def test_keep_windows_system_awake_sets_and_restores_execution_state(self) -> None:
+        import sys
+        import types
+        from unittest.mock import patch
+        from epson_studio.gui.workers import _keep_windows_system_awake
+
+        calls: list[int] = []
+        fake_k32 = types.SimpleNamespace(SetThreadExecutionState=lambda flag: calls.append(int(flag)) or 1)
+        fake_windll = types.SimpleNamespace(kernel32=fake_k32)
+
+        with patch.object(sys, "platform", "win32"), patch("epson_studio.gui.workers.ctypes.windll", fake_windll, create=True):
+            with _keep_windows_system_awake():
+                pass
+            with self.assertRaises(RuntimeError):
+                with _keep_windows_system_awake():
+                    raise RuntimeError("boom")
+
+        self.assertEqual(calls, [0x80000001, 0x80000000, 0x80000001, 0x80000000])
 
 
 class TestPresetsAndFrameAutoFit(unittest.TestCase):

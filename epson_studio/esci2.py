@@ -31,6 +31,7 @@ ESCI2_IR_UNLOCK_KEY = bytes((
 ))
 
 FS_G_HEADER_LEN = 14
+MAX_FS_BLOCK_BUFFER_BYTES = 256 * 1024
 
 EXT_STATUS_FER = 0x80
 EXT_STATUS_NOT_READY = 0x40
@@ -317,7 +318,7 @@ def build_fs_scan_params(
     if int(block_lines) <= 0:
         blk_lines = 0
     else:
-        max_by_buf = max(1, (512 * 1024) // bytes_per_line_est)
+        max_by_buf = max(1, MAX_FS_BLOCK_BUFFER_BYTES // bytes_per_line_est)
         blk_lines = max(1, min(254, int(block_lines), h, max_by_buf))
 
     gamma_byte = 0x00 if linear_gamma else 0x01
