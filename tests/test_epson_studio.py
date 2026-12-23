@@ -4028,7 +4028,37 @@ class TestEpsonStudioGui(unittest.TestCase):
 
         avg_unlock = float(np.mean(unlock_lums))
         avg_lock = float(np.mean(lock_lums))
-        self.assertLess(abs(avg_lock - avg_unlock), 18.0)
+        # Mixed per-frame bases: Max-Base keeps the cleanest film base without dark collapse,
+        # while Candidate C exposure assist protects both the thin frame and the 2x outlier.
+        self.assertGreater(avg_lock, avg_unlock - 18.0)
+        self.assertLess(avg_lock, avg_unlock + 40.0)
+        self.assertGreater(lock_lums[2], 85.0)
+        self.assertLess(lock_lums[1], 215.0)
+
+        # Same film base across the strip: locked and unlocked averages stay tightly aligned.
+        same_base_frames = [
+            _make_frame(0.02, 0.36),
+            _make_frame(0.01, 0.72),
+            _make_frame(0.01, 0.28),
+            _make_frame(0.01, 0.42),
+        ]
+        cal_same = extract_strip_calibration(same_base_frames, film_type="color_negative", border_margin_frac=0.0)
+        unlock_same = []
+        lock_same = []
+        for fr in same_base_frames:
+            u = develop_film_frame(fr, RenderParams(film_type="color_negative", ir_dust_removal=False), output_16bit=False)
+            l = develop_film_frame(
+                fr,
+                RenderParams(film_type="color_negative", ir_dust_removal=False, locked_calibration=cal_same),
+                output_16bit=False,
+            )
+            unlock_same.append(float(np.median(u[24:-24, 30:-30].reshape(-1, 3), axis=0).mean()))
+            lock_same.append(float(np.median(l[24:-24, 30:-30].reshape(-1, 3), axis=0).mean()))
+        normal_lock_same = float(np.mean([lock_same[0], lock_same[2], lock_same[3]]))
+        normal_unlock_same = float(np.mean([unlock_same[0], unlock_same[2], unlock_same[3]]))
+        self.assertLess(abs(normal_lock_same - normal_unlock_same), 18.0)
+        self.assertLess(lock_same[1], 210.0)
+        self.assertLess(abs(float(np.mean(lock_same)) - float(np.mean(unlock_same))), 35.0)
 
     def test_libusb_aligned_buffered_read_prevents_overflow_and_flushes_status146_trailing_ack(self) -> None:
         from epson_studio.transport import EpsonLibUsbTransport
@@ -5230,16 +5260,16 @@ class TestPresetsAndFrameAutoFit(unittest.TestCase):
         raw = np.clip(np.rint(img_f * 65535.0), 0, 65535).astype(np.uint16)
 
         ov = develop_overview_preview(raw, film_type="positive")
-        self.assertLess(float(ov[:10].mean()), 45.0)
-        self.assertAlmostEqual(float(ov[h // 2 - 2 : h // 2 + 2].mean()), 126.0, delta=6.0)
+        self.assertLess(float(ov[:10].mean()), 15.0)
+        self.assertAlmostEqual(float(ov[h // 2 - 2 : h // 2 + 2].mean()), 116.0, delta=6.0)
 
         out_no_al = develop_film_frame(raw, RenderParams(film_type="positive", slide_auto_levels=False), output_16bit=False)
         self.assertLess(float(out_no_al[:10].mean()), 45.0)
         self.assertAlmostEqual(float(out_no_al[h // 2 - 2 : h // 2 + 2].mean()), 126.0, delta=6.0)
 
         out_al = develop_film_frame(raw, RenderParams(film_type="positive", slide_auto_levels=True), output_16bit=False)
-        self.assertLess(float(out_al[:10].mean()), 30.0)
-        self.assertAlmostEqual(float(out_al[h // 2 - 2 : h // 2 + 2].mean()), 128.0, delta=8.0)
+        self.assertLess(float(out_al[:10].mean()), 15.0)
+        self.assertAlmostEqual(float(out_al[h // 2 - 2 : h // 2 + 2].mean()), 116.0, delta=8.0)
 
         res = ScanResult(
             rgb=raw, ir=None, dpi=150, bit_depth=16,
@@ -5250,6 +5280,200 @@ class TestPresetsAndFrameAutoFit(unittest.TestCase):
         assert base_u8 is not None
         self.assertLess(float(base_u8[:10].mean()), 45.0)
         self.assertAlmostEqual(float(base_u8[h // 2 - 2 : h // 2 + 2].mean()), 126.0, delta=6.0)
+
+    def test_positive_slide_candidate_d_black_floor_and_tone_curve(self) -> None:
+        from unittest.mock import patch
+
+        from epson_studio.gui.workers import ExportWorker
+        from epson_studio.models import ScanResult
+        from epson_studio.processing import (
+            POSITIVE_BLACK_FLOOR_MAX_DELTA,
+            RenderParams,
+            develop_film_frame,
+            extract_strip_calibration,
+        )
+
+        # 1. Synthetic E-6 slide with realistic Epson red shadow leak (R~0.17, G~0.11, B~0.13) and neutral highlight (~0.88).
+        h, w = 160, 160
+        t = np.linspace(0.0, 1.0, h, dtype=np.float32)[:, None]
+        t = np.repeat(t, w, axis=1)
+        r = 0.17 + (0.88 - 0.17) * t
+        g = 0.11 + (0.88 - 0.11) * t
+        b = 0.13 + (0.88 - 0.13) * t
+        slide = np.clip(np.rint(np.stack([r, g, b], axis=-1) * 65535.0), 0, 65535).astype(np.uint16)
+
+        diag: dict = {}
+        out_f = develop_film_frame(
+            slide, RenderParams(film_type="positive"), output_16bit=True, ir_diag=diag
+        ).astype(np.float32) / 65535.0
+        lo_rgb = diag["applied_pos_lo_rgb"]
+        self.assertEqual(len(lo_rgb), 3)
+        self.assertGreater(lo_rgb[0] - lo_rgb[1], 0.045)
+        self.assertLess(lo_rgb[0] - lo_rgb[1], 0.068)
+        shadow = out_f[:16, :]
+        self.assertLess(float(np.mean(np.abs(shadow[..., 0] - shadow[..., 1]))), 0.015)
+        self.assertLess(float(np.percentile(out_f, 1.0)), 0.015)
+        hi = out_f[-16:, :]
+        self.assertLess(float(np.mean(np.abs(hi[..., 0] - hi[..., 1]))), 0.025)
+        self.assertLess(float(np.mean(np.abs(hi[..., 2] - hi[..., 1]))), 0.025)
+
+        # 2. Monochrome / all-red frame safety: delta_c clamped to POSITIVE_BLACK_FLOOR_MAX_DELTA (0.085).
+        red_frame = np.zeros((100, 100, 3), dtype=np.uint16)
+        red_frame[..., 0] = int(0.65 * 65535)
+        red_frame[..., 1] = int(0.12 * 65535)
+        red_frame[..., 2] = int(0.12 * 65535)
+        d_red: dict = {}
+        out_red = develop_film_frame(
+            red_frame, RenderParams(film_type="positive"), output_16bit=False, ir_diag=d_red
+        )
+        lo_red = d_red["applied_pos_lo_rgb"]
+        self.assertLessEqual(lo_red[0] - lo_red[1], POSITIVE_BLACK_FLOOR_MAX_DELTA + 1e-3)
+        self.assertGreater(float(out_red[..., 0].mean()) - float(out_red[..., 1].mean()), 100.0)
+
+        # 3. Holder color-lock consistency and legacy scalar-only lock backwards compatibility.
+        cal = extract_strip_calibration(slide, film_type="positive")
+        self.assertIn("pos_lo_rgb", cal)
+        self.assertEqual(len(cal["pos_lo_rgb"]), 3)
+        out_locked = develop_film_frame(
+            slide, RenderParams(film_type="positive", locked_calibration=cal), output_16bit=True
+        ).astype(np.float32) / 65535.0
+        self.assertLess(float(np.mean(np.abs(out_locked - out_f))), 0.002)
+
+        legacy_lock = {"film_type": "positive", "pos_lo": 0.11, "pos_hi": 0.86}
+        out_legacy = develop_film_frame(
+            slide, RenderParams(film_type="positive", locked_calibration=legacy_lock), output_16bit=False
+        )
+        self.assertEqual(out_legacy.shape, slide.shape)
+
+        # 4. ExportWorker logs pos_lo_rgb inside lock_cal.
+        res = ScanResult(
+            rgb=slide, ir=None, dpi=300, bit_depth=16,
+            width_px=w, height_px=h, x_mm=0.0, y_mm=0.0, w_mm=36.0, h_mm=24.0,
+        )
+        logged: list[tuple[str, dict]] = []
+        with tempfile.TemporaryDirectory() as tmpdir:
+            worker = ExportWorker()
+            worker.enqueue({
+                "frame_index": 1,
+                "save_num": 1,
+                "result": res,
+                "params": RenderParams(film_type="positive", locked_calibration=cal),
+                "out_dir": tmpdir,
+                "prefix": "slide_d_test",
+                "fmt": "tif",
+            })
+            worker.stop()
+            with patch("epson_studio.gui.workers.append_scan_debug_log", side_effect=lambda ev, pl: logged.append((ev, pl))):
+                worker.run()
+        diag_events = [pl for ev, pl in logged if ev == "export_ir_diag"]
+        self.assertEqual(len(diag_events), 1)
+        self.assertIn("pos_lo_rgb", diag_events[0]["lock_cal"])
+        self.assertEqual(len(diag_events[0]["lock_cal"]["pos_lo_rgb"]), 3)
+
+        # 5. linear_raw_mode=True bypasses black-floor alignment and tone curve completely.
+        out_lin = develop_film_frame(
+            slide, RenderParams(film_type="positive", linear_raw_mode=True), output_16bit=True
+        )
+        self.assertLess(float(np.mean(np.abs(out_lin.astype(np.float32) - slide.astype(np.float32)))), 2.0)
+
+    def test_c41_color_lock_candidate_c_max_base_median_and_exposure_assist(self) -> None:
+        from epson_studio.processing import (
+            C41_LOCK_EXP_SCALE_MAX,
+            C41_LOCK_EXP_SCALE_MIN,
+            RenderParams,
+            develop_film_frame,
+            extract_strip_calibration,
+        )
+
+        h, w = 160, 200
+        gy = np.linspace(0.0, 1.0, h, dtype=np.float32)[:, None]
+        gx = np.linspace(0.0, 1.0, w, dtype=np.float32)[None, :]
+        grad = 0.7 * gy + 0.3 * gx
+
+        def _make_c41(d_lo: tuple[float, float, float], d_hi: tuple[float, float, float], base: tuple[float, float, float]) -> np.ndarray:
+            lo_a = np.array(d_lo, dtype=np.float32)[None, None, :]
+            hi_a = np.array(d_hi, dtype=np.float32)[None, None, :]
+            base_a = np.array(base, dtype=np.float32)[None, None, :]
+            d = lo_a + (hi_a - lo_a) * grad[..., None]
+            rgb = np.clip(base_a * (10.0 ** (-d)), 0.0, 1.0)
+            return np.clip(rgb * 65535.0, 0, 65535).astype(np.uint16)
+
+        fr_clean = _make_c41((0.01, 0.01, 0.01), (0.16, 0.34, 0.45), (0.72, 0.49, 0.40))
+        fr_mid = _make_c41((0.01, 0.01, 0.01), (0.18, 0.36, 0.49), (0.68, 0.44, 0.35))
+        fr_thin = _make_c41((0.01, 0.01, 0.01), (0.09, 0.19, 0.27), (0.69, 0.45, 0.37))
+        fr_dense_outlier = _make_c41((0.01, 0.01, 0.01), (0.34, 0.68, 1.05), (0.66, 0.41, 0.29))
+
+        cal = extract_strip_calibration(
+            [fr_clean, fr_mid, fr_thin, fr_dense_outlier],
+            film_type="color_negative",
+            border_margin_frac=0.0,
+        )
+        self.assertTrue(cal.get("exposure_assist"))
+
+        # 1. Max-base keeps the cleanest frame's orange-mask base instead of being diluted downward.
+        clean_p996 = np.percentile(fr_clean.reshape(-1, 3).astype(np.float32) / 65535.0, 99.6, axis=0)
+        self.assertGreaterEqual(cal["base_rgb_norm"][0], float(clean_p996[0]) - 0.005)
+        self.assertGreaterEqual(cal["base_rgb_norm"][2], float(clean_p996[2]) - 0.005)
+        self.assertGreater(cal["base_rgb_norm"][2], 0.37)
+
+        # 2. Median d_high resists the single dense outlier (B=1.05 must NOT pull strip d_high[B] above 0.60).
+        self.assertLess(cal["d_high"][2], 0.60)
+        # Median gamma_blend stays tightly bounded without outlier hijack.
+        for g_val in cal["gamma_blend"]:
+            self.assertGreaterEqual(g_val, 0.90)
+            self.assertLessEqual(g_val, 1.12)
+
+        # 3. Exposure assist preserves exact locked channel span ratio while gently adapting exposure scale.
+        strip_span = np.array(cal["d_high"], dtype=np.float32) - np.array(cal["d_low"], dtype=np.float32)
+        strip_ratio = strip_span / np.mean(strip_span)
+
+        diag_thin: dict = {}
+        diag_dense: dict = {}
+        develop_film_frame(fr_thin, RenderParams(film_type="color_negative", ir_dust_removal=False, locked_calibration=cal), ir_diag=diag_thin)
+        develop_film_frame(fr_dense_outlier, RenderParams(film_type="color_negative", ir_dust_removal=False, locked_calibration=cal), ir_diag=diag_dense)
+
+        span_thin = np.array(diag_thin["applied_d_high"], dtype=np.float32) - np.array(diag_thin["applied_d_low"], dtype=np.float32)
+        span_dense = np.array(diag_dense["applied_d_high"], dtype=np.float32) - np.array(diag_dense["applied_d_low"], dtype=np.float32)
+
+        self.assertTrue(np.allclose(span_thin / np.mean(span_thin), strip_ratio, atol=1e-3))
+        self.assertTrue(np.allclose(span_dense / np.mean(span_dense), strip_ratio, atol=1e-3))
+        self.assertLess(float(np.mean(span_thin)), float(np.mean(strip_span)))
+        self.assertGreater(float(np.mean(span_dense)), float(np.mean(strip_span)))
+        self.assertGreaterEqual(float(np.mean(span_thin)) / float(np.mean(strip_span)), C41_LOCK_EXP_SCALE_MIN - 1e-3)
+        self.assertLessEqual(float(np.mean(span_dense)) / float(np.mean(strip_span)), C41_LOCK_EXP_SCALE_MAX + 1e-3)
+
+        # 4. IR ON vs IR OFF consistency under exposure_assist=True.
+        ir_clean = np.full((h, w), 65200, dtype=np.uint16)
+        diag_ir: dict = {}
+        diag_no_ir: dict = {}
+        out_ir = develop_film_frame(
+            fr_mid,
+            RenderParams(film_type="color_negative", ir_dust_removal=True, locked_calibration=cal),
+            raw_ir=ir_clean,
+            dpi=600,
+            output_16bit=False,
+            ir_diag=diag_ir,
+        )
+        out_no_ir = develop_film_frame(
+            fr_mid,
+            RenderParams(film_type="color_negative", ir_dust_removal=False, locked_calibration=cal),
+            raw_ir=None,
+            output_16bit=False,
+            ir_diag=diag_no_ir,
+        )
+        self.assertLessEqual(float(np.median(np.abs(out_ir.astype(np.int16) - out_no_ir.astype(np.int16)))), 1.0)
+        self.assertEqual(diag_ir["applied_d_high"], diag_no_ir["applied_d_high"])
+
+        # 5. Legacy lock dict without exposure_assist keeps strict fixed d_high.
+        legacy_cal = dict(cal)
+        legacy_cal.pop("exposure_assist", None)
+        diag_legacy: dict = {}
+        develop_film_frame(
+            fr_dense_outlier,
+            RenderParams(film_type="color_negative", ir_dust_removal=False, locked_calibration=legacy_cal),
+            ir_diag=diag_legacy,
+        )
+        self.assertTrue(np.allclose(diag_legacy["applied_d_high"], legacy_cal["d_high"], atol=1e-3))
 
 
 if __name__ == "__main__":
