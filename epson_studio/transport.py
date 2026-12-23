@@ -685,18 +685,34 @@ class EpsonLibUsbTransport(EpsonTransport):
             except Exception:
                 pass
             try:
-                target_dev.set_configuration()
+                cfg = target_dev.get_active_configuration()
             except Exception:
-                pass
-            cfg = target_dev.get_active_configuration()
-            intf = cfg[(0, 0)]
-            self._intf_num = int(intf.bInterfaceNumber)
-            usb.util.claim_interface(target_dev, self._intf_num)
+                cfg = None
+            if cfg is None:
+                try:
+                    target_dev.set_configuration()
+                    cfg = target_dev.get_active_configuration()
+                except Exception as exc:
+                    self._raise_libusb_open_error("장치 구성(set_configuration)", exc, dev=target_dev)
+            try:
+                intf = cfg[(0, 0)]
+                self._intf_num = int(intf.bInterfaceNumber)
+                usb.util.claim_interface(target_dev, self._intf_num)
+            except Exception as exc:
+                self._raise_libusb_open_error("인터페이스 점유(claim_interface)", exc, dev=target_dev)
             self._ep_out = usb.util.find_descriptor(
-                intf, custom_match=lambda e: usb.util.endpoint_direction(e.bEndpointAddress) == usb.util.ENDPOINT_OUT
+                intf,
+                custom_match=lambda e: (
+                    usb.util.endpoint_direction(e.bEndpointAddress) == usb.util.ENDPOINT_OUT
+                    and usb.util.endpoint_type(e.bmAttributes) == usb.util.ENDPOINT_TYPE_BULK
+                ),
             )
             self._ep_in = usb.util.find_descriptor(
-                intf, custom_match=lambda e: usb.util.endpoint_direction(e.bEndpointAddress) == usb.util.ENDPOINT_IN
+                intf,
+                custom_match=lambda e: (
+                    usb.util.endpoint_direction(e.bEndpointAddress) == usb.util.ENDPOINT_IN
+                    and usb.util.endpoint_type(e.bmAttributes) == usb.util.ENDPOINT_TYPE_BULK
+                ),
             )
             if self._ep_in is None or self._ep_out is None:
                 raise EpsonTransportError("Epson USB Bulk IN/OUT 엔드포인트를 찾을 수 없습니다.", disconnected=True)
@@ -791,6 +807,36 @@ class EpsonLibUsbTransport(EpsonTransport):
                 self.close()
             return ok
 
+    def _raise_libusb_open_error(self, op_label: str, exc: Exception, dev=None) -> None:
+        if dev is not None:
+            try:
+                import usb.util
+
+                usb.util.dispose_resources(dev)
+            except Exception:
+                pass
+        err_no = getattr(exc, "errno", None)
+        backend_code = getattr(exc, "backend_error_code", None)
+        msg_low = str(exc).lower()
+        if (
+            err_no in (13, 16)
+            or backend_code in (-3, -6)
+            or "busy" in msg_low
+            or "access" in msg_low
+        ):
+            raise EpsonTransportError(
+                f"Epson libusb {op_label} 실패: {exc}\n"
+                "다른 프로그램이 스캐너를 점유 중입니다. macOS의 이미지 캡처(Image Capture), "
+                "미리보기(Preview), Epson Scan, Epson Scanner Monitor 등을 완전히 종료한 뒤 다시 시도하세요.",
+                errno=err_no,
+                disconnected=True,
+            ) from exc
+        raise EpsonTransportError(
+            f"Epson libusb {op_label} 실패: {exc}",
+            errno=err_no,
+            disconnected=True,
+        ) from exc
+
     def _raise_libusb_error(self, op_label: str, exc: Exception) -> None:
         err_no = getattr(exc, "errno", None)
         backend_code = getattr(exc, "backend_error_code", None)
@@ -809,14 +855,9 @@ class EpsonLibUsbTransport(EpsonTransport):
                 timeout=True,
             ) from exc
         if err_no in _LIBUSB_OVERFLOW_ERRNOS or backend_code == -8 or "overflow" in msg_low:
+            # Overflow is a host buffer-size error, not an endpoint STALL; avoid clear_halt() here
+            # to prevent DATA0/DATA1 toggle desync. clear_halt() is reserved for Stage 3 reset_pipe().
             self._rx_buf.clear()
-            if self._dev is not None and self._ep_in is not None:
-                addr = getattr(self._ep_in, "bEndpointAddress", None)
-                if addr is not None:
-                    try:
-                        self._dev.clear_halt(addr)
-                    except Exception:
-                        pass
             raise EpsonTransportError(
                 f"Epson libusb {op_label} 실패: {exc}",
                 errno=err_no,

@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import sys
 import threading
 import time
 from typing import Callable, Optional, TypeVar
 
 import numpy as np
+
+from . import __version__
 
 from .esci2 import (
     ACK,
@@ -200,6 +203,11 @@ class EpsonScanner(EpsonScannerBase):
     POST_RECOVERY_RETRY_SETTLE_S: float = 0.5
     RECONNECT_SETTLE_S: float = 0.5
     STATUS_146_PRE_PROBE_SETTLE_S: float = 0.3
+    DIAGNOSTICS_READ_TIMEOUT_S: int = 15
+    DIAGNOSTICS_WRITE_TIMEOUT_S: int = 10
+    RECOVERY_PROBE_TIMEOUT_S: int = 4
+    DEVICE_RESET_REOPEN_ATTEMPTS: int = 4
+    DEVICE_RESET_REOPEN_RETRY_DELAY_S: float = 1.0
 
     def _set_transport_timeouts(self, read_s: int, write_s: int, event_s: int = 5) -> None:
         if not self.transport.is_open:
@@ -304,15 +312,25 @@ class EpsonScanner(EpsonScannerBase):
         return b"".join(drained)
 
     def _probe_fs_status_ok(self) -> tuple[bool, str]:
-        """Query FS F with short timeout and report (is_healthy_16b, hex_str)."""
+        """Query FS F with recovery probe timeout (4s) and report (is_healthy_16b, hex_str)."""
+        orig_r = int(getattr(self.transport, "_read_timeout_s", 2))
+        orig_w = int(getattr(self.transport, "_write_timeout_s", 2))
         try:
             if not self.transport.is_open:
                 self.open()
-                self.transport.set_timeouts(2, 2, 2)
+            self.transport.set_timeouts(self.RECOVERY_PROBE_TIMEOUT_S, max(3, orig_w), 2)
             raw_st = self.transport.exchange(CMD_FS_STATUS, 32, exact=False)
+            if len(raw_st) > 16 and raw_st[0] == ACK:
+                raw_st = raw_st[1:]
             return (len(raw_st) >= 16 and raw_st != bytes([NAK])), raw_st.hex(" ")
         except EpsonTransportError:
             return False, ""
+        finally:
+            try:
+                if self.transport.is_open:
+                    self.transport.set_timeouts(orig_r, orig_w, 2)
+            except Exception:
+                pass
 
     def recover_stuck_session(self, cancel_event: Optional[threading.Event] = None) -> bool:
         """Recover an Epson V700/V850 stuck mid-FS-G via pre-drain, CAN/ESC @, handle reopen, and last-resort reset_pipe."""
@@ -422,7 +440,18 @@ class EpsonScanner(EpsonScannerBase):
                         self._identity = None
                         self._status = None
                         self._settle_delay(self.REOPEN_RECOVERY_DELAY_S, cancel_event)
-                        summary = self.open()
+                        summary = None
+                        max_attempts = max(1, int(self.DEVICE_RESET_REOPEN_ATTEMPTS))
+                        for retry_idx in range(max_attempts):
+                            try:
+                                summary = self.open()
+                                break
+                            except EpsonTransportError:
+                                if retry_idx < max_attempts - 1:
+                                    self._settle_delay(self.DEVICE_RESET_REOPEN_RETRY_DELAY_S, cancel_event)
+                                else:
+                                    raise
+                        assert summary is not None
                         if summary.product_code in EPSON_PROFILES:
                             self.profile = EPSON_PROFILES[summary.product_code]
                         self.transport.set_timeouts(2, 2, 2)
@@ -528,10 +557,16 @@ class EpsonScanner(EpsonScannerBase):
                 raw = _exchange()
             except EpsonTransportError as exc:
                 self.close()
-                we = f" (WinError={exc.winerror})" if exc.winerror is not None else ""
+                if exc.winerror is not None:
+                    err_tag = f" (WinError={exc.winerror})"
+                elif exc.errno is not None:
+                    err_tag = f" (Errno={exc.errno})"
+                else:
+                    err_tag = ""
                 raise EpsonTransportError(
-                    f"스캐너 USB 펌웨어가 응답하지 않습니다. 스캐너 전원을 껐다 켠 뒤 '연결 / 진단'을 눌러주세요.{we}",
+                    f"스캐너 USB 펌웨어가 응답하지 않습니다. 스캐너 전원을 껐다 켠 뒤 '연결 / 진단'을 눌러주세요.{err_tag}",
                     winerror=exc.winerror,
+                    errno=exc.errno,
                     disconnected=exc.is_disconnected,
                     aborted=exc.is_aborted,
                     timeout=exc.is_timeout,
@@ -588,7 +623,10 @@ class EpsonScanner(EpsonScannerBase):
                 3,
             )
             raw = self.transport.exchange(CMD_FS_STATUS, 32, exact=False)
-            if 0 < len(raw) < 16 and raw != bytes([NAK]):
+            stray_ack = raw == bytes([ACK])
+            if stray_ack:
+                raw = b""
+            if (stray_ack or 0 < len(raw) < 16) and raw != bytes([NAK]):
                 self._set_transport_timeouts(2, 2, 2)
                 for _ in range(2):
                     try:
@@ -606,6 +644,8 @@ class EpsonScanner(EpsonScannerBase):
                     if not part:
                         break
                     raw += part
+                    if len(raw) > 16 and raw[0] == ACK:
+                        raw = raw[1:]
                     if len(raw) >= 16:
                         break
                 if len(raw) < 16:
@@ -635,6 +675,8 @@ class EpsonScanner(EpsonScannerBase):
                         self.transport._write_timeout_s = orig_write
             except Exception:
                 pass
+        if len(raw) > 16 and raw[0] == ACK:
+            raw = raw[1:]
         if len(raw) >= 16 and raw != bytes([NAK]):
             st = parse_fs_status(raw)
             self._status = st
@@ -741,7 +783,7 @@ class EpsonScanner(EpsonScannerBase):
         orig_read = int(getattr(self.transport, "_read_timeout_s", 90))
         orig_write = int(getattr(self.transport, "_write_timeout_s", 15))
         try:
-            self.transport.set_timeouts(5, 5, 3)
+            self.transport.set_timeouts(self.DIAGNOSTICS_READ_TIMEOUT_S, self.DIAGNOSTICS_WRITE_TIMEOUT_S, 5)
             ident = self.query_identity()
             status = self.query_status()
         finally:
@@ -769,6 +811,9 @@ class EpsonScanner(EpsonScannerBase):
         append_scan_debug_log(
             "epson_collect_diagnostics",
             {
+                "app_version": __version__,
+                "platform": sys.platform,
+                "transport": type(self.transport).__name__,
                 "device_path": dev_summary.device_path,
                 "model": ident.model_name or dev_summary.model_name,
                 "optical_dpi": ident.optical_dpi,
@@ -891,6 +936,8 @@ class EpsonScanner(EpsonScannerBase):
                             progress_cb(0.0, f"{label} (USB 복구 후 재시도 중...)")
                         self._settle_delay(self.POST_RECOVERY_RETRY_SETTLE_S, cancel_event)
                         continue
+                if exc.needs_reopen:
+                    self.close()
                 raise
         raise EpsonTransportError(f"ESC/I-2 스캔 재시도 실패: {label}")
 
@@ -1054,11 +1101,12 @@ class EpsonScanner(EpsonScannerBase):
                         "step": hs_step,
                         "elapsed_s": round(time.monotonic() - t_hs0, 3),
                         "winerror": exc.winerror,
+                        "errno": exc.errno,
                         "timeout": exc.is_timeout,
                         "error": str(exc),
                     },
                 )
-                if exc.needs_reopen:
+                if exc.is_disconnected:
                     self.close()
                 if cancel_event is not None and cancel_event.is_set():
                     raise InterruptedError("사용자 요청으로 Epson 스캔이 중단되었습니다.") from exc
@@ -1328,10 +1376,11 @@ class EpsonScanner(EpsonScannerBase):
                     "total_bytes": total_bytes,
                     "elapsed_s": round(time.monotonic() - t_loop0, 3),
                     "winerror": exc.winerror,
+                    "errno": exc.errno,
                     "error": str(exc),
                 },
             )
-            if exc.needs_reopen:
+            if exc.is_disconnected:
                 self.close()
             if cancel_event is not None and cancel_event.is_set():
                 raise InterruptedError("사용자 요청으로 Epson 스캔이 중단되었습니다.") from exc
