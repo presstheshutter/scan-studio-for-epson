@@ -21,6 +21,7 @@
 | `HANDSHAKE_READ_TIMEOUT_S` | `25 s` | 명령 핸드셰이크(`ESC #`, `FS W`, `params`, `FS G` 헤더) 읽기 상한 | `scanner.py:189` |
 | `HANDSHAKE_WRITE_TIMEOUT_S` | `10 s` | 명령 핸드셰이크 쓰기 상한 | `scanner.py:190` |
 | `BLOCK_READ_TIMEOUT_S` | `60 s` | `FS G` 벌크 블록 스트리밍 읽기 상한 (종료 후 `120 s` 원복) | `scanner.py:191` |
+| `MAX_FS_BLOCK_BUFFER_BYTES` | `256 KiB` | `FS W` `block_lines` 버퍼 상한 (구 `512 KiB` 한계 압박 완화) | `esci2.py` |
 | `DIAGNOSTICS_READ_TIMEOUT_S` | `15 s` | `collect_diagnostics()` `FS I`/`FS F` 읽기 상한 | `scanner.py` |
 | `DIAGNOSTICS_WRITE_TIMEOUT_S` | `10 s` | `collect_diagnostics()` `FS I`/`FS F` 쓰기 상한 | `scanner.py` |
 | `RECOVERY_PROBE_TIMEOUT_S` | `4 s` | `recover_stuck_session()` 내 `_probe_fs_status_ok()` `FS F` 조회 상한 | `scanner.py` |
@@ -105,7 +106,7 @@ flowchart TD
 | 세션 복구 Stage 0 (선드레인) | Dev → Host | 미수신 512 KiB 블록 FIFO 배출로 Bulk-OUT 잠김 해제 | 드레인 성공 또는 타임아웃/중단 무시 | `2s` / `1s` (event `2s`) | 없음 | `max_chunks=16` (최대 1 MiB) | `recover_stuck_session` (`scanner.py`) |
 | 세션 복구 Stage 1 (`CAN` / `ESC @` `1B 40`) | Host ↔ Dev | 비파괴 `CAN(0x18)` + 드레인 + `FS F` 확인, 여전히 `NAK(0x15)`면 `ESC @` 소프트 리셋 | `FS F` `>=16B` (`!= NAK`) | 드레인 `2s`/`2s`, 프로브 `4s` | `CAN` / `ESC @` 드레인 후 각 `0.3s` | `CAN` 드레인 `16청크`, `ESC @` 드레인 `2청크`, 각 `FS F` 1회 | `recover_stuck_session`, `_probe_fs_status_ok` (`scanner.py`) |
 | 세션 복구 Stage 2 (핸들 재오픈) | Host ↔ `usbscan.sys` / `libusb` ↔ Dev | 비파괴 `cancel_io() → close() → 대기 → open()` 후 드레인 + `FS F` (필요 시 `CAN` 추가) | `FS F` `>=16B` (`!= NAK`) | 드레인 `2s`/`2s`, 프로브 `4s` | `reopen` `1.5s`, 폴백 `CAN` 드레인 후 `0.3s` | 드레인 `8청크`, `FS F` 최대 2회 | `recover_stuck_session`, `_probe_fs_status_ok` (`scanner.py`), `EpsonTransport.reopen` (`transport.py`) |
-| 세션 복구 Stage 3 (`IOCTL_RESET_PIPE`) | Host ↔ `usbscan.sys` ↔ Dev | 최후 수단 파이프 리셋(`PIPE_RESET_ALL=3`) + 선드레인 + `CAN` + `FS F` | `FS F` `>=16B` (`!= NAK`) | 드레인 `2s`/`2s`, 프로브 `4s` | `reset_pipe()` 직후 `0.3s`, `CAN` 드레인 후 `0.3s` | 드레인 전/후 각 `16청크`, `FS F` 1회 | `recover_stuck_session`, `_probe_fs_status_ok` (`scanner.py`), `reset_pipe` (`transport.py`) |
+| 세션 복구 Stage 3 (`IOCTL_RESET_PIPE`) | Host ↔ `usbscan.sys` ↔ Dev | 최후 수단 파이프 리셋(`PIPE_RESET_ALL=3`) → `CAN` 선전송 → 드레인 → `FS F` (미복구 시 `ESC @`) | `FS F` `>=16B` (`!= NAK`) | 드레인 `2s`/`2s`, 프로브 `4s` | `reset_pipe()` 직후 `0.3s`, `CAN`/`ESC @` 드레인 후 `0.3s` | 드레인 `16청크`, `ESC @` 드레인 `4청크`, `FS F` 각 1회 | `recover_stuck_session`, `_probe_fs_status_ok` (`scanner.py`), `reset_pipe` (`transport.py`) |
 | 세션 복구 Stage 3b (`usb_device_reset`, libusb 전용) | Host ↔ `libusb` ↔ Dev | 소프트 재오픈 실패 시 `dev.reset()` 후 재열거 폴링(`open()`)·드레인·`FS F` (Windows 미실행) | `FS F` `>=16B` (`!= NAK`) | 드레인 `2s`/`2s`, 프로브 `4s` | `reset()` 후 `1.5s` + 재시도 `1.0s × 3`, 폴백 `CAN` 드레인 후 `0.3s` | `open()` 최대 `4회`, 드레인 `8청크`, `FS F` 최대 2회 | `recover_stuck_session` (`scanner.py`), `EpsonLibUsbTransport.reset_device` (`transport.py`) |
 | 강제 I/O 취소 (`IOCTL_CANCEL_IO`, `CancelIoEx`) | Host → `usbscan.sys` | 블로킹 `ReadFile`/`WriteFile` 즉시 해제(UI 스레드 락 회피) | 예외 무시 | 즉시 IOCTL | 없음 | 1회 | `cancel_io`, `_invalidate_on_io_error` (`transport.py`) |
 | 컷/패스 간 쿨다운 & 저장 직렬화 | Host 내부 | IR 후 다음 RGB 쿨다운, 2단계 RGB 컷 간 대기, 직전 컷 현상·저장 완료 후 USB 재개 | 취소 시 `InterruptedError` | `wait_until_idle(120s)` | IR→RGB `2.0s`, 1단계 RGB 간 `0.35s`, Phase 2 저장 후 `1.5s` | `_export_sync_event.wait(0.05)` 최대 60회 (`3s`) | `_run_esci2_pass_once` (`scanner.py`), `_wait_export_and_settle` (`workers.py`) |
@@ -122,7 +123,7 @@ flowchart TD
   - `color_byte = 0x00` (`buf[24]`)
   - `opt_byte = 0x03` (`tpu`, TPU1) / `0x06` (`tpu2`) (`buf[26]`)
   - `buf[32] = 0x01`, `buf[33] = 0x00`
-  - `block_lines = 254` (단, 512 KiB 버퍼 상한 내로 클램핑)
+  - `block_lines = 254` (단, `MAX_FS_BLOCK_BUFFER_BYTES = 256 KiB` 버퍼 상한 내로 클램핑; 3200 DPI 6×6에서 `508 KiB` → `~250 KiB`로 버스트 완화)
   - `dpi >= 2400`일 때 고속 IR **`1200 DPI`**로 캡처한 뒤 RGB `(h_px, w_px)` 크기로 리사이즈 (`scanner.py:1430, 1577`).
 - **선형 모드 고정**: `linear_gamma=True`일 때 `gamma_byte=0x00`, `color_corr_byte=0x00`, `film_byte=0x00`으로 유지해 펌웨어 자체 반전 및 USB 행(hang)을 방지합니다.
 - **잠금 해제 타이밍**: `0.5s` 선행 대기(`IR_MODE_PRE_UNLOCK_DELAY_S`) → `enable_infrared()` → `0.1s` 후행 대기(`IR_MODE_POST_UNLOCK_DELAY_S`) → `FS W`.
@@ -142,8 +143,9 @@ flowchart TD
   1. **Stage 0**: Bulk-IN 선드레인 (소프트웨어 `_rx_buf` 배출 + 최대 1 MiB, `1s/2s`) — 미수신 512 KiB 블록 FIFO 배출.
   2. **Stage 1**: 비파괴 `CAN(0x18)` + 드레인 + `FS F` 확인. 여전히 `NAK(0x15)`면 `ESC @` 소프트 리셋 + `FS F`.
   3. **Stage 2**: 비파괴 `transport.reopen(delay_s=1.5)` (강제 취소 → `close` → `1.5s` 대기 → `open`) + 드레인 + `FS F` (+ 미복구 시 `CAN` + `FS F`).
-  4. **Stage 3**: 최후 수단 `IOCTL_RESET_PIPE(PIPE_RESET_ALL=3)` / `libusb clear_halt` + 선드레인 + `CAN` + `FS F`.
+  4. **Stage 3**: 최후 수단 `IOCTL_RESET_PIPE(PIPE_RESET_ALL=3)` / `libusb clear_halt` → `0.3s` → 즉시 `CAN` 선전송 → 드레인 → `FS F` (미복구 시 `ESC @` + `FS F`). 빈 FIFO 읽기 타임아웃으로 리셋 직후 핸들이 닫히는 현상을 방지합니다.
   5. **Stage 3b (`libusb` 전용)**: `reset_device()` (`dev.reset()`) + `1.5s` 대기 + `open()` + 드레인 + `FS F`. (Windows는 `reset_device()`가 `False` 반환하여 미실행)
+- **블록 내 정밀 진단 및 Windows 절전 방지**: `epson_fsg_read_error`에 `block_size`/`block_bytes_read`/`block_remaining`/`block_elapsed_s`를, `epson_can_session_recovery`에 `stage_errors`를 기록합니다. Windows 실기기 프리뷰/본스캔 중에는 `SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED)`를 유지하고 종료 시 복원합니다.
 - **블록 경계 취소 원칙**: `FS G` 블록 수신 도중 취소 신호가 와도 현재 블록의 `cur_data_len + 1B`를 끝까지 읽은 뒤 **블록 경계에서만 `CAN(0x18)`**을 전송합니다 (`scanner.py:995-1020`).
 
 ---

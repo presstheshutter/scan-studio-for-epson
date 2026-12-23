@@ -342,19 +342,28 @@ class EpsonScanner(EpsonScannerBase):
         orig_read = int(getattr(self.transport, "_read_timeout_s", 90))
         orig_write = int(getattr(self.transport, "_write_timeout_s", 15))
         drained_all: list[bytes] = []
+        stage_errors: list[str] = []
         stage = "can"
         fsf_hex = ""
         recovered = False
+
+        def _fmt_err(err: EpsonTransportError) -> str:
+            if err.winerror is not None:
+                return f"winerror={err.winerror}"
+            if err.errno is not None:
+                return f"errno={err.errno}"
+            return str(err)[:48]
+
         try:
             # Stage 0: Best-effort Bulk-IN pre-drain (up to 1 MiB) before sending CAN so any
-            # unread 512 KiB FS G block clears the scanner's Bulk-IN FIFO and unblocks Bulk-OUT.
+            # unread FS G block clears the scanner's Bulk-IN FIFO and unblocks Bulk-OUT.
             self.transport.set_timeouts(1, 2, 2)
             try:
                 d_pre0 = self._drain_short_reply(max_chunks=16)
                 if d_pre0:
                     drained_all.append(d_pre0)
-            except EpsonTransportError:
-                pass
+            except EpsonTransportError as exc:
+                stage_errors.append(f"stage0:{_fmt_err(exc)}")
 
             if not self.transport.is_open:
                 self.open()
@@ -377,7 +386,10 @@ class EpsonScanner(EpsonScannerBase):
                         drained_all.append(d_rst)
                     self._settle_delay(self.RECOVERY_STEP_SETTLE_S, cancel_event)
                     recovered, fsf_hex = self._probe_fs_status_ok()
-            except EpsonTransportError:
+                if not recovered and fsf_hex:
+                    stage_errors.append(f"stage1:fsf={fsf_hex[:16]}")
+            except EpsonTransportError as exc:
+                stage_errors.append(f"stage1:{_fmt_err(exc)}")
                 recovered = False
 
             # Stage 2: Non-destructive full USB handle close() -> settle delay -> reopen() + FS F re-probe
@@ -405,10 +417,12 @@ class EpsonScanner(EpsonScannerBase):
                             drained_all.append(d4)
                         self._settle_delay(self.RECOVERY_STEP_SETTLE_S, cancel_event)
                         recovered, fsf_hex = self._probe_fs_status_ok()
-                except EpsonTransportError:
+                except EpsonTransportError as exc:
+                    stage_errors.append(f"stage2:{_fmt_err(exc)}")
                     recovered = False
 
-            # Stage 3: Last-resort reset_pipe + pre-drain Bulk-IN (up to 1 MiB) + CAN + FS F
+            # Stage 3: Last-resort reset_pipe -> CAN immediately (avoid closing handle on empty-FIFO
+            # read timeout before CAN) -> drain -> FS F -> (fallback ESC @ -> FS F)
             if not recovered:
                 stage = "reset_pipe_can"
                 try:
@@ -417,19 +431,21 @@ class EpsonScanner(EpsonScannerBase):
                         self.transport.set_timeouts(2, 2, 2)
                     self.transport.reset_pipe()
                     self._settle_delay(self.RECOVERY_STEP_SETTLE_S, cancel_event)
-                    d_pre = self._drain_short_reply(max_chunks=16)
-                    if d_pre:
-                        drained_all.append(d_pre)
-                    if not self.transport.is_open:
-                        self.open()
-                        self.transport.set_timeouts(2, 2, 2)
                     self.transport.write(bytes([CAN]))
                     d2 = self._drain_short_reply(max_chunks=16)
                     if d2:
                         drained_all.append(d2)
                     self._settle_delay(self.RECOVERY_STEP_SETTLE_S, cancel_event)
                     recovered, fsf_hex = self._probe_fs_status_ok()
-                except EpsonTransportError:
+                    if not recovered and self.transport.is_open:
+                        self.transport.write(CMD_ESC_RESET)
+                        d_rst3 = self._drain_short_reply(max_chunks=4)
+                        if d_rst3:
+                            drained_all.append(d_rst3)
+                        self._settle_delay(self.RECOVERY_STEP_SETTLE_S, cancel_event)
+                        recovered, fsf_hex = self._probe_fs_status_ok()
+                except EpsonTransportError as exc:
+                    stage_errors.append(f"stage3:{_fmt_err(exc)}")
                     recovered = False
 
             # Stage 3b: libusb-only low-level USB device reset when soft handle reopen still fails
@@ -466,7 +482,8 @@ class EpsonScanner(EpsonScannerBase):
                                 drained_all.append(d6)
                             self._settle_delay(self.RECOVERY_STEP_SETTLE_S, cancel_event)
                             recovered, fsf_hex = self._probe_fs_status_ok()
-                except EpsonTransportError:
+                except EpsonTransportError as exc:
+                    stage_errors.append(f"stage3b:{_fmt_err(exc)}")
                     recovered = False
 
             drained_bytes = b"".join(drained_all)
@@ -477,6 +494,7 @@ class EpsonScanner(EpsonScannerBase):
                     "drained_len": len(drained_bytes),
                     "drained_hex": drained_bytes[:32].hex(" "),
                     "fsf_hex": fsf_hex,
+                    "stage_errors": stage_errors,
                     "recovered": recovered,
                 },
             )
@@ -936,6 +954,19 @@ class EpsonScanner(EpsonScannerBase):
                             progress_cb(0.0, f"{label} (USB 복구 후 재시도 중...)")
                         self._settle_delay(self.POST_RECOVERY_RETRY_SETTLE_S, cancel_event)
                         continue
+                    if exc.needs_reopen:
+                        self.close()
+                    if "전원을 껐다 켠" not in str(exc):
+                        raise EpsonTransportError(
+                            f"{exc}\n"
+                            "스캐너 USB 통신이 복구되지 않았습니다. 스캐너 전원을 껐다 켠 뒤 '연결 / 진단'을 눌러주세요. "
+                            "(Windows: USB 허브·전면 포트 대신 메인보드 후면 직결 및 'USB 선택적 절전 모드' 해제 권장)",
+                            winerror=exc.winerror,
+                            errno=exc.errno,
+                            disconnected=exc.is_disconnected,
+                            aborted=exc.is_aborted,
+                            timeout=exc.is_timeout,
+                        ) from exc
                 if exc.needs_reopen:
                     self.close()
                 raise
@@ -1291,6 +1322,10 @@ class EpsonScanner(EpsonScannerBase):
         bytes_received = 0
         t_loop0 = time.monotonic()
         cur_bi = 0
+        cur_block_size = 0
+        cur_block_to_read = 0
+        cur_block_remaining = 0
+        t_block0 = t_loop0
         blk_read = max(1, min(orig_read, self.BLOCK_READ_TIMEOUT_S))
         try:
             self._set_transport_timeouts(blk_read, orig_write)
@@ -1298,6 +1333,10 @@ class EpsonScanner(EpsonScannerBase):
                 cur_bi = bi
                 cur_data_len = hdr.block_size if bi < hdr.block_count else hdr.last_block_size
                 to_read = cur_data_len + 1
+                cur_block_size = cur_data_len
+                cur_block_to_read = to_read
+                cur_block_remaining = to_read
+                t_block0 = time.monotonic()
                 block_parts: list[bytes] = []
                 remaining = to_read
                 cancel_notified = False
@@ -1318,6 +1357,7 @@ class EpsonScanner(EpsonScannerBase):
                         )
                     block_parts.append(part)
                     remaining -= len(part)
+                    cur_block_remaining = remaining
                 block_raw = b"".join(block_parts)
                 block_data = block_raw[:cur_data_len]
                 block_err = block_raw[-1]
@@ -1372,6 +1412,10 @@ class EpsonScanner(EpsonScannerBase):
                     "label": label,
                     "block_idx": cur_bi,
                     "total_blocks": total_blocks,
+                    "block_size": cur_block_size,
+                    "block_bytes_read": max(0, cur_block_to_read - cur_block_remaining),
+                    "block_remaining": cur_block_remaining,
+                    "block_elapsed_s": round(time.monotonic() - t_block0, 3),
                     "bytes_received": bytes_received,
                     "total_bytes": total_bytes,
                     "elapsed_s": round(time.monotonic() - t_loop0, 3),

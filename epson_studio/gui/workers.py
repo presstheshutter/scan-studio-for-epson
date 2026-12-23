@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+import contextlib
+import ctypes
 from dataclasses import replace
 from pathlib import Path
 import queue
+import sys
 import threading
 import time
 from typing import Any, Optional
@@ -45,6 +48,34 @@ from ..processing import (
     save_image,
     save_raw_ir_dump,
 )
+
+
+_ES_CONTINUOUS = 0x80000000
+_ES_SYSTEM_REQUIRED = 0x00000001
+
+
+@contextlib.contextmanager
+def _keep_windows_system_awake():
+    """Prevent Windows system sleep/USB idle during active high-DPI scanning."""
+    if sys.platform != "win32":
+        yield
+        return
+    k32 = getattr(getattr(ctypes, "windll", None), "kernel32", None)
+    fn = getattr(k32, "SetThreadExecutionState", None) if k32 is not None else None
+    if fn is None:
+        yield
+        return
+    try:
+        fn(_ES_CONTINUOUS | _ES_SYSTEM_REQUIRED)
+    except Exception:
+        pass
+    try:
+        yield
+    finally:
+        try:
+            fn(_ES_CONTINUOUS)
+        except Exception:
+            pass
 
 
 class FlatbedScanWorker(QThread):
@@ -161,11 +192,17 @@ class FlatbedScanWorker(QThread):
             self._wait_export_and_settle(prog_frac, prog_label)
 
     def run(self) -> None:
-        if self.usb_lock is not None:
-            with self.usb_lock:
+        keep_awake = (
+            _keep_windows_system_awake()
+            if self.action in ("overview", "scan_frames")
+            else contextlib.nullcontext()
+        )
+        with keep_awake:
+            if self.usb_lock is not None:
+                with self.usb_lock:
+                    self._run_locked()
+            else:
                 self._run_locked()
-        else:
-            self._run_locked()
 
     def _run_locked(self) -> None:
         try:
