@@ -5,15 +5,15 @@ Epson Perfection V700 / V750 / V800 / V850 (`GT-X900 / GT-X970 / GT-X980`) 평�
 ## 주요 기능
 - **ESC/I-2 16-bit RGB + 하드웨어 IR 캡처** (Windows `usbscan.sys` / macOS `libusb`)
   - `FS S` + `ESC #` 핸드셰이크를 통한 V700/GT-X900 하드웨어 IR 잠금 해제 및 `1200 DPI` 고속 IR 취득 지원
-  - `256 KiB` 안전 블록 버퍼 상한, Windows 스캔 중 절전 방지(`SetThreadExecutionState`), 세로 스트립 원샷·2단계 배치 IR 스캔, 비파괴 핸들 재오픈 우선 세션 복구(`CAN` / `ESC @` / `reopen` / `reset_pipe`), macOS `libusb` 정렬 읽기·활성 구성 보호(`set_configuration` 생략)·`errno` 복구 및 `logs/scan_debug.log` 진단
+  - `256 KiB` 안전 블록 버퍼 상한, Windows `usbscan.sys` 512B 정렬 읽기·512B 패킷 순서 역전 자동 복원, Windows 스캔 중 절전 방지(`SetThreadExecutionState`), 세로 스트립 원샷·2단계 배치 IR 스캔, 비파괴 핸들 재오픈 우선 세션 복구(`CAN` / `ESC @` / `reopen` / `reset_pipe`), macOS `libusb` 정렬 읽기·활성 구성 보호(`set_configuration` 생략)·`errno` 복구 및 `logs/scan_debug.log` 진단
 - **듀얼 렌즈 광학 경로 & 2D 평판 프리뷰**: High-Res 6400 DPI(TPU1 3.0mm) / Wide-Area 4800 DPI(TPU2 8×10 / Flatbed) 전환, 홀더 프리셋(`35mm 12컷`, `120 6×4.5`, `120 6×6`, `120 6×7`, `120 6×9`, `120 6×10`, `4×5 2매`, `슬라이드 12컷`), 프레임 자유 회전·다중 선택, 프레임 경계 자동 맞춤, 프리뷰 확대·축소·패닝
 - **고정 초점 우회 포커스 캘리브레이션 도우미**: 홀더 높이를 바꿔가며 중앙 100% 크롭의 라플라시안 분산 선예도 점수와 그래프 비교
 - **비파괴 필름 현상 & V700 보정 IR 먼지 제거**: E-6 포지티브 암부 블랙 플로어 정렬·전용 톤 커브(`gamma 1.14` + 부드러운 shadow toe), C-41 홀더 컬러·노출 잠금(`Max-Base`·중앙값 통계·완만한 노출 보정), 노리츠 CMYD 패드, 미세 회전 보정, 실시간 IR 먼지 마스크 프리뷰, 시작 번호 순번 카운터, JPEG 화질(1~100%), 16-bit Linear Raw 및 Raw RGB+IR 덤프 출력
 
-## 다운로드 (v0.5.0)
-- **Windows 포터블 ZIP (권장):** `ScanStudioForEpson_v0.5.0_win64_portable.zip` — 압축 해제 후 폴더 내 `ScanStudioForEpson_v0.5.0.exe` 실행 (즉시 실행 · 백신 오탐 최소화)
-- **Windows 단일 실행 파일:** `ScanStudioForEpson_v0.5.0.exe` — 파일 속성 제품 버전 `0.5.0.0`
-- **macOS Apple Silicon (M1~M4):** `ScanStudioForEpson_v0.5.0_macos_arm64.zip` — 압축 해제 후 `ScanStudioForEpson.app` 실행
+## 다운로드 (v0.5.1)
+- **Windows 포터블 ZIP (권장):** `ScanStudioForEpson_v0.5.1_win64_portable.zip` — 압축 해제 후 폴더 내 `ScanStudioForEpson_v0.5.1.exe` 실행 (즉시 실행 · 백신 오탐 최소화)
+- **Windows 단일 실행 파일:** `ScanStudioForEpson_v0.5.1.exe` — 파일 속성 제품 버전 `0.5.1.0`
+- **macOS Apple Silicon (M1~M4):** `ScanStudioForEpson_v0.5.1_macos_arm64.zip` — 압축 해제 후 `ScanStudioForEpson.app` 실행
 
 ## 실행 방법
 ```bash
