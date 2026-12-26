@@ -23,6 +23,7 @@ from .esci2 import (
     CMD_FS_SET_PARAMS,
     CMD_FS_STATUS,
     FS_G_HEADER_LEN,
+    FS_G_READ_CHUNK_BYTES,
     NAK,
     EpsonIdentity,
     EpsonStatus,
@@ -32,6 +33,7 @@ from .esci2 import (
     parse_fs_identity,
     parse_fs_scan_header,
     parse_fs_status,
+    repair_esci2_block_packet_rotation,
     resolve_option_unit_optics,
     unpack_epson_16bit_ir,
     unpack_epson_16bit_rgb,
@@ -1317,6 +1319,18 @@ class EpsonScanner(EpsonScannerBase):
         assert hdr is not None
         total_blocks = hdr.total_blocks
         total_bytes = max(1, hdr.total_bytes)
+        bytes_per_line = int(w_px) * channels * 2
+        _sum = getattr(self.transport, "summary", None)
+        pkt_size = max(
+            64,
+            int(
+                getattr(self.transport, "_max_packet_size", None)
+                or (getattr(_sum, "max_packet_size", 512) if _sum is not None else 512)
+                or 512
+            ),
+        )
+        derotated_blocks: list[int] = []
+        derotated_short_count = 0
         raw_buf = bytearray(hdr.total_bytes)
         raw_view = memoryview(raw_buf)
         bytes_received = 0
@@ -1348,7 +1362,7 @@ class EpsonScanner(EpsonScannerBase):
                         if progress_cb is not None:
                             frac = min(1.0, bytes_received / total_bytes)
                             progress_cb(frac, "스캔 중단 중 (현재 블록 마무리)...")
-                    part = self.transport.read(min(65536, remaining), exact=True)
+                    part = self.transport.read(min(FS_G_READ_CHUNK_BYTES, remaining), exact=True)
                     if not part:
                         self.close()
                         raise EpsonTransportError(
@@ -1359,8 +1373,23 @@ class EpsonScanner(EpsonScannerBase):
                     remaining -= len(part)
                     cur_block_remaining = remaining
                 block_raw = b"".join(block_parts)
-                block_data = block_raw[:cur_data_len]
-                block_err = block_raw[-1]
+                if bi > 0 and bytes_received >= bytes_per_line:
+                    prev_line = raw_view[bytes_received - bytes_per_line : bytes_received]
+                    block_data, block_err, repaired, is_short = repair_esci2_block_packet_rotation(
+                        block_raw,
+                        cur_data_len,
+                        prev_line,
+                        bytes_per_line,
+                        chunk_size=FS_G_READ_CHUNK_BYTES,
+                        packet_size=pkt_size,
+                    )
+                    if repaired:
+                        derotated_blocks.append(bi)
+                        if is_short:
+                            derotated_short_count += 1
+                else:
+                    block_data = block_raw[:cur_data_len]
+                    block_err = block_raw[-1]
 
                 if cancel_event is not None and cancel_event.is_set():
                     if bi < total_blocks - 1:
@@ -1442,6 +1471,20 @@ class EpsonScanner(EpsonScannerBase):
             except Exception:
                 pass
 
+        if derotated_blocks:
+            append_scan_debug_log(
+                "epson_fsg_packet_derotate",
+                {
+                    "label": label,
+                    "color_mode": color_mode,
+                    "derotated_count": len(derotated_blocks),
+                    "short_block_count": derotated_short_count,
+                    "total_blocks": total_blocks,
+                    "chunk_size": FS_G_READ_CHUNK_BYTES,
+                    "pkt_size": pkt_size,
+                    "sample_blocks": derotated_blocks[:12],
+                },
+            )
         if color_mode == "ir":
             self._last_ir_finished_mono = time.monotonic()
         return raw_buf

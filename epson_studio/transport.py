@@ -247,6 +247,8 @@ class EpsonUsbScanTransport(EpsonTransport):
         self._last_product_id: Optional[int] = None
         self._read_timeout_s = int(read_timeout_s)
         self._write_timeout_s = int(write_timeout_s)
+        self._max_packet_size: int = 512
+        self._rx_buf = bytearray()
         self._io_lock = threading.RLock()
 
     @property
@@ -403,11 +405,14 @@ class EpsonUsbScanTransport(EpsonTransport):
             self._handle = h
             self.summary = target
             self._last_product_id = int(target.product_id)
+            self._max_packet_size = max(64, int(target.max_packet_size or 512))
+            self._rx_buf.clear()
             self.set_timeouts(self._read_timeout_s, self._write_timeout_s)
             return target
 
     def close(self) -> None:
         with self._io_lock:
+            self._rx_buf.clear()
             if self._handle is not None:
                 try:
                     self._k32.CloseHandle(self._handle)
@@ -483,6 +488,7 @@ class EpsonUsbScanTransport(EpsonTransport):
 
     def reset_pipe(self) -> bool:
         with self._io_lock:
+            self._rx_buf.clear()
             if self._handle is None:
                 return False
             ok = self._reset_pipe_unlocked()
@@ -508,10 +514,25 @@ class EpsonUsbScanTransport(EpsonTransport):
                 pass
         self.close()
 
+    def flush_rx_buffer(self) -> bytes:
+        with self._io_lock:
+            if not self._rx_buf:
+                return b""
+            data = bytes(self._rx_buf)
+            self._rx_buf.clear()
+            return data
+
+    def _aligned_req_size(self, needed: int) -> int:
+        max_pkt = max(64, int(self._max_packet_size or 512))
+        req = ((max(1, int(needed)) + max_pkt - 1) // max_pkt) * max_pkt
+        return min(65536, max(max_pkt, req))
+
     def write(self, data: bytes) -> int:
         with self._io_lock:
             if self._handle is None:
                 raise EpsonTransportError("Epson USB 장치가 열려 있지 않습니다.", disconnected=True)
+            # Clear stale unread tail bytes before starting a new half-duplex command.
+            self._rx_buf.clear()
             buf = ctypes.create_string_buffer(data, len(data))
             written = wintypes.DWORD(0)
             ok = self._k32.WriteFile(
@@ -533,10 +554,27 @@ class EpsonUsbScanTransport(EpsonTransport):
                 raise EpsonTransportError("Epson USB 장치가 열려 있지 않습니다.", disconnected=True)
             if size <= 0:
                 return b""
-            chunks: list[bytes] = []
-            remaining = int(size)
-            while remaining > 0:
-                req = min(remaining, 65536)
+            want = int(size)
+            if not exact:
+                if not self._rx_buf:
+                    req = self._aligned_req_size(want)
+                    buf = ctypes.create_string_buffer(req)
+                    got = wintypes.DWORD(0)
+                    ok = self._k32.ReadFile(self._handle, buf, req, ctypes.byref(got), None)
+                    if not ok:
+                        err = ctypes.get_last_error()
+                        self._invalidate_on_io_error(err)
+                        raise EpsonTransportError(f"Epson USB 읽기 실패 (WinError={err})", winerror=err)
+                    n = int(got.value)
+                    if n > 0:
+                        self._rx_buf.extend(buf.raw[:n])
+                take = min(want, len(self._rx_buf))
+                out = bytes(self._rx_buf[:take])
+                del self._rx_buf[:take]
+                return out
+            while len(self._rx_buf) < want:
+                needed = want - len(self._rx_buf)
+                req = self._aligned_req_size(needed)
                 buf = ctypes.create_string_buffer(req)
                 got = wintypes.DWORD(0)
                 ok = self._k32.ReadFile(self._handle, buf, req, ctypes.byref(got), None)
@@ -547,11 +585,11 @@ class EpsonUsbScanTransport(EpsonTransport):
                 n = int(got.value)
                 if n == 0:
                     break
-                chunks.append(buf.raw[:n])
-                remaining -= n
-                if not exact:
-                    break
-            return b"".join(chunks)
+                self._rx_buf.extend(buf.raw[:n])
+            take = min(want, len(self._rx_buf))
+            out = bytes(self._rx_buf[:take])
+            del self._rx_buf[:take]
+            return out
 
 
 def _find_bundled_libusb() -> Optional[str]:

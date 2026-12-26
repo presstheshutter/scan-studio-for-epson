@@ -1,5 +1,26 @@
 # ChangeLog — Scan Studio for Epson
 
+## [v0.5.1] - 2026-12-26
+
+### Windows `usbscan.sys` 512B 패킷 순서 역전 자동 복원 · 512B 정렬 읽기
+- `epson_studio/esci2.py`, `epson_studio/scanner.py`, `epson_studio/transport.py`, `docs/ESCI2_SIGNAL_SPEC.md`
+  - `FS_G_READ_CHUNK_BYTES = 65536` 및 `repair_esci2_block_packet_rotation()` 추가: `GT-X900 (ROM 1.06)` + Windows `usbscan.sys`/xHCI 조합에서 `ACK` 후 캐리지 대기 블록(`bi >= 1`)의 첫 `512 B` USB 패킷이 `65,536 B` 경계(또는 단블록 끝)로 밀려 프리뷰 굵은 줄무늬·본스캔 얇은 세로 라인·`block_err=0xFF` 오탐을 유발하는 현상을 상단 경계·심 패킷·교차 행 3중 L1 검증으로 실시간 무손실 복원(정상 스캐너 오탐 0%, `epson_fsg_packet_derotate` 진단 로그 기록).
+  - `EpsonUsbScanTransport`: macOS `EpsonLibUsbTransport`와 동일하게 `wMaxPacketSize` 512B 배수 정렬 `ReadFile` 및 `_rx_buf`/`flush_rx_buffer()` 적용.
+  - `GT-X900` 실기 150/2400/4800 DPI 8회 연속 스캔(약 1.1 GB, `F11~F16` 2컷 원샷 스트립·포커스 캘리브레이션·단블록 포함) 통신 오류 0건 정상 복원 검증 완료.
+
+### GT-X900 줄무늬 원클릭 진단 도구 및 테스트 추가
+- `tools/diag_gtx900_banding.py`, `tools/build_diag_exe.bat`, `tests/test_fsg_packet_derotate.py`, `tests/test_usbscan_aligned_read.py`, `tests/test_diag_gtx900_banding.py`
+  - `block_lines`·비트 심도 A/B 비교 및 블록 경계 점프 계측용 독립 원클릭 진단 도구(`ScanStudio_GT-X900_Diag.exe` 빌드 스크립트 포함) 및 512B 정렬·패킷 역회전 단위 테스트 16건 추가.
+
+### 문서 · 릴리즈 정비
+- `README.md`, `.github/workflows/release.yml`
+  - `v0.5.1` 다운로드 파일명·제품 버전(`0.5.1.0`)·워크플로우 기본 태그 동기화 및 Windows `usbscan.sys` 512B 정렬 읽기·패킷 자동 복원 기능 반영.
+
+### 회귀 테스트
+- `python -X faulthandler -m unittest discover -s tests -v`: **89건 전체 통과**.
+
+---
+
 ## [v0.5.0] - 2026-12-23
 
 ### 포지티브 슬라이드(E-6) 암부 색균형 · 톤 커브 튜닝

@@ -32,6 +32,7 @@ ESCI2_IR_UNLOCK_KEY = bytes((
 
 FS_G_HEADER_LEN = 14
 MAX_FS_BLOCK_BUFFER_BYTES = 256 * 1024
+FS_G_READ_CHUNK_BYTES = 65536
 
 EXT_STATUS_FER = 0x80
 EXT_STATUS_NOT_READY = 0x40
@@ -379,3 +380,108 @@ def unpack_epson_16bit_ir(raw_bytes: bytes | bytearray, width: int, height: int)
     else:
         arr = np.frombuffer(buf[:needed], dtype="<u2", count=w * h)
     return arr.reshape((h, w)).astype(np.uint16, copy=True)
+
+
+def repair_esci2_block_packet_rotation(
+    block_raw: bytes | bytearray | memoryview,
+    cur_data_len: int,
+    prev_line_bytes: bytes | bytearray | memoryview,
+    bytes_per_line: int,
+    *,
+    chunk_size: int = FS_G_READ_CHUNK_BYTES,
+    packet_size: int = 512,
+) -> tuple[bytes, int, bool, bool]:
+    """Detect and bit-exactly repair GT-X900 / usbscan.sys 512B USB packet rotation in an FS G block.
+
+    On Windows usbscan.sys with GT-X900 (ROM 1.06), after a ~1s pause following an ACK:
+      - Subcase A (cur_data_len >= chunk_size + packet_size):
+        b_real[0:packet_size] arrives at [chunk_size:chunk_size+packet_size], shifting
+        b_real[packet_size:chunk_size+packet_size] to [0:chunk_size]. block_err remains intact.
+      - Subcase B (packet_size <= cur_data_len < chunk_size + packet_size):
+        b_real[0:packet_size] arrives last at [-packet_size:], placing block_err at
+        block_raw[cur_data_len - packet_size].
+
+    Returns (block_data, block_err, repaired, is_short_block).
+    """
+    mv = memoryview(block_raw)
+    if (
+        cur_data_len < packet_size
+        or packet_size < 2
+        or bytes_per_line < 2
+        or len(prev_line_bytes) != bytes_per_line
+        or len(mv) < cur_data_len + 1
+    ):
+        err = int(mv[cur_data_len]) if len(mv) > cur_data_len else 0
+        return bytes(mv[:cur_data_len]), err, False, False
+
+    raw_data = mv[:cur_data_len]
+    raw_err = int(mv[cur_data_len])
+    prev_u16 = np.frombuffer(prev_line_bytes, dtype="<u2").astype(np.float32)
+
+    if cur_data_len >= chunk_size + packet_size:
+        if raw_err != 0:
+            return bytes(raw_data), raw_err, False, False
+
+        sigs: list[tuple[float, float]] = []
+
+        # Signal 1: top boundary (row 0 vs previous block's last row)
+        if cur_data_len >= bytes_per_line:
+            r0_h0 = np.frombuffer(raw_data[:bytes_per_line], dtype="<u2").astype(np.float32)
+            if bytes_per_line >= packet_size:
+                r0_h1_buf = bytes(raw_data[chunk_size : chunk_size + packet_size]) + bytes(
+                    raw_data[: bytes_per_line - packet_size]
+                )
+            else:
+                r0_h1_buf = bytes(raw_data[chunk_size : chunk_size + bytes_per_line])
+            r0_h1 = np.frombuffer(r0_h1_buf, dtype="<u2").astype(np.float32)
+            sigs.append((float(np.mean(np.abs(r0_h0 - prev_u16))), float(np.mean(np.abs(r0_h1 - prev_u16)))))
+
+        # Signal 2: displaced 512B packet at chunk_size seam
+        if chunk_size + bytes_per_line + packet_size <= cur_data_len and bytes_per_line >= packet_size:
+            pkt_c = np.frombuffer(raw_data[chunk_size : chunk_size + packet_size], dtype="<u2").astype(np.float32)
+            nxt_c = np.frombuffer(
+                raw_data[chunk_size + bytes_per_line : chunk_size + bytes_per_line + packet_size], dtype="<u2"
+            ).astype(np.float32)
+            prv_0 = np.frombuffer(prev_line_bytes[:packet_size], dtype="<u2").astype(np.float32)
+            shf_c = np.frombuffer(raw_data[chunk_size - packet_size : chunk_size], dtype="<u2").astype(np.float32)
+            e_pkt_0 = float(np.mean(np.abs(pkt_c - nxt_c)))
+            e_pkt_1 = 0.5 * (float(np.mean(np.abs(pkt_c - prv_0))) + float(np.mean(np.abs(shf_c - nxt_c))))
+            sigs.append((e_pkt_0, e_pkt_1))
+
+        # Signal 3: full-row crossing across chunk_size seam
+        start_x = chunk_size + packet_size - bytes_per_line
+        if start_x >= 0 and bytes_per_line > packet_size and chunk_size + packet_size + bytes_per_line <= cur_data_len:
+            above = np.frombuffer(raw_data[start_x:chunk_size], dtype="<u2").astype(np.float32)
+            below_0 = np.frombuffer(raw_data[chunk_size + packet_size : chunk_size + bytes_per_line], dtype="<u2").astype(
+                np.float32
+            )
+            below_1 = np.frombuffer(
+                raw_data[chunk_size + 2 * packet_size : chunk_size + packet_size + bytes_per_line], dtype="<u2"
+            ).astype(np.float32)
+            sigs.append((float(np.mean(np.abs(above - below_0))), float(np.mean(np.abs(above - below_1)))))
+
+        c0 = sum(s0 for s0, _ in sigs)
+        c1 = sum(s1 for _, s1 in sigs)
+        contradict = any(s0 > 120.0 and s1 >= s0 * 0.90 for s0, s1 in sigs)
+        if sigs and not contradict and c1 < c0 * 0.65 and (c0 - c1) > 80.0:
+            out = bytearray(cur_data_len)
+            out[:packet_size] = raw_data[chunk_size : chunk_size + packet_size]
+            out[packet_size : chunk_size + packet_size] = raw_data[:chunk_size]
+            out[chunk_size + packet_size :] = raw_data[chunk_size + packet_size :]
+            return bytes(out), 0, True, False
+        return bytes(raw_data), raw_err, False, False
+
+    # Subcase B: short block (packet_size <= cur_data_len < chunk_size + packet_size)
+    cand_err = int(mv[cur_data_len - packet_size])
+    if cand_err != 0 or cur_data_len < bytes_per_line:
+        return bytes(raw_data), raw_err, False, False
+
+    cand_data = bytes(mv[cur_data_len + 1 - packet_size : cur_data_len + 1]) + bytes(mv[: cur_data_len - packet_size])
+    r0_h0 = np.frombuffer(raw_data[:bytes_per_line], dtype="<u2").astype(np.float32)
+    r0_h1 = np.frombuffer(cand_data[:bytes_per_line], dtype="<u2").astype(np.float32)
+    e0 = float(np.mean(np.abs(r0_h0 - prev_u16)))
+    e1 = float(np.mean(np.abs(r0_h1 - prev_u16)))
+    thresh = 0.70 if raw_err != 0 else 0.55
+    if e1 < e0 * thresh and (e0 - e1) > 80.0:
+        return cand_data, 0, True, True
+    return bytes(raw_data), raw_err, False, False
