@@ -599,15 +599,37 @@ def open_focus_calibration_dialog(
     dlg.exec_()
 
 
+def build_about_html(app_name: str, version: str) -> str:
+    """Return rich-text HTML body for the About dialog including GitHub and Ko-fi links."""
+    return (
+        f"<p><b>{app_name} v{version}</b></p>"
+        "<p>Epson Perfection V700 / V750 / V800 / V850 "
+        "(GT-X900 / GT-X970 / GT-X980) 평판 필름 스캐너용 오픈소스 스캔·현상 프로그램입니다.<br>"
+        "라이선스: <code>GPL-3.0-or-later</code></p>"
+        "<p>"
+        '• <b>GitHub:</b> <a href="https://github.com/presstheshutter/scan-studio-for-epson" '
+        'style="color:#93c5fd;">github.com/presstheshutter/scan-studio-for-epson</a><br>'
+        '• <b>버그 제보 (Issues):</b> <a href="https://github.com/presstheshutter/scan-studio-for-epson/issues" '
+        'style="color:#93c5fd;">github.com/presstheshutter/scan-studio-for-epson/issues</a><br>'
+        '• <b>자발적 후원 (Ko-fi):</b> <a href="https://ko-fi.com/presstheshutter" '
+        'style="color:#93c5fd;">ko-fi.com/presstheshutter</a>'
+        "</p>"
+        '<p style="color:#94a3b8;">'
+        "※ 본 프로젝트는 여가 시간에 유지보수하는 독립 오픈소스 소프트웨어(AS-IS)이며, "
+        "제조사명(Epson 등)은 하드웨어 호환성 식별 목적으로만 사용됩니다."
+        "</p>"
+    )
+
+
 def show_about_dialog(parent: Optional[QWidget], app_name: str, version: str) -> None:
-    """Display GPL-3.0-or-later license & compatibility notice."""
+    """Display GPL-3.0-or-later license, compatibility notice, and Ko-fi/GitHub links."""
     from PyQt5.QtWidgets import QMessageBox
 
-    QMessageBox.information(
-        parent,
-        f"정보 — {app_name}",
-        f"{app_name} v{version}\n\n"
-        "Epson Perfection V700 / V750 / V800 / V850 평판 필름 스캐너용 오픈소스 스캔·현상 프로그램입니다.\n"
-        "라이선스: GPL-3.0-or-later\n\n"
-        "※ 본 프로젝트는 독립 오픈소스 소프트웨어이며, 제조사명(Epson 등)은 하드웨어 호환성 식별 목적으로만 사용됩니다.",
-    )
+    box = QMessageBox(parent)
+    box.setIcon(QMessageBox.Information)
+    box.setWindowTitle(f"정보 — {app_name}")
+    box.setTextFormat(Qt.RichText)
+    box.setTextInteractionFlags(Qt.TextBrowserInteraction)
+    box.setText(build_about_html(app_name, version))
+    box.setStandardButtons(QMessageBox.Ok)
+    box.exec_()
