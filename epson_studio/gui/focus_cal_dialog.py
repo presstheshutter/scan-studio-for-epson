@@ -240,7 +240,7 @@ class FocusCalibrationDialog(QDialog):
         self._combo_dpi.setCurrentIndex(0)
         ctrl_row.addWidget(self._combo_dpi)
 
-        self._btn_scan = QPushButton("100% 크롭 스캔 & 선예도 측정")
+        self._btn_scan = QPushButton("100% 크롭 스캔 && 선예도 측정")
         self._btn_scan.clicked.connect(self._on_scan_clicked)
         ctrl_row.addWidget(self._btn_scan)
 
@@ -332,7 +332,7 @@ class FocusCalibrationDialog(QDialog):
     def _set_scanning_ui(self, busy: bool, status_text: Optional[str] = None) -> None:
         self._is_scanning = bool(busy)
         self._btn_scan.setEnabled(not busy)
-        self._btn_scan.setText("측정 스캔 중..." if busy else "100% 크롭 스캔 & 선예도 측정")
+        self._btn_scan.setText("측정 스캔 중..." if busy else "100% 크롭 스캔 && 선예도 측정")
         self._btn_cancel.setEnabled(busy)
         self._update_input_locks()
         if status_text is not None:

@@ -102,7 +102,7 @@ class TestFocusTutorialState(unittest.TestCase):
         s6 = compute_tutorial_state([m1, m2, m3] + extra, current_height_mm=3.00)
         self.assertEqual(s6.step, 3)
         self.assertIn("7곳", s6.progress_badge)
-        self.assertIsNotNone(s6.duplicate_height_warning)
+        self.assertIsNone(s6.duplicate_height_warning)
 
 
 class TestFocusTutorialGUI(unittest.TestCase):
@@ -278,7 +278,9 @@ class TestFocusTutorialGUI(unittest.TestCase):
             dlg.record_measurement(FocusMeasurement(2.50, 18.0, 5.0, 2400, crop_rgb_u8=c0))
             dlg.record_measurement(FocusMeasurement(3.00, 52.0, 16.0, 2400, crop_rgb_u8=c1))
             dlg.record_measurement(FocusMeasurement(3.50, 29.0, 9.0, 2400, crop_rgb_u8=c2))
+            self.assertEqual(dlg._btn_scan.text(), "100% 크롭 스캔 && 선예도 측정")
             self.assertEqual(dlg._tutorial_banner.current_state.step, 3)
+            self.assertTrue(dlg._tutorial_banner._lbl_warn.isHidden())
             self.assertEqual(dlg._table.currentRow(), 2)
 
             # Pressing Enter in height spinbox during Step 3 must NOT trigger '튜토리얼 완료'
@@ -312,6 +314,7 @@ class TestFocusTutorialGUI(unittest.TestCase):
             self.assertFalse(dlg._btn_tutorial.isEnabled())
             self.assertFalse(dlg._tutorial_banner._btn_complete.isEnabled())
             dlg._set_scanning_ui(False, "대기 중")
+            self.assertEqual(dlg._btn_scan.text(), "100% 크롭 스캔 && 선예도 측정")
             self.assertTrue(dlg._spin_height.isEnabled())
             self.assertTrue(dlg._btn_clear.isEnabled())
             self.assertFalse(dlg._spin_cx.isEnabled())  # still locked because measurements exist

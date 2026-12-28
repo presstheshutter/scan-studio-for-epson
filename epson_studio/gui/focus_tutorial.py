@@ -83,7 +83,7 @@ def compute_tutorial_state(
     count = len(measurements)
     distinct_count = count_distinct_heights(measurements)
     duplicate_warning: Optional[str] = None
-    if count >= 1 and current_height_mm is not None:
+    if count >= 1 and distinct_count < 3 and current_height_mm is not None:
         if any(abs(m.height_mm - current_height_mm) <= _DUPLICATE_HEIGHT_TOL_MM for m in measurements):
             duplicate_warning = (
                 f"안내: {current_height_mm:.2f} mm는 이미 측정했습니다. "
