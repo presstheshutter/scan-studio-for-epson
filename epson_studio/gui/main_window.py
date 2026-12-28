@@ -280,6 +280,7 @@ class EpsonMainWindow(QMainWindow):
             accent="#38bdf8" if opt == "tpu" else "#f59e0b",
         )
         self._controls.apply_source_optics(optics)
+        self._action_bar.apply_source_optics(optics)
         if optics.supports_ir and str(self._combo_film.currentData() or "") == "bw_negative":
             self._chk_ir.setChecked(False)
 
@@ -594,7 +595,9 @@ class EpsonMainWindow(QMainWindow):
     def _open_focus_calibration(self) -> None:
         open_focus_calibration_dialog(
             self._active_scanner(), self._usb_lock, self._canvas.frames,
-            self._canvas.selected_idx, str(self._combo_film.currentData()), parent=self,
+            self._canvas.selected_idx, str(self._combo_film.currentData()),
+            parent=self, settings=self._settings,
+            option_unit=str(self._combo_source.currentData() or "tpu"),
         )
 
     def _finish_close_when_idle(self) -> None:
