@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Release tag to build & publish (e.g. v0.5.1)"
+        description: "Release tag to build & publish (e.g. v0.5.2)"
         required: false
-        default: "v0.5.1"
+        default: "v0.5.2"
 
 permissions:
   contents: write
@@ -80,6 +80,7 @@ jobs:
             '--add-data', 'THIRD_PARTY_LICENSES.md;.',
             '--hidden-import', 'epson_studio.it8_calibration',
             '--hidden-import', 'epson_studio.gui.focus_cal_dialog',
+            '--hidden-import', 'epson_studio.gui.focus_tutorial',
             '--exclude-module', 'matplotlib', '--exclude-module', 'scipy', '--exclude-module', 'pandas',
             '--exclude-module', 'sklearn', '--exclude-module', 'IPython', '--exclude-module', 'jupyter',
             '--exclude-module', 'tkinter', '--exclude-module', '_tkinter', '--exclude-module', 'sympy',
@@ -213,6 +214,7 @@ jobs:
             --hidden-import usb.util \
             --hidden-import epson_studio.it8_calibration \
             --hidden-import epson_studio.gui.focus_cal_dialog \
+            --hidden-import epson_studio.gui.focus_tutorial \
             --exclude-module matplotlib \
             --exclude-module tkinter \
             --exclude-module pytest \
