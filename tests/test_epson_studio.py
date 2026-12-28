@@ -5476,5 +5476,32 @@ class TestPresetsAndFrameAutoFit(unittest.TestCase):
         self.assertTrue(np.allclose(diag_legacy["applied_d_high"], legacy_cal["d_high"], atol=1e-3))
 
 
+    def test_about_dialog_contains_kofi_and_github_links(self) -> None:
+        from unittest.mock import patch
+        from PyQt5.QtWidgets import QMessageBox
+        from epson_studio.gui.scan_controls_panel import build_about_html, show_about_dialog
+
+        html = build_about_html("Scan Studio for Epson", "0.5.2")
+        self.assertIn("https://ko-fi.com/presstheshutter", html)
+        self.assertIn("https://github.com/presstheshutter/scan-studio-for-epson", html)
+        self.assertIn("https://github.com/presstheshutter/scan-studio-for-epson/issues", html)
+        self.assertIn("GPL-3.0-or-later", html)
+
+        captured: dict = {}
+
+        def _fake_exec(box_self):
+            captured["fmt"] = box_self.textFormat()
+            captured["flags"] = box_self.textInteractionFlags()
+            captured["text"] = box_self.text()
+            return QMessageBox.Ok
+
+        with patch.object(QMessageBox, "exec_", _fake_exec):
+            show_about_dialog(None, "Scan Studio for Epson", "0.5.2")
+
+        self.assertEqual(captured["fmt"], Qt.RichText)
+        self.assertTrue(bool(captured["flags"] & Qt.TextBrowserInteraction))
+        self.assertIn("https://ko-fi.com/presstheshutter", captured["text"])
+
+
 if __name__ == "__main__":
     unittest.main()

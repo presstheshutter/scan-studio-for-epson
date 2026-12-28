@@ -56,6 +56,14 @@ python -m unittest discover -s tests -v
 ## 변경 이력
 - 상세 변경 내역은 [ChangeLog.txt](ChangeLog.txt)를 참고하세요.
 
+## 후원 및 유지보수 안내 (Support & Maintenance Policy)
+- **무료 테스트 후 자발적 후원:**
+  - [GitHub Releases](https://github.com/presstheshutter/scan-studio-for-epson/releases/latest)에서 배포되는 모든 빌드와 소스코드는 `GPL-3.0-or-later` 라이선스 하에 **완전 무료**로 제공됩니다.
+  - 먼저 본인의 스캐너와 OS 환경에서 정상 동작을 충분히 확인해 보세요. 작업에 큰 도움이 되었다면 [Ko-fi (`ko-fi.com/presstheshutter`)](https://ko-fi.com/presstheshutter)를 통해 필름 한 롤 정도의 자발적 후원으로 응원해 주실 수 있습니다.
+- **무보증(AS-IS) · 여가 시간 유지보수 원칙:**
+  - 본 프로젝트는 본업이 있는 1인 개발자가 여가 시간에 유지보수하는 취미 오픈소스 프로젝트이며, 법적 보증(Warranty), 기능 추가 일정(ETA) 약속, 1:1 유선/이메일 기술 지원(SLA)은 제공하지 않습니다.
+  - 버그 제보는 개인 메시지/이메일 대신 **스캐너 모델**, **OS**, `logs/startup_diag.log` 또는 `logs/scan_debug.log`를 포함하여 [GitHub Issues](https://github.com/presstheshutter/scan-studio-for-epson/issues)에 남겨 주세요.
+
 ## 라이선스 및 면책 고지
 - 본 소프트웨어는 **GPL-3.0-or-later** 라이선스로 배포되는 독립 오픈소스 프로젝트입니다.
 - **Epson** 등 제조사 상표명은 하드웨어 호환성 식별 목적으로만 사용되며, 본 프로젝트는 해당 제조사와 제휴·보증 관계가 없습니다.
