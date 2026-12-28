@@ -1,5 +1,24 @@
 # ChangeLog — Scan Studio for Epson
 
+## [v0.5.2] - 2026-12-28
+
+### 포커스 캘리브레이션 튜토리얼 모드(단계별 가이드) 및 안전 보강
+- `epson_studio/gui/focus_tutorial.py`, `epson_studio/gui/focus_cal_dialog.py`, `epson_studio/gui/scan_controls_panel.py`, `epson_studio/gui/main_window.py`, `tests/test_focus_tutorial.py`
+  - 진입 확인 팝업(`FocusTutorialPromptDialog`) 및 `다음부터 묻지 않고 바로 일반 모드로 열기` 체크박스(`QSettings` 키 `focus_cal/skip_tutorial_prompt`, 취소/닫기 시 미저장) 추가.
+  - 다이얼로그 하단 `튜토리얼 시작하기` / `튜토리얼 종료` 토글 버튼 및 상단 단계별 가이드 배너(`FocusTutorialBannerWidget`) 추가.
+  - 고유 측정 높이(`±0.02 mm` 클러스터링) 기준 **1단계(준비·기준 측정) → 2단계(홀더 높이 변경·반복 측정 + 중복 높이 안내) → 3단계(결과 비교·최적 높이 고정 강조 + `튜토리얼 완료`, 2단계 중복 경고 자동 숨김)** 흐름 구현.
+  - 스핀박스 `Enter` 입력 시 튜토리얼 오종료 차단(`setAutoDefault(False)`), 스캔 중 입력·버튼 잠금, 첫 측정 후 `중심 X/Y`·`DPI` 자동 고정(초기화 시 해제), 측정 표 클릭 및 `↑`/`↓` 방향키 100% 크롭 A/B 비교 및 초기화 복원, `TPU1` 전용 광학 소스 가드, 스캔 버튼 `&&` 표기 보정 반영.
+  - `GT-X900` 실기 검증 완료(0.00 / 1.00 / 2.00 mm 3회 측정 및 중복 높이 감지·중단·재측정 확인).
+
+### 문서 · 릴리즈 정비
+- `README.md`, `.github/workflows/release.yml`, `build_exe.bat`
+  - `v0.5.2` 다운로드 파일명·제품 버전(`0.5.2.0`)·워크플로우 기본 태그 동기화 및 PyInstaller `--hidden-import epson_studio.gui.focus_tutorial` 추가.
+
+### 회귀 테스트
+- `python -X faulthandler -m unittest discover -s tests -v`: **96건 전체 통과**.
+
+---
+
 ## [v0.5.1] - 2026-12-26
 
 ### Windows `usbscan.sys` 512B 패킷 순서 역전 자동 복원 · 512B 정렬 읽기

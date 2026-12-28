@@ -100,6 +100,9 @@ class FlatbedActionBarWidget(QWidget):
         self.btn_overview = QPushButton("평판 전체 프리뷰 스캔 (150 DPI)")
         self.btn_overview.setObjectName("primaryBtn")
         self.btn_focus_cal = QPushButton("포커스 캘리브레이션")
+        self._busy = False
+        self._focus_cal_supported = True
+        self.btn_focus_cal.setToolTip("TPU1 필름 홀더(6400 DPI 렌즈)의 최적 초점 높이를 측정합니다.")
         self.btn_auto_fit = QPushButton("프레임 경계 자동 맞춤")
         self.btn_auto_fit.setToolTip(
             "프리뷰의 어두운 홀더/필름 경계를 감지해 프레임 크기를 자동으로 맞춥니다.\n"
@@ -164,10 +167,20 @@ class FlatbedActionBarWidget(QWidget):
         outer.addLayout(row2)
 
     def set_busy(self, busy: bool) -> None:
-        self.btn_overview.setEnabled(not busy)
-        self.btn_focus_cal.setEnabled(not busy)
-        self.btn_auto_fit.setEnabled(not busy)
-        self.spin_auto_fit_inset.setEnabled(not busy)
+        self._busy = bool(busy)
+        self.btn_overview.setEnabled(not self._busy)
+        self.btn_focus_cal.setEnabled((not self._busy) and self._focus_cal_supported)
+        self.btn_auto_fit.setEnabled(not self._busy)
+        self.spin_auto_fit_inset.setEnabled(not self._busy)
+
+    def apply_source_optics(self, optics: EpsonOpticsInfo) -> None:
+        self._focus_cal_supported = str(optics.option_unit or "tpu").strip().lower() == "tpu"
+        self.btn_focus_cal.setEnabled((not self._busy) and self._focus_cal_supported)
+        self.btn_focus_cal.setToolTip(
+            "TPU1 필름 홀더(6400 DPI 렌즈)의 최적 초점 높이를 측정합니다."
+            if self._focus_cal_supported
+            else "홀더 높이 포커스 캘리브레이션은 TPU1 필름 홀더 모드(6400 DPI 렌즈)에서만 지원됩니다."
+        )
 
 
 class ElidedLabel(QLabel):
@@ -551,9 +564,27 @@ def open_focus_calibration_dialog(
     selected_idx: int,
     film_type: str,
     parent: Optional[QWidget] = None,
+    settings: Optional[Any] = None,
+    option_unit: str = "tpu",
 ) -> None:
     """Open FocusCalibrationDialog centered on the currently selected frame."""
+    if str(option_unit or "tpu").strip().lower() != "tpu":
+        from PyQt5.QtWidgets import QMessageBox
+
+        QMessageBox.information(
+            parent,
+            "포커스 캘리브레이션 안내",
+            "홀더 높이 포커스 캘리브레이션은 'TPU1 필름 홀더(6400 DPI 렌즈)' 모드 전용입니다.\n"
+            "유리면 밀착(TPU2 8x10) 및 평판 반사 원고 모드는 유리면(0.0 mm) 고정 초점을 사용합니다.",
+        )
+        return
+
     from .focus_cal_dialog import FocusCalibrationDialog
+    from .focus_tutorial import prompt_focus_tutorial_mode
+
+    tutorial_mode = prompt_focus_tutorial_mode(settings=settings, parent=parent)
+    if tutorial_mode is None:
+        return
 
     b = frames[selected_idx] if 0 <= selected_idx < len(frames) else None
     cx, cy = (b.x_mm + b.w_mm * 0.5, b.y_mm + b.h_mm * 0.5) if b is not None else (36.0, 28.0)
@@ -562,6 +593,7 @@ def open_focus_calibration_dialog(
         usb_lock=usb_lock,
         initial_center_mm=(cx, cy),
         film_type=film_type,
+        tutorial_mode=tutorial_mode,
         parent=parent,
     )
     dlg.exec_()
