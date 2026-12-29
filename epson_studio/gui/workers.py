@@ -6,6 +6,7 @@ from collections import OrderedDict
 import contextlib
 import ctypes
 from dataclasses import replace
+import gc
 from pathlib import Path
 import queue
 import sys
@@ -20,6 +21,8 @@ from PyQt5.QtWidgets import QWidget
 from ..esci2 import resolve_option_unit_optics
 from ..frame_geometry import (
     DEFAULT_MAX_BATCH_CHUNK_FRAMES,
+    DEFAULT_NON_IR_STRIP_BUDGET_BYTES,
+    DEFAULT_NON_IR_STRIP_MAX_HEIGHT_MM,
     DEFAULT_RGB_BATCH_BUDGET_BYTES,
     DEFAULT_STRIP_ONESHOT_BUDGET_BYTES,
     ScanCoordinateError,
@@ -274,17 +277,22 @@ class FlatbedScanWorker(QThread):
                         return
                     validated.append((box, win_mm))
 
+                scan_channels = 1 if str(film_type).strip().lower() == "bw_negative" else 3
                 use_strip_oneshot = (
                     bool(self.scan_cfg.get("strip_oneshot", True))
                     if self._strip_oneshot is None
                     else bool(self._strip_oneshot)
                 )
                 if use_strip_oneshot and total >= 2:
-                    strip_budget = (
-                        self.STRIP_ONESHOT_BUDGET_BYTES
-                        if self._strip_budget_bytes is None
-                        else max(1, int(self._strip_budget_bytes))
-                    )
+                    if self._strip_budget_bytes is not None:
+                        strip_budget = max(1, int(self._strip_budget_bytes))
+                        strip_max_h_mm: Optional[float] = None
+                    elif not include_ir:
+                        strip_budget = min(self.STRIP_ONESHOT_BUDGET_BYTES, DEFAULT_NON_IR_STRIP_BUDGET_BYTES)
+                        strip_max_h_mm = DEFAULT_NON_IR_STRIP_MAX_HEIGHT_MM
+                    else:
+                        strip_budget = self.STRIP_ONESHOT_BUDGET_BYTES
+                        strip_max_h_mm = None
                     groups = plan_vertical_strip_groups(
                         [win for _, win in validated],
                         dpi,
@@ -292,6 +300,8 @@ class FlatbedScanWorker(QThread):
                         area_h_mm,
                         option_unit=optics.option_unit,
                         budget_bytes=strip_budget,
+                        channels=scan_channels,
+                        max_height_mm=strip_max_h_mm,
                     )
                 else:
                     groups = [StripScanGroup([i], win) for i, (_, win) in enumerate(validated)]
@@ -349,6 +359,7 @@ class FlatbedScanWorker(QThread):
                         dpi,
                         budget_bytes=budget,
                         max_chunk_frames=self.TWO_PHASE_MAX_CHUNK_FRAMES,
+                        channels=scan_channels,
                     )
                     done_before_chunk = 0
                     for chunk_idx, chunk in enumerate(chunks):
@@ -506,6 +517,23 @@ class FlatbedScanWorker(QThread):
             self.finishedTask.emit(self.action, False, f"오류: {exc}")
 
 
+def _neutral_before_params(params: RenderParams) -> RenderParams:
+    """Return neutral base-develop params preserving geometry, IR, film type, and lock."""
+    return replace(
+        params,
+        exposure_ev=0.0,
+        contrast=1.0,
+        temperature=0.0,
+        tint=0.0,
+        saturation=1.0,
+        sharpness=0.0,
+        cmy_c=0,
+        cmy_m=0,
+        cmy_y=0,
+        cmy_d=0,
+    )
+
+
 class DevelopPreviewWorker(QThread):
     """Latest-wins background worker for responsive Tab 2 develop & IR preview."""
 
@@ -519,6 +547,53 @@ class DevelopPreviewWorker(QThread):
         self._stop = False
         self._proxy_cache: dict[int, tuple[int, tuple[np.ndarray, Optional[np.ndarray], int]]] = {}
         self._ir_cache: OrderedDict[tuple[int, int, str, int], dict[str, Any]] = OrderedDict()
+        self._before_cache: OrderedDict[tuple[Any, ...], np.ndarray] = OrderedDict()
+
+    def _get_before_disp(
+        self,
+        frame_index: int,
+        rgb: np.ndarray,
+        p_rgb: np.ndarray,
+        p_ir: Optional[np.ndarray],
+        p_dpi: int,
+        params: RenderParams,
+        ir_state: Any,
+    ) -> np.ndarray:
+        bp = _neutral_before_params(params)
+        use_ir = (
+            bool(bp.ir_dust_removal)
+            and p_ir is not None
+            and p_ir.size > 0
+            and str(bp.film_type) != "bw_negative"
+        )
+        key = (
+            frame_index,
+            id(rgb),
+            str(bp.film_type),
+            use_ir,
+            int(round(float(bp.ir_sensitivity) * 100)) if use_ir else 0,
+            int(bp.rotation_deg) % 360,
+            round(float(bp.fine_rotation_deg), 1),
+            bool(bp.flip_horizontal),
+            str(bp.rotation_crop_mode),
+            bool(bp.slide_auto_levels),
+            id(bp.locked_calibration) if bp.locked_calibration is not None else 0,
+        )
+        if key in self._before_cache:
+            self._before_cache.move_to_end(key)
+            return self._before_cache[key]
+        disp = develop_film_frame(
+            p_rgb,
+            bp,
+            raw_ir=None if ir_state is not None else (p_ir if use_ir else None),
+            dpi=p_dpi,
+            output_16bit=False,
+            ir_state=ir_state if use_ir else None,
+        )
+        self._before_cache[key] = disp
+        while len(self._before_cache) > 4:
+            self._before_cache.popitem(last=False)
+        return disp
 
     def _get_proxy(
         self,
@@ -588,6 +663,8 @@ class DevelopPreviewWorker(QThread):
                 info: dict[str, Any] = {"proxy_dpi": p_dpi, "ir_label": None}
                 if view_mode == "negative":
                     disp = (p_rgb >> 8).astype(np.uint8) if p_rgb.dtype == np.uint16 else p_rgb.astype(np.uint8)
+                    if disp.ndim == 2:
+                        disp = np.stack([disp, disp, disp], axis=-1)
                     disp = apply_frame_orientation(
                         disp,
                         rotation_deg=params.rotation_deg,
@@ -632,6 +709,20 @@ class DevelopPreviewWorker(QThread):
                         flip_horizontal=params.flip_horizontal,
                         border_mode=params.rotation_crop_mode,
                     )
+                elif view_mode == "before":
+                    ir_state = None
+                    use_ir = (
+                        bool(params.ir_dust_removal)
+                        and p_ir is not None
+                        and p_ir.size > 0
+                        and str(params.film_type) != "bw_negative"
+                    )
+                    if use_ir:
+                        entry = self._get_ir_entry(frame_index, rgb, p_rgb, p_ir, p_dpi, params)
+                        ir_state = entry.get("ir_state")
+                        info["ir_label"] = format_ir_mask_label(entry.get("defect_mask"), entry.get("diag"))
+                    disp = self._get_before_disp(frame_index, rgb, p_rgb, p_ir, p_dpi, params, ir_state)
+                    info["before_disp"] = disp
                 else:
                     ir_state = None
                     use_ir = (
@@ -651,6 +742,9 @@ class DevelopPreviewWorker(QThread):
                         dpi=p_dpi,
                         output_16bit=False,
                         ir_state=ir_state,
+                    )
+                    info["before_disp"] = self._get_before_disp(
+                        frame_index, rgb, p_rgb, p_ir, p_dpi, params, ir_state
                     )
                 self.previewReady.emit(gen, frame_index, disp, None, info)
             except Exception as exc:
@@ -706,8 +800,10 @@ class ExportWorker(QThread):
                     self._idle_event.set()
                 return
             frame_idx = int(job["frame_index"])
+            large_frame = False
             try:
                 res: ScanResult = job["result"]
+                large_frame = int(getattr(res.rgb, "nbytes", 0) or 0) >= 50 * 1024 * 1024
                 params: RenderParams = job["params"]
                 out_dir: Path = Path(job["out_dir"])
                 out_dir.mkdir(parents=True, exist_ok=True)
@@ -837,6 +933,11 @@ class ExportWorker(QThread):
             except Exception as exc:
                 self.exportFailed.emit(frame_idx, str(exc))
             finally:
+                job = None
+                if "res" in locals():
+                    res = None  # type: ignore[assignment]
+                if large_frame:
+                    gc.collect()
                 with self._state_lock:
                     self._pending_jobs = max(0, self._pending_jobs - 1)
                     if self._pending_jobs == 0:

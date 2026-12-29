@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Main PyQt5 studio window for Scan Studio for Epson (Perfection V700 / V750 / V800 / V850)."""
+"""Main PyQt5 Neutral Grey studio window: Tab 1 3-col flatbed + Tab 2 Proposal C Zero-Scroll Pro Lab."""
 from __future__ import annotations
 
 from pathlib import Path
@@ -7,10 +7,10 @@ import threading
 from typing import Any, Optional
 
 import numpy as np
-from PyQt5.QtCore import QSettings, Qt, QTimer
+from PyQt5.QtCore import QSettings, QSignalBlocker, Qt, QTimer
 from PyQt5.QtWidgets import (
     QApplication, QFrame, QMainWindow, QMessageBox, QScrollArea,
-    QSplitter, QTabWidget, QVBoxLayout, QWidget,
+    QSizePolicy, QSplitter, QTabWidget, QVBoxLayout, QWidget,
 )
 
 from .. import __app_name__, __version__
@@ -23,7 +23,13 @@ from ..transport import discover_epson_scanners
 from .develop_panel import DevelopPanel
 from .flatbed_canvas import FlatbedCanvasWidget, build_epson_holder_preset
 from .frame_list_widget import FrameListPanelWidget
-from .holder_presets import build_next_frame_box
+from .holder_presets import (
+    boxes_fit_in_bed,
+    build_next_frame_box,
+    deserialize_frame_boxes,
+    read_settings_bool,
+    serialize_frame_boxes,
+)
 from .noritsu_pad import FlatbedGradeBarWidget, _TEXT_INPUT_TYPES, parse_noritsu_key_event
 from .overview_grading import render_graded_overview
 from .scan_controls_panel import (
@@ -32,12 +38,20 @@ from .scan_controls_panel import (
     open_focus_calibration_dialog, populate_scanner_combo,
     render_base_overview_u8, show_about_dialog, teardown_window_workers,
 )
-from .theme import DARK_STYLESHEET
+from .theme import (
+    BG_PANEL,
+    BORDER_HAIRLINE,
+    DARK_STYLESHEET,
+    STATUS_OK,
+    STATUS_WARN,
+    TEXT_PRIMARY,
+    TEXT_SECONDARY,
+)
 from .workers import ExportWorker, FlatbedScanWorker
 
 
 class EpsonMainWindow(QMainWindow):
-    """Standalone Scan Studio for Epson main window."""
+    """Standalone Scan Studio for Epson main window (Neutral Grey Flat Studio)."""
 
     def __init__(
         self,
@@ -48,7 +62,7 @@ class EpsonMainWindow(QMainWindow):
     ):
         super().__init__(parent)
         self.setWindowTitle(f"{__app_name__} v{__version__} (V700 · V750 · V800 · V850)")
-        self.resize(1340, 840)
+        self.resize(1360, 860)
         self.setStyleSheet(DARK_STYLESHEET)
 
         self.real_scanner = EpsonScanner()
@@ -70,6 +84,9 @@ class EpsonMainWindow(QMainWindow):
         self._base_overview_u8: Optional[np.ndarray] = None
         self._locked_calibration: Optional[dict[str, Any]] = None
         self._is_busy = False
+        self._zen_mode = False
+        self._active_option_unit: Optional[str] = None
+        self._restoring_source_state = False
         self._close_pending = False
         self._force_close_ready = False
         self._startup_timer = QTimer(self, singleShot=True)
@@ -78,7 +95,7 @@ class EpsonMainWindow(QMainWindow):
         self._close_timer.timeout.connect(self._on_close_timeout)
 
         self._build_ui()
-        self._apply_preset("v700_35mm_12")
+        self._restore_global_flatbed_settings()
         self._on_source_changed()
         self._refresh_scanner_list(bind=not initial_simulation)
 
@@ -92,13 +109,18 @@ class EpsonMainWindow(QMainWindow):
 
     def _log(self, msg: str) -> None:
         self._log_box.appendPlainText(msg)
+        self._develop_panel.append_log_mirror(msg)
+
+    def _set_status_msg(self, msg: str) -> None:
+        self._lbl_prog.setText(msg)
+        self._develop_panel.set_status_mirror(msg)
 
     def _build_ui(self) -> None:
         root = QWidget()
         self.setCentralWidget(root)
         outer = QVBoxLayout(root)
-        outer.setContentsMargins(10, 8, 10, 10)
-        outer.setSpacing(8)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
 
         self._toolbar = ScannerToolbarWidget(__app_name__, parent=self)
         self._lbl_status = self._toolbar.lbl_status
@@ -109,20 +131,14 @@ class EpsonMainWindow(QMainWindow):
         self._toolbar.btn_refresh.clicked.connect(lambda: self._refresh_scanner_list(bind=True))
         self._chk_sim.toggled.connect(self._on_sim_toggled)
         self._btn_connect.clicked.connect(self._on_connect_clicked)
+        self._toolbar.btn_zen.toggled.connect(self._on_zen_toggled)
         self._toolbar.btn_about.clicked.connect(lambda: show_about_dialog(self, __app_name__, __version__))
         outer.addWidget(self._toolbar)
 
-        self._splitter = QSplitter(Qt.Horizontal)
-        self._splitter.setChildrenCollapsible(False)
-        outer.addWidget(self._splitter, stretch=1)
-
         self._tabs = QTabWidget()
+        self._tabs.tabBar().hide()
         self._tabs.setMinimumWidth(420)
-        self._splitter.addWidget(self._tabs)
-        self._splitter.addWidget(self._build_right_sidebar())
-        self._splitter.setStretchFactor(0, 1)
-        self._splitter.setStretchFactor(1, 0)
-        self._splitter.setSizes([980, 340])
+        outer.addWidget(self._tabs, stretch=1)
 
         self._develop_panel = DevelopPanel()
         self._develop_panel.paramsChanged.connect(self._on_params_changed)
@@ -133,8 +149,31 @@ class EpsonMainWindow(QMainWindow):
         self._tabs.addTab(self._build_flatbed_tab(), "1. 평판 TPU 프리뷰 && 프레임 지정")
         self._tabs.addTab(self._develop_panel, "2. 프레임 현상 && IR 먼지 확인")
         self._develop_panel.set_preview_landscape(self._canvas.is_landscape())
+        self._develop_panel.set_preview_flip_horizontal(self._canvas.is_flip_horizontal())
 
-    def _build_right_sidebar(self) -> QWidget:
+        self._toolbar.tab_switcher.valueChanged.connect(self._on_toolbar_tab_changed)
+        self._tabs.currentChanged.connect(self._on_tab_index_changed)
+
+    def _on_toolbar_tab_changed(self, value: str) -> None:
+        idx = int(value) if value in ("0", "1") else 0
+        if self._tabs.currentIndex() != idx:
+            self._tabs.setCurrentIndex(idx)
+
+    def _on_tab_index_changed(self, idx: int) -> None:
+        self._toolbar.tab_switcher.set_value(str(idx), emit=False)
+        if idx != 1:
+            self._develop_panel.set_hold_before(False)
+
+    def _on_zen_toggled(self, checked: bool) -> None:
+        self._zen_mode = bool(checked)
+        self._controls.setVisible(not self._zen_mode)
+        self._tab1_right_rail.setVisible(not self._zen_mode)
+        self._develop_panel.set_zen_mode(self._zen_mode)
+
+    def _toggle_zen_mode(self) -> None:
+        self._toolbar.btn_zen.setChecked(not self._toolbar.btn_zen.isChecked())
+
+    def _build_scan_controls(self) -> ScanControlsPanel:
         self._controls = ScanControlsPanel(self._output_dir, settings=self._settings, parent=self)
         c = self._controls
         self._combo_source, self._combo_film, self._combo_dpi = c.combo_source, c.combo_film, c.combo_dpi
@@ -153,21 +192,51 @@ class EpsonMainWindow(QMainWindow):
     def _build_flatbed_tab(self) -> QWidget:
         tab = QWidget()
         lay = QVBoxLayout(tab)
-        lay.setContentsMargins(8, 8, 8, 8)
-        lay.setSpacing(6)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(0)
 
-        self._action_bar = FlatbedActionBarWidget(self._apply_preset, parent=tab)
+        self._splitter = QSplitter(Qt.Horizontal)
+        self._splitter.setChildrenCollapsible(False)
+        lay.addWidget(self._splitter, stretch=1)
+
+        # Left full-height rail: Scan / Export / Progress / Word-Wrap Log
+        self._splitter.addWidget(self._build_scan_controls())
+
+        # Center full-height flatbed TPU preview stage
+        center = QWidget()
+        center.setMinimumWidth(420)
+        center_lay = QVBoxLayout(center)
+        center_lay.setContentsMargins(0, 0, 0, 0)
+        center_lay.setSpacing(0)
+
+        action_wrap = QFrame()
+        action_wrap.setObjectName("flatbedActionWrap")
+        action_wrap.setStyleSheet(
+            f"QFrame#flatbedActionWrap {{ background-color: {BG_PANEL}; border-bottom: 1px solid {BORDER_HAIRLINE}; }}"
+        )
+        action_lay = QVBoxLayout(action_wrap)
+        action_lay.setContentsMargins(8, 6, 8, 6)
+        action_lay.setSpacing(0)
+
+        self._action_bar = FlatbedActionBarWidget(self._apply_preset, parent=action_wrap)
         a = self._action_bar
-        self._btn_overview, self._btn_focus_cal, self._btn_landscape, self._chk_overview_dev = a.btn_overview, a.btn_focus_cal, a.btn_landscape, a.chk_overview_dev
+        self._btn_overview, self._btn_focus_cal, self._btn_landscape, self._chk_overview_dev = (
+            a.btn_overview, a.btn_focus_cal, a.btn_landscape, a.chk_overview_dev,
+        )
+        self._btn_flip_h = a.btn_flip_h
+        self._chk_auto_fit_after_overview = a.chk_auto_fit_after_overview
         self._btn_overview.clicked.connect(lambda: self._start_worker("overview"))
         self._btn_focus_cal.clicked.connect(self._open_focus_calibration)
         a.btn_auto_fit.clicked.connect(self._on_auto_fit_clicked)
         self._btn_landscape.toggled.connect(self._on_landscape_toggled)
+        self._btn_flip_h.toggled.connect(self._on_flip_h_toggled)
+        self._chk_auto_fit_after_overview.toggled.connect(self._on_auto_fit_after_overview_toggled)
         self._chk_overview_dev.toggled.connect(lambda _: self._rebuild_base_overview())
         a.btn_zoom_out.clicked.connect(lambda: self._canvas.set_zoom(self._canvas.zoom_level() / 1.2))
         a.btn_zoom_reset.clicked.connect(lambda: self._canvas.set_zoom(1.0))
         a.btn_zoom_in.clicked.connect(lambda: self._canvas.set_zoom(self._canvas.zoom_level() * 1.2))
-        lay.addWidget(self._action_bar)
+        action_lay.addWidget(self._action_bar)
+        center_lay.addWidget(action_wrap)
 
         self._canvas = FlatbedCanvasWidget()
         self._canvas.framesChanged.connect(self._on_canvas_frames_changed)
@@ -179,24 +248,44 @@ class EpsonMainWindow(QMainWindow):
 
         scroll = QScrollArea(widgetResizable=True, frameShape=QFrame.NoFrame)
         scroll.setWidget(self._canvas)
-        lay.addWidget(scroll, stretch=3)
+        center_lay.addWidget(scroll, stretch=1)
+        self._splitter.addWidget(center)
 
-        self._grade_bar = FlatbedGradeBarWidget(parent=tab)
+        # Right full-height rail: Gray+Underline Noritsu Pad + Tall Frame List
+        self._tab1_right_rail = QFrame()
+        self._tab1_right_rail.setObjectName("tab1RightRail")
+        self._tab1_right_rail.setMinimumWidth(248)
+        self._tab1_right_rail.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Expanding)
+        self._tab1_right_rail.setStyleSheet(
+            f"QFrame#tab1RightRail {{ background-color: {BG_PANEL}; }}"
+        )
+        right_lay = QVBoxLayout(self._tab1_right_rail)
+        right_lay.setContentsMargins(6, 6, 6, 6)
+        right_lay.setSpacing(6)
+
+        self._grade_bar = FlatbedGradeBarWidget(parent=self._tab1_right_rail)
         self._grade_bar.adjusted.connect(lambda ax, dl: (f := self._selected_frame_index()) is not None and self._develop_panel.adjust_cmyd(f, ax, dl))
         self._grade_bar.resetRequested.connect(lambda: (f := self._selected_frame_index()) is not None and self._develop_panel.reset_cmyd(f))
         self._grade_bar.rotateDeltaRequested.connect(self._on_grade_bar_rotate_delta)
         self._grade_bar.lockToggled.connect(self._on_color_lock_toggled)
-        lay.addWidget(self._grade_bar)
+        right_lay.addWidget(self._grade_bar)
 
-        self._frame_panel = FrameListPanelWidget(parent=tab)
+        self._frame_panel = FrameListPanelWidget(parent=self._tab1_right_rail)
         self._frame_list = self._frame_panel.frame_list
         self._btn_add_frame = self._frame_panel.btn_add_frame
         self._btn_remove_frame = self._frame_panel.btn_remove_frame
         self._frame_panel.addRequested.connect(self._add_frame)
         self._frame_panel.removeRequested.connect(self._delete_selected_frame)
+        self._frame_panel.checkUnscannedRequested.connect(self._check_unscanned_frames)
         self._frame_panel.selectionIndicesChanged.connect(self._on_list_selection_changed)
         self._frame_panel.itemCheckToggled.connect(self._on_list_item_check_toggled)
-        lay.addWidget(self._frame_panel, stretch=1)
+        right_lay.addWidget(self._frame_panel, stretch=1)
+        self._splitter.addWidget(self._tab1_right_rail)
+
+        self._splitter.setStretchFactor(0, 0)
+        self._splitter.setStretchFactor(1, 1)
+        self._splitter.setStretchFactor(2, 0)
+        self._splitter.setSizes([256, 820, 276])
         return tab
 
     def _selected_frame_index(self) -> Optional[int]:
@@ -221,7 +310,7 @@ class EpsonMainWindow(QMainWindow):
         if self._close_pending or (self._worker and self._worker.isRunning()):
             return
         if action == "scan_frames":
-            self._controls.export_group.begin_batch()
+            self._controls.export_group.begin_batch(frame_indices=[f.index for f in (frames or [])])
         self._set_busy(True)
         self._progress.setValue(0)
         cfg = {
@@ -259,12 +348,43 @@ class EpsonMainWindow(QMainWindow):
     def _on_sim_toggled(self, checked: bool) -> None:
         self._simulation_mode = bool(checked)
         self._lbl_status.setText("● 시뮬레이션" if checked else "● 미연결")
-        self._lbl_status.setStyleSheet(f"color: {'#22c55e' if checked else '#94a3b8'}; border: none; font-weight: bold;")
+        self._lbl_status.setStyleSheet(
+            f"color: {STATUS_OK if checked else TEXT_SECONDARY}; border: none; font-weight: bold; font-size: 11px;"
+        )
         self._log("[모드] Epson V700 시뮬레이터 활성화" if checked else "[모드] 실기기 USB 모드")
         self._on_source_changed()
 
+    def _restore_global_flatbed_settings(self) -> None:
+        landscape = read_settings_bool(self._settings, "flatbed/landscape", True)
+        with QSignalBlocker(self._btn_landscape):
+            self._btn_landscape.setChecked(landscape)
+        self._btn_landscape.setText("가로 보기" if landscape else "세로 보기")
+        self._canvas.set_landscape(landscape)
+        self._develop_panel.set_preview_landscape(landscape)
+
+        auto_fit_after = read_settings_bool(self._settings, "flatbed/auto_fit_after_overview", False)
+        with QSignalBlocker(self._chk_auto_fit_after_overview):
+            self._chk_auto_fit_after_overview.setChecked(auto_fit_after)
+
+        saved_opt = str(self._settings.value("flatbed/option_unit", "tpu") or "tpu").strip().lower()
+        opt_idx = self._combo_source.findData(saved_opt)
+        if opt_idx >= 0:
+            with QSignalBlocker(self._combo_source):
+                self._combo_source.setCurrentIndex(opt_idx)
+
+    def _save_source_state(self, option_unit: Optional[str] = None) -> None:
+        if self._restoring_source_state:
+            return
+        opt = str(option_unit or self._active_option_unit or self._combo_source.currentData() or "tpu").strip().lower()
+        self._settings.setValue(f"flatbed/frames/{opt}", serialize_frame_boxes(self._canvas.frames))
+        self._settings.setValue(f"flatbed/flip_h/{opt}", bool(self._canvas.is_flip_horizontal()))
+
     def _on_source_changed(self) -> None:
-        opt = str(self._combo_source.currentData() or "tpu")
+        prev_opt = self._active_option_unit
+        opt = str(self._combo_source.currentData() or "tpu").strip().lower()
+        if prev_opt is not None and prev_opt != opt:
+            self._save_source_state(prev_opt)
+
         optics = resolve_option_unit_optics(opt)
         w_mm, h_mm = self._active_scanner().area_bounds_mm(opt)
         if self._last_overview is not None and getattr(self._last_overview, "option_unit", "tpu") != opt:
@@ -277,12 +397,31 @@ class EpsonMainWindow(QMainWindow):
         self._canvas.set_bed_area(optics.active_lens, w_mm, h_mm, sub_rect_mm=(149.86, 246.38) if opt != "tpu" else None)
         self._canvas.set_optics_badge(
             f"{optics.active_lens} · 초점 {optics.focus_plane_mm:.1f}mm",
-            accent="#38bdf8" if opt == "tpu" else "#f59e0b",
+            accent=TEXT_PRIMARY if opt == "tpu" else STATUS_WARN,
         )
         self._controls.apply_source_optics(optics)
         self._action_bar.apply_source_optics(optics)
         if optics.supports_ir and str(self._combo_film.currentData() or "") == "bw_negative":
             self._chk_ir.setChecked(False)
+
+        if prev_opt != opt:
+            self._restoring_source_state = True
+            try:
+                flip_h = read_settings_bool(self._settings, f"flatbed/flip_h/{opt}", False)
+                with QSignalBlocker(self._btn_flip_h):
+                    self._btn_flip_h.setChecked(flip_h)
+                self._canvas.set_flip_horizontal(flip_h)
+                self._develop_panel.set_preview_flip_horizontal(flip_h)
+
+                saved = deserialize_frame_boxes(self._settings.value(f"flatbed/frames/{opt}", ""), w_mm, h_mm)
+                if saved:
+                    self._canvas.set_frames(saved, select_idx=0)
+                elif not self._canvas.frames or not boxes_fit_in_bed(self._canvas.frames, w_mm, h_mm):
+                    self._apply_preset("v700_35mm_12")
+            finally:
+                self._restoring_source_state = False
+            self._active_option_unit = opt
+            self._settings.setValue("flatbed/option_unit", opt)
 
     def _on_connect_clicked(self) -> None:
         if not self._simulation_mode:
@@ -309,11 +448,11 @@ class EpsonMainWindow(QMainWindow):
 
     def _on_progress(self, pct: int, msg: str) -> None:
         self._progress.setValue(pct)
-        self._lbl_prog.setText(msg)
+        self._set_status_msg(msg)
 
     def _on_diagnostics_ready(self, diag: EpsonDiagnostic) -> None:
         self._lbl_status.setText(f"● {diag.status_text}")
-        self._lbl_status.setStyleSheet("color: #22c55e; border: none; font-weight: bold;")
+        self._lbl_status.setStyleSheet(f"color: {STATUS_OK}; border: none; font-weight: bold; font-size: 11px;")
         self._log(
             f"[진단] {diag.model_name} ({diag.device_path}) | 광학 {diag.optical_dpi} DPI | "
             f"{diag.active_lens} (초점 {diag.focus_plane_mm:.1f}mm) | {diag.status_text}"
@@ -338,6 +477,18 @@ class EpsonMainWindow(QMainWindow):
         self._canvas.set_landscape(checked)
         self._btn_landscape.setText("가로 보기" if checked else "세로 보기")
         self._develop_panel.set_preview_landscape(checked)
+        self._settings.setValue("flatbed/landscape", bool(checked))
+
+    def _on_flip_h_toggled(self, checked: bool) -> None:
+        val = bool(checked)
+        self._canvas.set_flip_horizontal(val)
+        self._develop_panel.set_preview_flip_horizontal(val)
+        if not self._restoring_source_state:
+            opt = str(self._active_option_unit or self._combo_source.currentData() or "tpu").strip().lower()
+            self._settings.setValue(f"flatbed/flip_h/{opt}", val)
+
+    def _on_auto_fit_after_overview_toggled(self, checked: bool) -> None:
+        self._settings.setValue("flatbed/auto_fit_after_overview", bool(checked))
 
     def _rebuild_base_overview(self) -> None:
         ft = str(self._combo_film.currentData() or "color_negative")
@@ -360,6 +511,9 @@ class EpsonMainWindow(QMainWindow):
 
     def _on_overview_ready(self, res: ScanResult) -> None:
         self._last_overview = res
+        self._rebuild_base_overview()
+        if self._chk_auto_fit_after_overview.isChecked() and self._canvas.frames:
+            self._auto_fit_frames(selected_only=False, allow_while_busy=True, force_all=True)
         if self._locked_calibration is not None:
             ft = str(self._combo_film.currentData() or "color_negative")
             cal, count = extract_holder_calibration(self._last_overview, self._scanned_frames, self._canvas.frames, ft)
@@ -372,7 +526,7 @@ class EpsonMainWindow(QMainWindow):
                 self._develop_panel.set_locked_calibration(None)
                 self._log("[컬러 잠금] 새 프리뷰에서 유효 필름을 찾지 못해 잠금을 해제했습니다.")
             self._sync_grade_bar()
-        self._rebuild_base_overview()
+            self._apply_overview_grading()
 
     def _enqueue_frame_export(self, frame_idx: int) -> None:
         res = self._scanned_frames.get(frame_idx)
@@ -415,7 +569,7 @@ class EpsonMainWindow(QMainWindow):
             self._finish_close_when_idle()
             return
         self._set_busy(False)
-        self._lbl_prog.setText(msg)
+        self._set_status_msg(msg)
         self._log(msg)
 
     def _apply_preset(self, key: str) -> None:
@@ -426,22 +580,28 @@ class EpsonMainWindow(QMainWindow):
         shift_held = bool(QApplication.keyboardModifiers() & Qt.ShiftModifier)
         self._auto_fit_frames(selected_only=shift_held)
 
-    def _auto_fit_frames(self, selected_only: bool = False) -> list[Any]:
-        if self._is_busy:
+    def _auto_fit_frames(
+        self,
+        selected_only: bool = False,
+        *,
+        allow_while_busy: bool = False,
+        force_all: bool = False,
+    ) -> list[Any]:
+        if self._is_busy and not allow_while_busy:
             return []
         if self._last_overview is None or self._last_overview.rgb is None or self._last_overview.rgb.size == 0:
             msg = "[자동 맞춤] 먼저 평판 전체 프리뷰 스캔을 실행하세요."
-            self._lbl_prog.setText(msg)
+            self._set_status_msg(msg)
             self._log(msg)
             return []
         if not self._canvas.frames:
             msg = "[자동 맞춤] 보정할 프레임이 없습니다."
-            self._lbl_prog.setText(msg)
+            self._set_status_msg(msg)
             self._log(msg)
             return []
 
         sel = self._canvas.get_selected_indices()
-        if (selected_only or len(sel) > 1) and sel:
+        if not force_all and (selected_only or len(sel) > 1) and sel:
             target_indices: Optional[list[int]] = sel
             n_target = len(sel)
         else:
@@ -469,7 +629,7 @@ class EpsonMainWindow(QMainWindow):
             self._apply_overview_grading()
 
         summary = f"[자동 맞춤] {n_target}개 대상 중 {n_changed}개 프레임 경계 보정 (안쪽 여백 {inset_mm:.1f}mm)"
-        self._lbl_prog.setText(summary)
+        self._set_status_msg(summary)
         self._log(summary)
         return results
 
@@ -506,6 +666,22 @@ class EpsonMainWindow(QMainWindow):
         self._refresh_frame_list()
         self._sync_grade_bar()
         self._apply_overview_grading()
+        self._save_source_state()
+
+    def _check_unscanned_frames(self) -> None:
+        if self._is_busy or not self._canvas.frames:
+            return
+        unscanned = 0
+        for box in self._canvas.frames:
+            box.enabled = box.index not in self._scanned_frames
+            if box.enabled:
+                unscanned += 1
+        self._canvas.update()
+        self._refresh_frame_list()
+        self._save_source_state()
+        msg = f"[미스캔 선택] {len(self._canvas.frames)}개 중 미스캔 {unscanned}개 프레임 체크됨"
+        self._set_status_msg(msg)
+        self._log(msg)
 
     def _on_params_changed(self, _fidx: int) -> None:
         self._sync_grade_bar()
@@ -529,7 +705,7 @@ class EpsonMainWindow(QMainWindow):
         if not checked:
             self._locked_calibration = None
             self._develop_panel.set_locked_calibration(None)
-            self._lbl_prog.setText("홀더 컬러·노출 잠금 OFF (개별 컷 자동 보정)")
+            self._set_status_msg("홀더 컬러·노출 잠금 OFF (개별 컷 자동 보정)")
             self._log("[컬러 잠금] 해제됨")
         else:
             ft = str(self._combo_film.currentData() or "color_negative")
@@ -537,21 +713,35 @@ class EpsonMainWindow(QMainWindow):
             if cal is None:
                 self._locked_calibration = None
                 self._develop_panel.set_color_lock_checked(False)
-                self._lbl_prog.setText("컬러 잠금 안내: 먼저 평판 프리뷰 또는 프레임 스캔을 실행하세요.")
+                self._set_status_msg("컬러 잠금 안내: 먼저 평판 프리뷰 또는 프레임 스캔을 실행하세요.")
                 self._log("[컬러 잠금] 먼저 평판 프리뷰 또는 프레임 스캔을 수행하세요.")
             else:
                 self._locked_calibration = cal
                 self._develop_panel.set_locked_calibration(cal)
-                self._lbl_prog.setText(f"홀더 컬러·노출 잠금 ON ({count}컷 기준)")
+                self._set_status_msg(f"홀더 컬러·노출 잠금 ON ({count}컷 기준)")
                 self._log(f"[컬러 잠금] {count}개 프레임 기준 컬러·노출 잠금 적용")
         self._sync_grade_bar()
         self._apply_overview_grading()
 
     def keyPressEvent(self, event) -> None:
         focus = QApplication.focusWidget()
+        is_text_focus = isinstance(focus, _TEXT_INPUT_TYPES)
+        if not is_text_focus and event.key() == Qt.Key_Tab and event.modifiers() == Qt.NoModifier:
+            self._toggle_zen_mode()
+            event.accept()
+            return
+        if self._tabs.currentIndex() == 1 and not is_text_focus:
+            if event.key() == Qt.Key_Space and not event.isAutoRepeat():
+                self._develop_panel.set_hold_before(True)
+                event.accept()
+                return
+            if event.key() == Qt.Key_J and event.modifiers() == Qt.NoModifier:
+                self._develop_panel.toggle_clipping()
+                event.accept()
+                return
         if (
             self._tabs.currentIndex() == 0
-            and not isinstance(focus, _TEXT_INPUT_TYPES)
+            and not is_text_focus
             and (
                 event.key() == Qt.Key_Delete
                 or (event.key() == Qt.Key_Backspace and focus in (self._canvas, self._frame_list))
@@ -571,6 +761,13 @@ class EpsonMainWindow(QMainWindow):
                 return
         super().keyPressEvent(event)
 
+    def keyReleaseEvent(self, event) -> None:
+        if self._tabs.currentIndex() == 1 and event.key() == Qt.Key_Space and not event.isAutoRepeat():
+            self._develop_panel.set_hold_before(False)
+            event.accept()
+            return
+        super().keyReleaseEvent(event)
+
     def _refresh_frame_list(self) -> None:
         self._frame_panel.refresh(
             self._canvas.frames,
@@ -584,13 +781,16 @@ class EpsonMainWindow(QMainWindow):
         if 0 <= row < len(self._canvas.frames):
             self._canvas.frames[row].enabled = bool(checked)
             self._canvas.update()
+            self._save_source_state()
 
     def _open_frame_in_develop(self, idx: int) -> None:
         if 0 <= idx < len(self._canvas.frames):
             fidx = self._canvas.frames[idx].index
             if fidx in self._scanned_frames:
                 self._develop_panel._refresh_combo(select_idx=fidx)
-                self._tabs.setCurrentIndex(1)
+                with QSignalBlocker(self._tabs):
+                    self._tabs.setCurrentIndex(1)
+                self._toolbar.tab_switcher.set_value("1", emit=False)
 
     def _open_focus_calibration(self) -> None:
         open_focus_calibration_dialog(
@@ -621,7 +821,7 @@ class EpsonMainWindow(QMainWindow):
             if not self._worker.wait(250):
                 self._close_pending = True
                 self._set_busy(True)
-                self._lbl_prog.setText("안전 종료 중: 진행 중인 USB 작업을 중단하고 있습니다...")
+                self._set_status_msg("안전 종료 중: 진행 중인 USB 작업을 중단하고 있습니다...")
                 try:
                     self._worker.finished.connect(self._finish_close_when_idle, Qt.UniqueConnection)
                 except TypeError:
@@ -630,6 +830,14 @@ class EpsonMainWindow(QMainWindow):
                 event.ignore()
                 return
         self._close_timer.stop()
+        self._save_source_state()
+        opt = str(self._active_option_unit or self._combo_source.currentData() or "tpu").strip().lower()
+        self._settings.setValue("flatbed/option_unit", opt)
+        self._settings.setValue("flatbed/landscape", bool(self._btn_landscape.isChecked()))
+        self._settings.setValue(
+            "flatbed/auto_fit_after_overview",
+            bool(self._chk_auto_fit_after_overview.isChecked()),
+        )
         self._controls.export_group.save_settings()
         teardown_window_workers(self._worker, self._develop_panel, self._export_worker, self.real_scanner, self._usb_lock)
         super().closeEvent(event)

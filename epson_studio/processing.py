@@ -24,12 +24,14 @@ _DEFAULT_REG_D_COL = -0.4071
 _DEFAULT_CROSSTALK_COEFFS = (0.04722, -0.00881, 0.00630)
 _DEFAULT_CROSSTALK_R_ONLY = 0.04235
 
-# Step 2 v3 oriented ridge detection constants
+# Step 2 v3/v4 oriented ridge detection constants
 V3_RIDGE_ANGLES: tuple[int, ...] = (-10, -5, 0, 5, 10)
+V4_RIDGE_ANGLES_FINE: tuple[int, ...] = (-40, -30, -20, -10, -5, 0, 5, 10, 20, 30, 40)
+V4_RIDGE_ANGLES_WIDE: tuple[int, ...] = (-30, -15, 0, 15, 30)
 V3_CLIP_LO: float = -0.015
-V3_CLIP_HI: float = 0.055
-V3_CLIP_SPAN: float = 0.070
-V3_ZERO_U8: int = int(round((0.0 - V3_CLIP_LO) * 255.0 / V3_CLIP_SPAN))  # 55
+V3_CLIP_HI: float = 0.085
+V3_CLIP_SPAN: float = 0.100
+V3_ZERO_U8: int = int(round((0.0 - V3_CLIP_LO) * 255.0 / V3_CLIP_SPAN))  # 38
 _REF_IR_NOISE_BASE_ABS: float = 0.0048
 
 
@@ -604,23 +606,41 @@ def _compute_stats_roi_bounds(
             return np.median(dm, axis=0), np.std(dm, axis=0)
     else:
         assert src_rgb is not None
-        rgb_3 = np.repeat(src_rgb[..., None], 3, axis=2) if src_rgb.ndim == 2 else src_rgb[..., :3]
-        max_dn = 65535.0 if rgb_3.dtype == np.uint16 else 255.0
-        s_step = max(2, c_step * 2)
-        sample = rgb_3[base_y0:base_y1:s_step, base_x0:base_x1:s_step].astype(np.float32)
-        if sample.size == 0:
-            return base_y0, base_y1, base_x0, base_x1
-        ref_rgb = np.maximum(np.percentile(sample.reshape(-1, 3), 99.6, axis=0), 0.03 * max_dn).astype(np.float32)
+        if src_rgb.ndim == 2:
+            max_dn = 65535.0 if src_rgb.dtype == np.uint16 else 255.0
+            s_step = max(2, c_step * 2)
+            sample = src_rgb[base_y0:base_y1:s_step, base_x0:base_x1:s_step].astype(np.float32)
+            if sample.size == 0:
+                return base_y0, base_y1, base_x0, base_x1
+            ref_val = np.float32(max(float(np.percentile(sample, 99.6)), 0.03 * max_dn))
 
-        def _row_d_stats(r0: int, r1: int) -> tuple[np.ndarray, np.ndarray]:
-            blk = rgb_3[r0:r1, cx0:cx1:c_step].astype(np.float32)
-            dm = -np.log10(np.clip(blk / ref_rgb[None, None, :], 1e-4, 1.0)).mean(axis=2)
-            return np.median(dm, axis=1), np.std(dm, axis=1)
+            def _row_d_stats(r0: int, r1: int) -> tuple[np.ndarray, np.ndarray]:
+                blk = src_rgb[r0:r1, cx0:cx1:c_step].astype(np.float32)
+                dm = -np.log10(np.clip(blk / ref_val, 1e-4, 1.0))
+                return np.median(dm, axis=1), np.std(dm, axis=1)
 
-        def _col_d_stats(c0: int, c1: int) -> tuple[np.ndarray, np.ndarray]:
-            blk = rgb_3[cy0:cy1:c_step, c0:c1].astype(np.float32)
-            dm = -np.log10(np.clip(blk / ref_rgb[None, None, :], 1e-4, 1.0)).mean(axis=2)
-            return np.median(dm, axis=0), np.std(dm, axis=0)
+            def _col_d_stats(c0: int, c1: int) -> tuple[np.ndarray, np.ndarray]:
+                blk = src_rgb[cy0:cy1:c_step, c0:c1].astype(np.float32)
+                dm = -np.log10(np.clip(blk / ref_val, 1e-4, 1.0))
+                return np.median(dm, axis=0), np.std(dm, axis=0)
+        else:
+            rgb_3 = src_rgb[..., :3]
+            max_dn = 65535.0 if rgb_3.dtype == np.uint16 else 255.0
+            s_step = max(2, c_step * 2)
+            sample = rgb_3[base_y0:base_y1:s_step, base_x0:base_x1:s_step].astype(np.float32)
+            if sample.size == 0:
+                return base_y0, base_y1, base_x0, base_x1
+            ref_rgb = np.maximum(np.percentile(sample.reshape(-1, 3), 99.6, axis=0), 0.03 * max_dn).astype(np.float32)
+
+            def _row_d_stats(r0: int, r1: int) -> tuple[np.ndarray, np.ndarray]:
+                blk = rgb_3[r0:r1, cx0:cx1:c_step].astype(np.float32)
+                dm = -np.log10(np.clip(blk / ref_rgb[None, None, :], 1e-4, 1.0)).mean(axis=2)
+                return np.median(dm, axis=1), np.std(dm, axis=1)
+
+            def _col_d_stats(c0: int, c1: int) -> tuple[np.ndarray, np.ndarray]:
+                blk = rgb_3[cy0:cy1:c_step, c0:c1].astype(np.float32)
+                dm = -np.log10(np.clip(blk / ref_rgb[None, None, :], 1e-4, 1.0)).mean(axis=2)
+                return np.median(dm, axis=0), np.std(dm, axis=0)
 
     def _contiguous_lead(is_gap: np.ndarray) -> int:
         cnt = 0
@@ -824,14 +844,22 @@ def _compute_oriented_ridge_map(
     damp: np.ndarray,
     dpi: int,
 ) -> tuple[np.ndarray, dict[str, Any]]:
-    """Compute (H, W//2) uint8-quantized 5-angle split-half + flank-subtracted ridge_norm."""
+    """Compute isotropic 2x2 downsampled omnidirectional (0~180 deg) 2-scale (fine + wide) v4 ridge_norm."""
     H, W = res_D.shape[:2]
     scale = float(dpi) / 4000.0
-    x_ds = 2 if W >= 1000 else 1
-    W2 = max(16, W // x_ds)
-    Lh = max(3, int(round((13.0 * scale) / x_ds)) | 1)
-    shift = max(1, Lh // 2)
-    flank_dy = max(3, int(round(4.0 * scale)))
+    ds = 2 if min(H, W) >= 1000 else 1
+    W2 = max(min(16, W), W // ds)
+    H2 = max(min(16, H), H // ds)
+
+    # Scale A: fine / normal scratches (width 1..4px @ 4000 DPI)
+    lh_fine = max(3, int(round((13.0 * scale) / float(ds))) | 1)
+    shift_fine = max(1, lh_fine // 2)
+    flank_dy_fine = max(2, int(round((4.0 * scale) / float(ds))))
+
+    # Scale B: wide / deep scratches (width 5..14px @ 4000 DPI)
+    lh_wide = max(5, int(round((17.0 * scale) / float(ds))) | 1)
+    shift_wide = max(2, lh_wide // 2)
+    flank_dy_wide = max(5, int(round((10.0 * scale) / float(ds))))
 
     masked = np.where(valid_film_mask, res_D, np.float32(0.0))
     np.clip(masked, np.float32(V3_CLIP_LO), np.float32(V3_CLIP_HI), out=masked)
@@ -841,15 +869,24 @@ def _compute_oriented_ridge_map(
     u8_full = masked.astype(np.uint8)
     del masked
 
-    if x_ds > 1 or u8_full.shape[1] != W2:
-        u8_half = cv2.resize(u8_full, (W2, H), interpolation=cv2.INTER_AREA)
+    if ds > 1 or u8_full.shape != (H2, W2):
+        u8_ds2 = cv2.resize(u8_full, (W2, H2), interpolation=cv2.INTER_AREA)
     else:
-        u8_half = u8_full
+        u8_ds2 = u8_full
+    u8_t = np.ascontiguousarray(u8_ds2.T)
 
-    rmap_u8 = np.zeros((H, W2), dtype=np.uint8)
+    rmap_u8 = np.zeros((H2, W2), dtype=np.uint8)
+    rmap_t = np.zeros((W2, H2), dtype=np.uint8)
     zero_i16 = int(V3_ZERO_U8)
 
-    def _process_shear_block(block_u8: np.ndarray, ang: int, s: float) -> np.ndarray:
+    def _process_shear_block(
+        block_u8: np.ndarray,
+        ang: int,
+        s: float,
+        lh_val: int,
+        shift_val: int,
+        flank_dy_val: int,
+    ) -> np.ndarray:
         bh_t, bw_t = block_u8.shape[:2]
         if ang != 0:
             pad_y = int(math.ceil(abs(s) * (bw_t * 0.5))) + 2
@@ -868,15 +905,15 @@ def _compute_oriented_ridge_map(
             warped = block_u8
 
         wh = warped.shape[0]
-        bf = cv2.boxFilter(warped, -1, (Lh, 1), borderType=cv2.BORDER_REPLICATE)
+        bf = cv2.boxFilter(warped, -1, (lh_val, 1), borderType=cv2.BORDER_REPLICATE)
 
         l_buf = np.empty_like(bf)
         r_buf = np.empty_like(bf)
-        if shift < bw_t:
-            l_buf[:, shift:] = bf[:, :-shift]
-            l_buf[:, :shift] = V3_ZERO_U8
-            r_buf[:, :-shift] = bf[:, shift:]
-            r_buf[:, -shift:] = V3_ZERO_U8
+        if shift_val < bw_t:
+            l_buf[:, shift_val:] = bf[:, :-shift_val]
+            l_buf[:, :shift_val] = V3_ZERO_U8
+            r_buf[:, :-shift_val] = bf[:, shift_val:]
+            r_buf[:, -shift_val:] = V3_ZERO_U8
         else:
             l_buf.fill(V3_ZERO_U8)
             r_buf.fill(V3_ZERO_U8)
@@ -884,17 +921,17 @@ def _compute_oriented_ridge_map(
 
         a_buf = np.empty_like(bf)
         b_buf = np.empty_like(bf)
-        if flank_dy < wh:
-            a_buf[flank_dy:, :] = bf[:-flank_dy, :]
-            a_buf[:flank_dy, :] = V3_ZERO_U8
-            b_buf[:-flank_dy, :] = bf[flank_dy:, :]
-            b_buf[-flank_dy:, :] = V3_ZERO_U8
+        if flank_dy_val < wh:
+            a_buf[flank_dy_val:, :] = bf[:-flank_dy_val, :]
+            a_buf[:flank_dy_val, :] = V3_ZERO_U8
+            b_buf[:-flank_dy_val, :] = bf[flank_dy_val:, :]
+            b_buf[-flank_dy_val:, :] = V3_ZERO_U8
         else:
             a_buf.fill(V3_ZERO_U8)
             b_buf.fill(V3_ZERO_U8)
         flank = cv2.min(a_buf, b_buf)
 
-        flank_pen = ((np.maximum(0, flank.astype(np.int16) - zero_i16) * 4) // 5)
+        flank_pen = (np.maximum(0, flank.astype(np.int16) - zero_i16) * 4) // 5
         corr = np.clip(split_min.astype(np.int16) - flank_pen, 0, 255).astype(np.uint8)
 
         if ang != 0:
@@ -909,27 +946,44 @@ def _compute_oriented_ridge_map(
             )
         return corr
 
-    tile_w = 1024
-    tile_ov = max(16, Lh + shift + 8)
-    for ang in V3_RIDGE_ANGLES:
-        s = float(x_ds) * math.tan(math.radians(float(ang)))
-        if ang == 0 or W2 <= tile_w:
-            corr_back = _process_shear_block(u8_half, ang, s)
-            cv2.max(rmap_u8, corr_back, dst=rmap_u8)
-            continue
-
+    def _run_pass(
+        img_u8: np.ndarray,
+        acc_u8: np.ndarray,
+        ang: int,
+        lh_val: int,
+        shift_val: int,
+        flank_dy_val: int,
+    ) -> None:
+        iw = img_u8.shape[1]
+        s = math.tan(math.radians(float(ang)))
+        tile_w = 1024
+        if ang == 0 or iw <= tile_w:
+            corr_back = _process_shear_block(img_u8, ang, s, lh_val, shift_val, flank_dy_val)
+            cv2.max(acc_u8, corr_back, dst=acc_u8)
+            return
+        tile_ov = max(16, lh_val + shift_val + 8)
         x_cur = 0
-        while x_cur < W2:
-            x_end = min(W2, x_cur + tile_w)
+        while x_cur < iw:
+            x_end = min(iw, x_cur + tile_w)
             px0 = max(0, x_cur - tile_ov)
-            px1 = min(W2, x_end + tile_ov)
-            corr_tile = _process_shear_block(u8_half[:, px0:px1], ang, s)
+            px1 = min(iw, x_end + tile_ov)
+            corr_tile = _process_shear_block(img_u8[:, px0:px1], ang, s, lh_val, shift_val, flank_dy_val)
             keep0 = x_cur - px0
             keep1 = keep0 + (x_end - x_cur)
-            cv2.max(rmap_u8[:, x_cur:x_end], corr_tile[:, keep0:keep1], dst=rmap_u8[:, x_cur:x_end])
+            cv2.max(acc_u8[:, x_cur:x_end], corr_tile[:, keep0:keep1], dst=acc_u8[:, x_cur:x_end])
             x_cur = x_end
 
-    if x_ds > 1 or rmap_u8.shape[1] != W:
+    for ang in V4_RIDGE_ANGLES_FINE:
+        _run_pass(u8_ds2, rmap_u8, ang, lh_fine, shift_fine, flank_dy_fine)
+        _run_pass(u8_t, rmap_t, ang, lh_fine, shift_fine, flank_dy_fine)
+    for ang in V4_RIDGE_ANGLES_WIDE:
+        _run_pass(u8_ds2, rmap_u8, ang, lh_wide, shift_wide, flank_dy_wide)
+        _run_pass(u8_t, rmap_t, ang, lh_wide, shift_wide, flank_dy_wide)
+
+    cv2.max(rmap_u8, np.ascontiguousarray(rmap_t.T), dst=rmap_u8)
+    del u8_t, rmap_t
+
+    if ds > 1 or rmap_u8.shape != (H, W):
         rmap_full_u8 = cv2.resize(rmap_u8, (W, H), interpolation=cv2.INTER_LINEAR)
     else:
         rmap_full_u8 = rmap_u8
@@ -941,11 +995,16 @@ def _compute_oriented_ridge_map(
     ridge_norm = rmap
 
     meta = {
-        "x_ds": x_ds,
-        "Lh": Lh,
-        "shift": shift,
-        "flank_dy": flank_dy,
-        "angles": list(V3_RIDGE_ANGLES),
+        "ir_version": "v4",
+        "x_ds": ds,
+        "ds": ds,
+        "Lh": lh_fine,
+        "shift": shift_fine,
+        "flank_dy": flank_dy_fine,
+        "Lh_wide": lh_wide,
+        "flank_dy_wide": flank_dy_wide,
+        "angles": list(V4_RIDGE_ANGLES_FINE),
+        "angles_wide": list(V4_RIDGE_ANGLES_WIDE),
         "zero_u8": V3_ZERO_U8,
     }
     return ridge_norm, meta
@@ -1063,10 +1122,13 @@ def _prepare_ir_analysis_impl(
     scale = float(dpi) / 4000.0
     if scale >= 0.4:
         kh = max(3, int(round(7.0 * scale)) | 1)
-        sig_x = max(0.8, 1.8 * scale)
+        sig_xy = max(0.8, 1.8 * scale)
         res_clipped = np.clip(res_D, np.float32(-0.015), np.float32(0.10))
-        res_h = cv2.GaussianBlur(res_clipped, (kh, 1), sigmaX=sig_x, sigmaY=0.0, borderType=cv2.BORDER_REPLICATE)
+        res_h = cv2.GaussianBlur(res_clipped, (kh, 1), sigmaX=sig_xy, sigmaY=0.0, borderType=cv2.BORDER_REPLICATE)
+        res_v = cv2.GaussianBlur(res_clipped, (1, kh), sigmaX=0.0, sigmaY=sig_xy, borderType=cv2.BORDER_REPLICATE)
         del res_clipped
+        cv2.max(res_h, res_v, dst=res_h)
+        del res_v
         cv2.max(res_D, res_h, dst=res_h)
         det_pt = res_h
     else:
@@ -1209,22 +1271,54 @@ def _threshold_hysteresis_v3(
             m_ridge = keep_r[lbl_r].astype(np.uint8)
     del lbl_r, stats_r, seed_r, grow_r
 
-    hyst_mask = ((m_pt > 0) | ((m_ridge > 0) & (res_D > -0.002))).astype(np.uint8)
-
-    core_r = max(1, int(round(1.5 * scale))) if v700_ir_mode else int(round(1.0 * scale))
-    if core_r >= 1:
-        k_core = 2 * core_r + 1
-        el_core = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_core, k_core))
-        core_u8 = (cv2.dilate(hyst_mask, el_core) > 0) & valid_film_mask
-        core_mask = core_u8.astype(np.uint8) * 255
+    # Separate adaptive dilation: tight for point dust (m_pt), wider + 3x3 gap-closed for scratches (m_ridge).
+    ridge_gated = ((m_ridge > 0) & (res_D > -0.002)).astype(np.uint8)
+    any_ridge = bool(np.any(ridge_gated))
+    if any_ridge:
+        el_close3 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+        ridge_closed = cv2.morphologyEx(ridge_gated, cv2.MORPH_CLOSE, el_close3)
     else:
-        k_core = 1
-        core_mask = (hyst_mask > 0).astype(np.uint8) * 255
+        ridge_closed = ridge_gated
+
+    core_r_pt = max(1, int(round(1.5 * scale))) if v700_ir_mode else int(round(1.0 * scale))
+    if core_r_pt >= 1:
+        k_core_pt = 2 * core_r_pt + 1
+        el_pt = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_core_pt, k_core_pt))
+        core_pt_bool = (cv2.dilate(m_pt, el_pt) > 0) & valid_film_mask
+    else:
+        k_core_pt = 1
+        core_pt_bool = (m_pt > 0) & valid_film_mask
+
+    core_r_ridge = max(1, int(round((2.4 if v700_ir_mode else 2.0) * scale)))
+    k_core_ridge = 2 * core_r_ridge + 1
+    if any_ridge:
+        el_ridge_core = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_core_ridge, k_core_ridge))
+        core_ridge_bool = (cv2.dilate(ridge_closed, el_ridge_core) > 0) & valid_film_mask
+    else:
+        core_ridge_bool = np.zeros((H, W), dtype=bool)
+
+    core_bool = core_pt_bool | core_ridge_bool
+
+    # Include scratch refraction halos (negative IR residual alongside scratch rims) into final masks
+    # so Stage 5 blends out "railroad-track" embossing artifacts instead of discarding them.
+    weak_halo_bool = np.zeros((H, W), dtype=bool)
+    if any_ridge:
+        halo_r = max(2, int(round(3.0 * scale)))
+        el_halo = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * halo_r + 1, 2 * halo_r + 1))
+        halo_zone = (cv2.dilate(core_ridge_bool.astype(np.uint8), el_halo) > 0) & valid_film_mask
+        halo_core_thr = -0.012 if v700_ir_mode else -0.020
+        halo_weak_thr = -0.006 if v700_ir_mode else -0.010
+        core_bool |= halo_zone & (res_D < halo_core_thr)
+        weak_halo_bool = halo_zone & (res_D < halo_weak_thr) & (res_D >= halo_core_thr)
+
+    core_mask = core_bool.astype(np.uint8) * 255
+    hyst_mask = ((m_pt > 0) | (ridge_gated > 0)).astype(np.uint8)
+    k_core = k_core_pt
 
     feather_r = max(1, int(round((1.8 if v700_ir_mode else 1.0) * scale)))
     k_feather = 2 * feather_r + 1
     el_feather = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_feather, k_feather))
-    defect_bool = (cv2.dilate((core_mask > 0).astype(np.uint8), el_feather) > 0) & valid_film_mask
+    defect_bool = ((cv2.dilate(core_bool.astype(np.uint8), el_feather) > 0) | weak_halo_bool) & valid_film_mask
     defect_mask = defect_bool.astype(np.uint8) * 255
 
     det_meta = {
@@ -1235,7 +1329,9 @@ def _threshold_hysteresis_v3(
         "ridge_min_len": int(min_len),
         "ridge_min_area": int(min_area),
         "k_core": int(k_core),
+        "k_core_ridge": int(k_core_ridge),
         "k_feather": int(k_feather),
+        "v700_ir_mode": bool(v700_ir_mode),
         "pt_hyst_px": int(np.count_nonzero(m_pt)),
         "ridge_hyst_px": int(np.count_nonzero(m_ridge)),
         "hyst_px": int(np.count_nonzero(hyst_mask)),
@@ -1366,7 +1462,10 @@ def _restore_density_f32_full_fallback(
     else:
         inpaint_mask = defect_mask
 
-    inpaint_r = float(max(2.5, 3.5 * scale))
+    dist = cv2.distanceTransform(defect_mask, cv2.DIST_L2, 3)
+    max_dist = float(np.max(dist)) if dist.size > 0 else 0.0
+    base_r = float(max(2.5, 3.5 * scale))
+    inpaint_r = float(max(base_r, min(max_dist * 1.65, 8.5 * scale)))
     D_inp = np.empty_like(D_rgb, dtype=np.float32)
     scale_f32 = np.float32(1000.0)
     inv_scale_f32 = np.float32(1e-3)
@@ -1377,7 +1476,6 @@ def _restore_density_f32_full_fallback(
     t_inpaint = time.perf_counter() - t0
 
     t1 = time.perf_counter()
-    dist = cv2.distanceTransform(defect_mask, cv2.DIST_L2, 3)
     feather_px = float(max(1.0, 2.0 * scale))
     t_norm = np.clip(dist / max(feather_px, 1e-4), 0.0, 1.0)
     smooth = t_norm * t_norm * (3.0 - 2.0 * t_norm)
@@ -1483,7 +1581,7 @@ def _restore_density_f32_cc_tight(
         }
 
     t_roi0 = time.perf_counter()
-    pad = max(16, int(round(16.0 * scale)))
+    pad = max(20, int(round(20.0 * scale)))
     rois = _build_tight_rois(
         m_bool.astype(np.uint8), split_thresh=96, sub_tile=64, slack=8, max_merge=160, pad=pad
     )
@@ -1498,7 +1596,7 @@ def _restore_density_f32_cc_tight(
 
     k_ridge = max(3, int(round(5.0 * scale)) | 1)
     el_ridge = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_ridge, k_ridge))
-    inpaint_r = float(max(2.5, 3.5 * scale))
+    base_r = float(max(2.5, 3.5 * scale))
     feather_px = float(max(1.0, 2.0 * scale))
 
     g_thr = _estimate_global_flat_grad_thr(D_rgb, m_bool)
@@ -1527,6 +1625,12 @@ def _restore_density_f32_cc_tight(
         m_roi = m_bool[py0:py1, px0:px1]
         vf_roi = valid_film_mask[py0:py1, px0:px1]
 
+        tf0 = time.perf_counter()
+        dist_roi = cv2.distanceTransform(m_roi.astype(np.uint8) * 255, cv2.DIST_L2, 3)
+        max_dist = float(np.max(dist_roi)) if dist_roi.size > 0 else 0.0
+        roi_inpaint_r = float(max(base_r, min(max_dist * 1.65, 8.5 * scale)))
+        t_feather += time.perf_counter() - tf0
+
         ti0 = time.perf_counter()
         if res_D is not None:
             near_r = cv2.dilate(m_roi.astype(np.uint8), el_ridge) > 0
@@ -1537,12 +1641,11 @@ def _restore_density_f32_cc_tight(
         d_inp_own = np.empty((y1 - y0, x1 - x0, 3), dtype=np.float32)
         for ch in range(3):
             ch_scaled = np.clip(d_roi[..., ch], np.float32(0.0), np.float32(4.0)) * np.float32(1000.0)
-            inp_ch = cv2.inpaint(ch_scaled, inp_mask_roi, inpaint_r, cv2.INPAINT_TELEA) * np.float32(1e-3)
+            inp_ch = cv2.inpaint(ch_scaled, inp_mask_roi, roi_inpaint_r, cv2.INPAINT_TELEA) * np.float32(1e-3)
             d_inp_own[..., ch] = np.clip(inp_ch[oy0:oy1, ox0:ox1], np.float32(0.0), np.float32(4.0))
         t_inpaint += time.perf_counter() - ti0
 
-        tf0 = time.perf_counter()
-        dist_roi = cv2.distanceTransform(m_roi.astype(np.uint8) * 255, cv2.DIST_L2, 3)
+        tf1 = time.perf_counter()
         dist_own = dist_roi[oy0:oy1, ox0:ox1]
         t_norm = np.clip(dist_own / max(feather_px, 1e-4), 0.0, 1.0)
         smooth = t_norm * t_norm * (3.0 - 2.0 * t_norm)
@@ -1550,7 +1653,7 @@ def _restore_density_f32_cc_tight(
             alpha_own = np.where(core_mask[y0:y1, x0:x1] > 0, 1.0, smooth).astype(np.float32)
         else:
             alpha_own = smooth.astype(np.float32)
-        t_feather += time.perf_counter() - tf0
+        t_feather += time.perf_counter() - tf1
 
         tg0 = time.perf_counter()
         hp_r = cv2.boxFilter(d_roi, -1, (3, 3), borderType=cv2.BORDER_REPLICATE)
@@ -2410,7 +2513,144 @@ def _develop_to_pos_f32(
     lock = params.locked_calibration
     use_lock = isinstance(lock, dict) and str(lock.get("film_type", "")) == film_type
 
-    if film_type in ("color_negative", "bw_negative"):
+    if (
+        film_type == "bw_negative"
+        and density_f32 is None
+        and raw_rgb is not None
+        and raw_rgb.size > 0
+        and raw_rgb.ndim == 2
+    ):
+        # Dedicated 1-channel B&W negative fast path: avoids full-frame 3x repeat & runs LUT once.
+        is_u16 = raw_rgb.dtype == np.uint16
+        max_dn = 65535.0 if is_u16 else 255.0
+        has_neg_lock = (
+            use_lock
+            and "base_rgb_norm" in lock
+            and "d_low" in lock
+            and "d_high" in lock
+            and "gamma_blend" in lock
+        )
+        roi_2d = np.clip(raw_rgb[y0:y1:stride, x0:x1:stride].astype(np.float32) / np.float32(max_dn), 1e-5, 1.0)
+        vm, stats_valid_film_ratio = _compute_film_stats_mask(
+            np.repeat(roi_2d[..., None], 3, axis=2),
+            film_type="bw_negative",
+            valid_film_mask=roi_vm,
+        )
+        roi_valid_1d = roi_2d[vm]
+
+        if has_neg_lock:
+            lock_base_s = np.float32(
+                max(float(np.mean(np.array(lock["base_rgb_norm"], dtype=np.float32))), 0.03)
+            )
+            d_lo_s = np.float32(np.mean(np.array(lock["d_low"], dtype=np.float32)))
+            d_hi_s = np.float32(np.mean(np.array(lock["d_high"], dtype=np.float32)))
+            exposure_cal_mode = "locked_reused"
+            used_border_margin = float(lock.get("border_margin", SAFE_STATS_BORDER_MARGIN_FRAC))
+            lock_vfr = lock.get("valid_film_ratio")
+            if lock_vfr is not None:
+                stats_valid_film_ratio = float(lock_vfr)
+            strip_span_s = np.float32(max(float(d_hi_s - d_lo_s), 0.14))
+            if bool(lock.get("exposure_assist", False)) and len(roi_valid_1d) >= 32:
+                roi_d_lock = (-np.log10(np.clip(roi_valid_1d / lock_base_s, 1e-4, 1.0))).astype(np.float32)
+                hi_pct_c = min(100.0 - max(white_clip_pct, 0.5), C41_LOCK_HI_PCT)
+                frame_fh_s = float(np.percentile(roi_d_lock, hi_pct_c))
+                frame_span_s = max(frame_fh_s - float(d_lo_s), 0.06)
+                eff_span_s = float(
+                    np.clip(
+                        C41_LOCK_EXP_STRIP_WEIGHT * float(strip_span_s)
+                        + (1.0 - C41_LOCK_EXP_STRIP_WEIGHT) * frame_span_s,
+                        C41_LOCK_EXP_SCALE_MIN * float(strip_span_s),
+                        C41_LOCK_EXP_SCALE_MAX * float(strip_span_s),
+                    )
+                )
+                d_hi_s = np.float32(float(d_lo_s) + eff_span_s)
+            base_s = lock_base_s
+            span_s = np.float32(max(float(d_hi_s - d_lo_s), 0.14))
+        else:
+            base_s = np.float32(max(float(np.percentile(roi_valid_1d, 99.6)), 0.03))
+            roi_d_1d = (-np.log10(np.clip(roi_valid_1d / base_s, 1e-4, 1.0))).astype(np.float32)
+            roi_d_3 = np.repeat(roi_d_1d[:, None], 3, axis=1)
+            d_low_3, d_high_3, _ = _compute_negative_tone_params(
+                roi_d_3,
+                film_type="bw_negative",
+                black_clip_pct=black_clip_pct,
+                white_clip_pct=white_clip_pct,
+                exclude_unexposed_gap=False,
+            )
+            d_lo_s = np.float32(d_low_3[0])
+            d_hi_s = np.float32(d_high_3[0])
+            span_s = np.float32(max(float(d_hi_s - d_lo_s), 0.14))
+
+        if isinstance(develop_diag, dict):
+            develop_diag["exposure_cal_mode"] = exposure_cal_mode
+            develop_diag["border_margin"] = round(float(used_border_margin), 4)
+            develop_diag["stats_valid_film_ratio"] = (
+                round(float(stats_valid_film_ratio), 6) if stats_valid_film_ratio is not None else None
+            )
+            develop_diag["applied_base_rgb_norm"] = [round(float(base_s), 4)] * 3
+            develop_diag["applied_d_low"] = [round(float(d_lo_s), 4)] * 3
+            develop_diag["applied_d_high"] = [round(float(d_hi_s), 4)] * 3
+
+        LUT_N = 16384
+        d_grid = np.linspace(0.0, 4.0, LUT_N, dtype=np.float32)
+        scale_idx = np.float32((LUT_N - 1) / 4.0)
+        max_idx = np.float32(LUT_N - 1.00001)
+
+        lin = (d_grid - d_lo_s) / span_s
+        g = _filmic_shoulder(lin, knee=0.84, roll=0.32)
+        g = _filmic_shadow_toe(g, toe_knee=0.36, toe_strength=0.32)
+        sc = g * g * (3.0 - 2.0 * g)
+        lut_c = np.clip(0.94 * g + 0.06 * sc, 0.0, 1.0).astype(np.float32)
+        dlut_c = np.diff(lut_c)
+
+        can_direct_lut = (raw_rgb.dtype == np.uint8) or (raw_rgb.dtype == np.uint16 and (H * W) >= 131072)
+        if can_direct_lut:
+            n_lut = 65536 if is_u16 else 256
+            dn_grid = np.arange(n_lut, dtype=np.float32)
+            d_dn = (-np.log10(np.clip((dn_grid / np.float32(max_dn)) / base_s, 1e-4, 1.0))).astype(np.float32)
+            f_dn = np.clip(d_dn * scale_idx, np.float32(0.0), max_idx)
+            i0_dn = np.minimum(f_dn.astype(np.int32), LUT_N - 2)
+            frac_dn = f_dn - i0_dn.astype(np.float32)
+            direct_lut = (lut_c[i0_dn] + frac_dn * dlut_c[i0_dn]).astype(np.float32)
+            lum = direct_lut[raw_rgb]
+        else:
+            d_1d = (-np.log10(np.clip((raw_rgb.astype(np.float32) / np.float32(max_dn)) / base_s, 1e-4, 1.0))).astype(
+                np.float32
+            )
+            f_idx = np.clip(d_1d * scale_idx, np.float32(0.0), max_idx)
+            i0 = np.minimum(f_idx.astype(np.int32), LUT_N - 2)
+            frac = f_idx - i0.astype(np.float32)
+            lum = lut_c[i0] + frac * dlut_c[i0]
+
+        has_exp = abs(eff_ev) > 1e-3
+        gain = float(2.0 ** eff_ev)
+        has_wb = abs(temperature) > 1e-2 or abs(tint) > 1e-2 or has_cmy_color
+        wb = np.array([1.0 + temperature * 0.004, 1.0 - tint * 0.003, 1.0 - temperature * 0.004], dtype=np.float32)
+        if has_cmy_color:
+            wb = wb * cmy_gain
+        has_contrast = abs(contrast - 1.0) > 1e-3
+
+        if has_exp:
+            np.clip(lum * np.float32(gain), np.float32(0.0), np.float32(1.0), out=lum)
+        if has_wb:
+            pos = np.clip(np.stack([lum * wb[0], lum * wb[1], lum * wb[2]], axis=-1), np.float32(0.0), np.float32(1.0))
+            if has_contrast:
+                centered = pos - np.float32(0.5)
+                pos = np.clip(
+                    np.float32(0.5) + np.sign(centered) * np.power(np.abs(centered) * np.float32(2.0), np.float32(contrast)) * np.float32(0.5),
+                    np.float32(0.0),
+                    np.float32(1.0),
+                )
+        else:
+            if has_contrast:
+                centered = lum - np.float32(0.5)
+                lum = np.clip(
+                    np.float32(0.5) + np.sign(centered) * np.power(np.abs(centered) * np.float32(2.0), np.float32(contrast)) * np.float32(0.5),
+                    np.float32(0.0),
+                    np.float32(1.0),
+                )
+            pos = np.stack([lum, lum, lum], axis=-1)
+    elif film_type in ("color_negative", "bw_negative"):
         rgb_src = (
             (np.repeat(raw_rgb[..., None], 3, axis=2) if raw_rgb.ndim == 2 else raw_rgb)
             if (raw_rgb is not None and raw_rgb.size > 0)
@@ -3288,7 +3528,10 @@ def save_image(
     icc_profile: Optional[bytes] = None,
     bit_depth: Optional[int] = None,
 ) -> None:
-    """Save 8-bit/16-bit RGB array to TIFF or JPEG with Unicode path support (optional embedded ICC)."""
+    """Save 8-bit/16-bit RGB or grayscale array to TIFF or JPEG with Unicode path support (optional embedded ICC)."""
+    if rgb.ndim == 3 and rgb.shape[2] == 1:
+        rgb = rgb[..., 0]
+    is_gray = rgb.ndim == 2
     if bit_depth is not None:
         bd = int(bit_depth)
         if bd == 16 and rgb.dtype != np.uint16:
@@ -3307,28 +3550,36 @@ def save_image(
             _write_tiff_with_icc(rgb, path, dpi, icc_profile)
         else:
             rgb8 = (rgb >> 8).astype(np.uint8) if rgb.dtype == np.uint16 else rgb
+            if rgb8.ndim == 2:
+                rgb8 = np.repeat(rgb8[..., None], 3, axis=2)
             pil_img = Image.fromarray(np.ascontiguousarray(rgb8))
             q = max(1, min(100, int(jpeg_quality)))
             pil_img.save(path, quality=q, subsampling=0, dpi=(dpi, dpi), icc_profile=bytes(icc_profile))
         return
     if ext in ("tif", "tiff"):
-        # Encode 16-bit or 8-bit BGR via OpenCV imencode so Korean/Unicode paths work reliably
-        bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+        # Encode 16-bit or 8-bit BGR/grayscale via OpenCV imencode so Korean/Unicode paths work reliably
         tiff_params = [
             cv2.IMWRITE_TIFF_COMPRESSION, 1,
             cv2.IMWRITE_TIFF_RESUNIT, 2,
             cv2.IMWRITE_TIFF_XDPI, int(max(1, dpi)),
             cv2.IMWRITE_TIFF_YDPI, int(max(1, dpi)),
         ]
-        ok, encoded = cv2.imencode(".tiff", bgr, tiff_params)
-        del bgr
+        if is_gray:
+            ok, encoded = cv2.imencode(".tiff", np.ascontiguousarray(rgb), tiff_params)
+        else:
+            bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+            ok, encoded = cv2.imencode(".tiff", bgr, tiff_params)
+            del bgr
         if not ok:
             raise RuntimeError(f"TIFF 인코딩 실패: {path}")
         with open(path, "wb") as f:
             f.write(memoryview(encoded))
     else:
-        rgb8 = (rgb >> 8).astype(np.uint8) if rgb.dtype == np.uint16 else rgb
-        pil_img = Image.fromarray(rgb8, mode="RGB")
+        img8 = (rgb >> 8).astype(np.uint8) if rgb.dtype == np.uint16 else rgb
+        if is_gray:
+            pil_img = Image.fromarray(np.ascontiguousarray(img8), mode="L")
+        else:
+            pil_img = Image.fromarray(np.ascontiguousarray(img8), mode="RGB")
         q = max(1, min(100, int(jpeg_quality)))
         pil_img.save(path, quality=q, subsampling=0, dpi=(dpi, dpi))
 
@@ -3347,6 +3598,7 @@ def save_raw_ir_dump(
     out_dir = Path(dump_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     meta_dict = dict(scan_meta or {})
+    meta_dict["raw_channels"] = 1 if raw_rgb.ndim == 2 else int(raw_rgb.shape[2])
     dpi = int(meta_dict.get("dpi", 4000) or 4000)
     saved: list[str] = []
 

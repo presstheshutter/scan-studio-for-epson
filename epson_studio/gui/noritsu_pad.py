@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Reusable Noritsu-style CMY+D grading widgets & keyboard helpers for Tab 1 and Tab 2."""
+"""Reusable Neutral Grey + 2px color underline Noritsu CMY+D grading widgets & key helpers."""
 from __future__ import annotations
 
 from dataclasses import replace
@@ -14,17 +14,29 @@ from PyQt5.QtWidgets import (
 )
 
 from ..processing import RenderParams
-from .theme import MONO_FONT
+from .theme import (
+    BG_CONTROL,
+    BG_CONTROL_ACTIVE,
+    BG_CONTROL_HOVER,
+    BG_PANEL,
+    BORDER_CONTROL,
+    BORDER_HAIRLINE,
+    MONO_FONT,
+    TEXT_DISABLED,
+    TEXT_PRIMARY,
+    TEXT_SECONDARY,
+)
 
 NORITSU_MIN_STEP = -50
 NORITSU_MAX_STEP = 50
 
 # axis -> ((pos_bg, pos_border, pos_fg), (neg_bg, neg_border, neg_fg))
+# Neutral dark surface with chromatic bottom-underline accent.
 NORITSU_READOUT_STYLES: dict[str, tuple[tuple[str, str, str], tuple[str, str, str]]] = {
-    "c": (("#083344", "#06b6d4", "#67e8f9"), ("#450a0a", "#ef4444", "#fca5a5")),
-    "m": (("#500724", "#ec4899", "#f9a8d4"), ("#052e16", "#22c55e", "#86efac")),
-    "y": (("#422006", "#eab308", "#fde047"), ("#172554", "#3b82f6", "#93c5fd")),
-    "d": (("#090b10", "#64748b", "#cbd5e1"), ("#334155", "#cbd5e1", "#f8fafc")),
+    "c": (("#191919", "#06b6d4", "#ffffff"), ("#191919", "#ef4444", "#ffffff")),
+    "m": (("#191919", "#ec4899", "#ffffff"), ("#191919", "#22c55e", "#ffffff")),
+    "y": (("#191919", "#eab308", "#ffffff"), ("#191919", "#3b82f6", "#ffffff")),
+    "d": (("#191919", "#e0e0e0", "#ffffff"), ("#191919", "#8c8c8c", "#ffffff")),
 }
 
 _KEY_MAP: dict[int, tuple[str, int]] = {
@@ -40,6 +52,32 @@ _SHIFTED_KEY_MAP: dict[int, tuple[str, int]] = {
 }
 
 _TEXT_INPUT_TYPES = (QLineEdit, QSpinBox, QDoubleSpinBox, QPlainTextEdit, QComboBox)
+
+# (row, col, label, underline_hex, axis, delta, tooltip)
+_NORITSU_KEYS: tuple[tuple[int, int, str, str, str, int, str], ...] = (
+    (0, 0, "-C  7", "#ef4444", "c", -1, "Cyan 감소 / Red 증가 (-C · 키 7 · Shift: 5스텝)"),
+    (0, 1, "-M  8", "#22c55e", "m", -1, "Magenta 감소 / Green 증가 (-M · 키 8 · Shift: 5스텝)"),
+    (0, 2, "-Y  9", "#3b82f6", "y", -1, "Yellow 감소 / Blue 증가 (-Y · 키 9 · Shift: 5스텝)"),
+    (1, 0, "+C  4", "#06b6d4", "c", 1, "Cyan 증가 (+C · 키 4 · Shift: 5스텝)"),
+    (1, 1, "+M  5", "#ec4899", "m", 1, "Magenta 증가 (+M · 키 5 · Shift: 5스텝)"),
+    (1, 2, "+Y  6", "#eab308", "y", 1, "Yellow 증가 (+Y · 키 6 · Shift: 5스텝)"),
+    (2, 0, "-D  1", "#9a9a9a", "d", -1, "농도 감소 / 밝게 (-D · 키 1 · Shift: 5스텝)"),
+    (2, 1, "N   2", "#5c5c5c", "reset", 0, "노리츠 CMY · D 초기화 (N · 키 2)"),
+    (2, 2, "+D  3", "#e0e0e0", "d", 1, "농도 증가 / 어둡게 (+D · 키 3 · Shift: 5스텝)"),
+)
+
+
+def _underline_key_css(underline_hex: str) -> str:
+    return (
+        f"QPushButton {{ background-color: {BG_CONTROL}; color: {TEXT_PRIMARY}; "
+        f"border: 1px solid {BORDER_CONTROL}; border-bottom: 2px solid {underline_hex}; "
+        f"border-radius: 3px; font-family: '{MONO_FONT}'; font-weight: bold; "
+        f"font-size: 11px; padding: 2px 4px; }}"
+        f"QPushButton:hover {{ background-color: {BG_CONTROL_HOVER}; border-color: #4f4f4f; "
+        f"border-bottom: 2px solid {underline_hex}; }}"
+        f"QPushButton:pressed {{ background-color: {BG_CONTROL_ACTIVE}; "
+        f"border-bottom: 2px solid {underline_hex}; }}"
+    )
 
 
 def format_cmyd_compact(params: RenderParams, include_zeros: bool = False) -> str:
@@ -119,84 +157,76 @@ def apply_cmyd_delta(params: RenderParams, axis: str, delta: int) -> RenderParam
     return params if nxt == cur else replace(params, **{field: nxt})
 
 
-def _pill_css(bg: str, bd: str, fg: str, pad: str = "2px 4px") -> str:
-    return f"background-color: {bg}; border: 1px solid {bd}; color: {fg}; border-radius: 4px; padding: {pad}; font-weight: bold;"
+def _pill_css(bg: str, bd: str, fg: str, pad: str = "2px 4px", bottom_bd: Optional[str] = None) -> str:
+    extra = f" border-bottom: 2px solid {bottom_bd};" if bottom_bd else ""
+    return (
+        f"background-color: {bg}; border: 1px solid {bd};{extra} color: {fg}; "
+        f"border-radius: 3px; padding: {pad}; font-weight: bold;"
+    )
 
 
 def _style_cmyd_readout(lbl: QLabel, axis: str, val: int, muted: bool = False) -> None:
     lbl.setText(f"{axis.upper()} {val:+d}" if val != 0 else f"{axis.upper()} 0")
     if muted:
-        bg, bd, fg = "#111419", "#2e3645", "#64748b"
+        lbl.setStyleSheet(_pill_css("#191919", BORDER_HAIRLINE, TEXT_DISABLED, "2px 3px"))
     elif val > 0:
-        bg, bd, fg = NORITSU_READOUT_STYLES[axis][0]
+        bg, accent, fg = NORITSU_READOUT_STYLES[axis][0]
+        lbl.setStyleSheet(_pill_css(bg, BORDER_HAIRLINE, fg, "2px 3px", bottom_bd=accent))
     elif val < 0:
-        bg, bd, fg = NORITSU_READOUT_STYLES[axis][1]
+        bg, accent, fg = NORITSU_READOUT_STYLES[axis][1]
+        lbl.setStyleSheet(_pill_css(bg, BORDER_HAIRLINE, fg, "2px 3px", bottom_bd=accent))
     else:
-        bg, bd, fg = "#111419", "#2e3645", "#94a3b8"
-    lbl.setStyleSheet(_pill_css(bg, bd, fg, "2px 3px"))
+        lbl.setStyleSheet(_pill_css("#191919", BORDER_HAIRLINE, TEXT_SECONDARY, "2px 3px"))
 
 
 class NoritsuKeypadWidget(QGroupBox):
-    """Tab 2 3x3 Noritsu-style numeric CMY+D keypad matching Coolscan's layout."""
+    """Tab 2 Neutral Grey 3x3 Noritsu CMY+D keypad with 2px chromatic bottom underlines."""
 
     adjusted = pyqtSignal(str, int)
     resetRequested = pyqtSignal()
 
     def __init__(self, parent: Optional[QWidget] = None):
-        super().__init__("노리츠 컬러 키패드 (CMY · D)", parent)
+        super().__init__("Noritsu CMY · D", parent)
         self._readouts: dict[str, QLabel] = {}
+        self.key_buttons: dict[str, QPushButton] = {}
         self._build_ui()
         self.set_values(0, 0, 0, 0)
 
     def _build_ui(self) -> None:
         v = QVBoxLayout(self)
         v.setContentsMargins(6, 6, 6, 6)
-        v.setSpacing(6)
+        v.setSpacing(5)
 
         readout_row = QHBoxLayout()
-        readout_row.setSpacing(4)
+        readout_row.setSpacing(3)
         for key in ("c", "m", "y", "d"):
             lbl = QLabel(f"{key.upper()} 0")
             lbl.setAlignment(Qt.AlignCenter)
-            lbl.setFont(QFont(MONO_FONT, 10, QFont.Bold))
-            lbl.setMinimumHeight(24)
+            lbl.setFont(QFont(MONO_FONT, 9, QFont.Bold))
+            lbl.setMinimumHeight(22)
             readout_row.addWidget(lbl, stretch=1)
             self._readouts[key] = lbl
         v.addLayout(readout_row)
 
         grid = QGridLayout()
         grid.setSpacing(4)
-        keys = [
-            (0, 0, "-C\n7", "#dc2626", "#ef4444", "#ffffff", "c", -1, "Cyan 감소 / Red 증가 (-C · 키 7)"),
-            (0, 1, "-M\n8", "#16a34a", "#22c55e", "#ffffff", "m", -1, "Magenta 감소 / Green 증가 (-M · 키 8)"),
-            (0, 2, "-Y\n9", "#2563eb", "#3b82f6", "#ffffff", "y", -1, "Yellow 감소 / Blue 증가 (-Y · 키 9)"),
-            (1, 0, "+C\n4", "#0891b2", "#06b6d4", "#ffffff", "c", 1, "Cyan 증가 (+C · 키 4)"),
-            (1, 1, "+M\n5", "#db2777", "#ec4899", "#ffffff", "m", 1, "Magenta 증가 (+M · 키 5)"),
-            (1, 2, "+Y\n6", "#eab308", "#facc15", "#111827", "y", 1, "Yellow 증가 (+Y · 키 6)"),
-            (2, 0, "-D\n1", "#475569", "#64748b", "#f8fafc", "d", -1, "농도 감소 / 밝게 (-D · 키 1)"),
-            (2, 1, "N\n2", "#262d3b", "#384254", "#e2e8f0", "reset", 0, "노리츠 CMY · D 초기화 (N · 키 2)"),
-            (2, 2, "+D\n3", "#1e293b", "#334155", "#cbd5e1", "d", 1, "농도 증가 / 어둡게 (+D · 키 3)"),
-        ]
-        for r, c, label, bg, hover, fg, axis, delta, tip in keys:
+        for r, c, label, underline, axis, delta, tip in _NORITSU_KEYS:
             btn = QPushButton(label)
-            btn.setFixedHeight(40)
+            btn.setFixedHeight(32)
             btn.setToolTip(tip)
-            btn.setStyleSheet(
-                f"QPushButton {{ background-color: {bg}; color: {fg}; border: 1px solid rgba(255,255,255,0.18); "
-                f"border-radius: 5px; font-weight: bold; font-size: 11px; padding: 2px; }}"
-                f"QPushButton:hover {{ background-color: {hover}; }}"
-                f"QPushButton:pressed {{ border: 2px solid #f8fafc; }}"
-            )
+            btn.setStyleSheet(_underline_key_css(underline))
             if axis == "reset":
                 btn.clicked.connect(self.resetRequested.emit)
+                self.key_buttons["reset"] = btn
             else:
                 btn.clicked.connect(lambda _=False, ax=axis, dl=delta: self._emit_step(ax, dl))
+                self.key_buttons[f"{axis}{'+' if delta > 0 else '-'}"] = btn
             grid.addWidget(btn, r, c)
         v.addLayout(grid)
 
-        hint = QLabel("숫자키 1~9 보정 · Shift+클릭/키: 5스텝")
+        hint = QLabel("숫자키 1~9 · Shift: ±5스텝")
         hint.setAlignment(Qt.AlignCenter)
-        hint.setStyleSheet("color: #94a3b8; font-size: 10px;")
+        hint.setStyleSheet(f"color: {TEXT_SECONDARY}; font-size: 10px;")
         v.addWidget(hint)
 
     def _emit_step(self, axis: str, delta: int) -> None:
@@ -209,20 +239,20 @@ class NoritsuKeypadWidget(QGroupBox):
 
 
 COLOR_LOCK_BTN_STYLE = (
-    "QPushButton { background-color: #1e293b; border: 1px solid #38bdf8; color: #bae6fd; "
-    "padding: 3px 9px; font-size: 11px; font-weight: bold; border-radius: 4px; }"
-    "QPushButton:hover { background-color: #27374d; border-color: #7dd3fc; }"
-    "QPushButton:checked { background-color: #0284c7; border: 1.5px solid #7dd3fc; color: #ffffff; }"
+    f"QPushButton {{ background-color: {BG_CONTROL}; border: 1px solid {BORDER_CONTROL}; color: {TEXT_PRIMARY}; "
+    "padding: 3px 8px; font-size: 11px; font-weight: bold; border-radius: 3px; }"
+    f"QPushButton:hover {{ background-color: {BG_CONTROL_HOVER}; border-color: #555555; }}"
+    f"QPushButton:checked {{ background-color: {BG_CONTROL_ACTIVE}; border: 1px solid #e0e0e0; color: #ffffff; }}"
 )
 
 
 def format_color_lock_label(locked: bool) -> str:
     """Return unmistakable lock button label reflecting current locked_calibration state."""
-    return "● 홀더 컬러·노출 잠금 ON" if locked else "○ 홀더 컬러·노출 잠금"
+    return "● 컬러·노출 잠금 ON" if locked else "○ 컬러·노출 잠금"
 
 
 class FlatbedGradeBarWidget(QFrame):
-    """Tab 1 compact 2-row CMY+D, quick rotation, SLD indicator, and holder color-lock bar."""
+    """Tab 1 right-rail vertical Neutral Grey CMY+D console, quick rotation, and holder color-lock."""
 
     adjusted = pyqtSignal(str, int)
     resetRequested = pyqtSignal()
@@ -231,57 +261,43 @@ class FlatbedGradeBarWidget(QFrame):
 
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__(parent)
-        self.setStyleSheet("QFrame { background-color: #1c2029; border: 1px solid #2b3240; border-radius: 6px; }")
+        self.setObjectName("flatbedGradeBar")
+        self.setStyleSheet(
+            f"QFrame#flatbedGradeBar {{ background-color: {BG_PANEL}; "
+            f"border: 1px solid {BORDER_HAIRLINE}; border-radius: 3px; }}"
+        )
         self._readouts: dict[str, QLabel] = {}
+        self.key_buttons: dict[str, QPushButton] = {}
         self._build_ui()
         self.set_frame_state("", None, locked=False, is_slide=False)
 
     def _build_ui(self) -> None:
         outer = QVBoxLayout(self)
-        outer.setContentsMargins(6, 4, 6, 4)
-        outer.setSpacing(4)
+        outer.setContentsMargins(6, 6, 6, 6)
+        outer.setSpacing(5)
 
+        # Row 1: Frame badge + rotation/slider pills + color lock toggle
         row1 = QHBoxLayout()
         row1.setSpacing(4)
         self._lbl_frame = QLabel("미선택")
-        self._lbl_frame.setMinimumWidth(36)
+        self._lbl_frame.setMinimumWidth(40)
         self._lbl_frame.setAlignment(Qt.AlignCenter)
-        self._lbl_frame.setFont(QFont(MONO_FONT, 10, QFont.Bold))
+        self._lbl_frame.setFont(QFont(MONO_FONT, 9, QFont.Bold))
         row1.addWidget(self._lbl_frame)
-
-        for key in ("c", "m", "y", "d"):
-            lbl = QLabel(f"{key.upper()} 0")
-            lbl.setAlignment(Qt.AlignCenter)
-            lbl.setMinimumWidth(38)
-            lbl.setFont(QFont(MONO_FONT, 9, QFont.Bold))
-            row1.addWidget(lbl)
-            self._readouts[key] = lbl
-
-        row1.addSpacing(6)
-        for r_txt, r_deg, r_tip in (
-            ("↺ 90°", -90, "선택 프레임 반시계 90° 회전 (-90°)"),
-            ("↻ 90°", 90, "선택 프레임 시계 90° 회전 (+90°)"),
-            ("180°", 180, "선택 프레임 180° 회전"),
-        ):
-            rbtn = QPushButton(r_txt)
-            rbtn.setToolTip(r_tip)
-            rbtn.setStyleSheet("padding: 3px 6px; font-size: 11px; font-weight: bold;")
-            rbtn.clicked.connect(lambda _=False, dg=r_deg: self.rotateDeltaRequested.emit(dg))
-            row1.addWidget(rbtn)
 
         self._lbl_rot = QLabel("0°")
         self._lbl_rot.setAlignment(Qt.AlignCenter)
-        self._lbl_rot.setMinimumWidth(44)
-        self._lbl_rot.setFont(QFont(MONO_FONT, 9, QFont.Bold))
+        self._lbl_rot.setMinimumWidth(40)
+        self._lbl_rot.setFont(QFont(MONO_FONT, 8, QFont.Bold))
         row1.addWidget(self._lbl_rot)
 
         self._lbl_sld = QLabel("SLD")
         self._lbl_sld.setAlignment(Qt.AlignCenter)
-        self._lbl_sld.setMinimumWidth(38)
-        self._lbl_sld.setFont(QFont(MONO_FONT, 9, QFont.Bold))
+        self._lbl_sld.setMinimumWidth(36)
+        self._lbl_sld.setFont(QFont(MONO_FONT, 8, QFont.Bold))
         row1.addWidget(self._lbl_sld)
-
         row1.addStretch(1)
+
         self._btn_lock = QPushButton(format_color_lock_label(False))
         self._btn_lock.setCheckable(True)
         self._btn_lock.setStyleSheet(COLOR_LOCK_BTN_STYLE)
@@ -289,43 +305,54 @@ class FlatbedGradeBarWidget(QFrame):
         row1.addWidget(self._btn_lock)
         outer.addLayout(row1)
 
-        row2 = QHBoxLayout()
-        row2.setSpacing(4)
-        lbl_cmy = QLabel("노리츠 CMY·D:")
-        lbl_cmy.setStyleSheet("color: #94a3b8; font-size: 11px; font-weight: bold; border: none;")
-        row2.addWidget(lbl_cmy)
+        # Row 2: C/M/Y/D readouts
+        ro_row = QHBoxLayout()
+        ro_row.setSpacing(3)
+        for key in ("c", "m", "y", "d"):
+            lbl = QLabel(f"{key.upper()} 0")
+            lbl.setAlignment(Qt.AlignCenter)
+            lbl.setMinimumHeight(21)
+            lbl.setFont(QFont(MONO_FONT, 9, QFont.Bold))
+            ro_row.addWidget(lbl, stretch=1)
+            self._readouts[key] = lbl
+        outer.addLayout(ro_row)
 
-        btn_specs = [
-            ("-C", "#dc2626", "#ef4444", "#ffffff", "c", -1, "Cyan 감소 / Red 증가 (-C · 키 7 · Shift: 5스텝)"),
-            ("+C", "#0891b2", "#06b6d4", "#ffffff", "c", 1, "Cyan 증가 (+C · 키 4 · Shift: 5스텝)"),
-            ("-M", "#16a34a", "#22c55e", "#ffffff", "m", -1, "Magenta 감소 / Green 증가 (-M · 키 8 · Shift: 5스텝)"),
-            ("+M", "#db2777", "#ec4899", "#ffffff", "m", 1, "Magenta 증가 (+M · 키 5 · Shift: 5스텝)"),
-            ("-Y", "#2563eb", "#3b82f6", "#ffffff", "y", -1, "Yellow 감소 / Blue 증가 (-Y · 키 9 · Shift: 5스텝)"),
-            ("+Y", "#eab308", "#facc15", "#111827", "y", 1, "Yellow 증가 (+Y · 키 6 · Shift: 5스텝)"),
-            ("-D", "#475569", "#64748b", "#f8fafc", "d", -1, "농도 감소 / 밝게 (-D · 키 1 · Shift: 5스텝)"),
-            ("+D", "#1e293b", "#334155", "#cbd5e1", "d", 1, "농도 증가 / 어둡게 (+D · 키 3 · Shift: 5스텝)"),
-            ("N", "#262d3b", "#384254", "#e2e8f0", "reset", 0, "선택 컷 CMY·D 초기화 (N · 키 2)"),
-        ]
-        for txt, bg, hover, fg, axis, delta, tip in btn_specs:
-            btn = QPushButton(txt)
+        # Row 3: 3x3 Neutral Grey + 2px Underline keypad
+        grid = QGridLayout()
+        grid.setSpacing(4)
+        for r, c, label, underline, axis, delta, tip in _NORITSU_KEYS:
+            btn = QPushButton(label)
+            btn.setFixedHeight(29)
             btn.setToolTip(tip)
-            btn.setStyleSheet(
-                f"QPushButton {{ background-color: {bg}; color: {fg}; border: 1px solid rgba(255,255,255,0.16); "
-                f"border-radius: 4px; font-weight: bold; font-size: 11px; padding: 3px 7px; min-width: 24px; }}"
-                f"QPushButton:hover {{ background-color: {hover}; }}"
-                f"QPushButton:pressed {{ border: 1px solid #f8fafc; }}"
-            )
+            btn.setStyleSheet(_underline_key_css(underline))
             if axis == "reset":
                 btn.clicked.connect(self.resetRequested.emit)
+                self.key_buttons["reset"] = btn
             else:
                 btn.clicked.connect(lambda _=False, ax=axis, dl=delta: self._emit_step(ax, dl))
-            row2.addWidget(btn)
+                self.key_buttons[f"{axis}{'+' if delta > 0 else '-'}"] = btn
+            grid.addWidget(btn, r, c)
+        outer.addLayout(grid)
 
-        row2.addStretch(1)
+        # Row 4: Quick 90/180 rotation buttons
+        rot_row = QHBoxLayout()
+        rot_row.setSpacing(4)
+        for r_txt, r_deg, r_tip in (
+            ("↺ 90°", -90, "선택 프레임 반시계 90° 회전 (-90°)"),
+            ("↻ 90°", 90, "선택 프레임 시계 90° 회전 (+90°)"),
+            ("180°", 180, "선택 프레임 180° 회전"),
+        ):
+            rbtn = QPushButton(r_txt)
+            rbtn.setToolTip(r_tip)
+            rbtn.setStyleSheet("padding: 3px 5px; font-size: 11px;")
+            rbtn.clicked.connect(lambda _=False, dg=r_deg: self.rotateDeltaRequested.emit(dg))
+            rot_row.addWidget(rbtn, stretch=1)
+        outer.addLayout(rot_row)
+
         hint = QLabel("숫자키 1~9 보정 · Shift: ±5스텝")
-        hint.setStyleSheet("color: #64748b; font-size: 10px; border: none;")
-        row2.addWidget(hint)
-        outer.addLayout(row2)
+        hint.setAlignment(Qt.AlignCenter)
+        hint.setStyleSheet(f"color: {TEXT_SECONDARY}; font-size: 10px; border: none;")
+        outer.addWidget(hint)
 
     def _emit_step(self, axis: str, delta: int) -> None:
         step = 5 if (QApplication.keyboardModifiers() & Qt.ShiftModifier) else 1
@@ -349,18 +376,18 @@ class FlatbedGradeBarWidget(QFrame):
 
         if not label or params is None:
             self._lbl_frame.setText("미선택")
-            self._lbl_frame.setStyleSheet(_pill_css("#334155", "#334155", "#94a3b8", "2px 6px"))
+            self._lbl_frame.setStyleSheet(_pill_css("#2d2d2d", BORDER_HAIRLINE, TEXT_SECONDARY, "2px 6px"))
             for axis in ("c", "m", "y", "d"):
                 _style_cmyd_readout(self._readouts[axis], axis, 0, muted=True)
             self._lbl_rot.setText("0°")
-            self._lbl_rot.setStyleSheet(_pill_css("#111419", "#2e3645", "#64748b"))
+            self._lbl_rot.setStyleSheet(_pill_css("#191919", BORDER_HAIRLINE, TEXT_DISABLED))
             self._lbl_sld.setText("SLD")
             self._lbl_sld.setToolTip("슬라이더 보정 없음")
-            self._lbl_sld.setStyleSheet(_pill_css("#111419", "#2e3645", "#475569"))
+            self._lbl_sld.setStyleSheet(_pill_css("#191919", BORDER_HAIRLINE, TEXT_DISABLED))
             return
 
         self._lbl_frame.setText(str(label))
-        self._lbl_frame.setStyleSheet(_pill_css("#ffb703", "#ffb703", "#0b0f14", "2px 6px"))
+        self._lbl_frame.setStyleSheet(_pill_css("#e0e0e0", "#e0e0e0", "#141414", "2px 6px"))
         for axis, val in (("c", int(params.cmy_c)), ("m", int(params.cmy_m)), ("y", int(params.cmy_y)), ("d", int(params.cmy_d))):
             _style_cmyd_readout(self._readouts[axis], axis, val)
 
@@ -368,16 +395,16 @@ class FlatbedGradeBarWidget(QFrame):
         fine = float(getattr(params, "fine_rotation_deg", 0.0) or 0.0)
         self._lbl_rot.setText(f"{rot}° {fine:+.1f}°" if abs(fine) >= 0.05 else f"{rot}°")
         self._lbl_rot.setStyleSheet(
-            _pill_css("#0c4a6e", "#38bdf8", "#e0f2fe")
+            _pill_css("#383838", "#707070", "#ffffff")
             if (rot != 0 or abs(fine) >= 0.05)
-            else _pill_css("#111419", "#2e3645", "#94a3b8")
+            else _pill_css("#191919", BORDER_HAIRLINE, TEXT_SECONDARY)
         )
 
         has_sld = has_slider_adjustments(params)
         self._lbl_sld.setText("SLD●" if has_sld else "SLD")
         self._lbl_sld.setToolTip(slider_summary_tooltip(params))
         self._lbl_sld.setStyleSheet(
-            _pill_css("#0284c7", "#38bdf8", "#f0f9ff", "2px 5px")
+            _pill_css("#383838", "#e0e0e0", "#ffffff", "2px 5px")
             if has_sld
-            else _pill_css("#111419", "#2e3645", "#475569", "2px 5px")
+            else _pill_css("#191919", BORDER_HAIRLINE, TEXT_DISABLED, "2px 5px")
         )

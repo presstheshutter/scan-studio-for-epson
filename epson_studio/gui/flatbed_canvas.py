@@ -41,6 +41,14 @@ class FlatbedCanvasWidget(QWidget):
     _ROT_STEM_PX = 20.0
     _ROT_KNOB_R = 5.0
     _ROT_HIT_PX = 10.0
+    _FLIP_H_RESIZE_MODE = {
+        "left": "right",
+        "right": "left",
+        "tl": "tr",
+        "tr": "tl",
+        "bl": "br",
+        "br": "bl",
+    }
 
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__(parent)
@@ -56,6 +64,7 @@ class FlatbedCanvasWidget(QWidget):
         self._optics_badge_text: str = ""
         self._optics_badge_accent: str = "#38bdf8"
         self._landscape: bool = True
+        self._flip_horizontal: bool = False
         self._raw_u8: Optional[np.ndarray] = None
         self._pixmap: Optional[QPixmap] = None
         self.frames: list[FrameBox] = []
@@ -84,11 +93,30 @@ class FlatbedCanvasWidget(QWidget):
         self._update_zoom_size()
         self.update()
 
+    def is_flip_horizontal(self) -> bool:
+        return self._flip_horizontal
+
+    def set_flip_horizontal(self, enabled: bool) -> None:
+        val = bool(enabled)
+        if val == self._flip_horizontal:
+            return
+        self._flip_horizontal = val
+        self._rebuild_pixmap()
+        self.update()
+
+    def _visual_rot_deg(self, box: FrameBox) -> float:
+        rot = float(box.rotation_deg)
+        return -rot if self._flip_horizontal else rot
+
     def _rebuild_pixmap(self) -> None:
         if self._raw_u8 is None or self._raw_u8.size == 0:
             self._pixmap = None
             return
-        disp = apply_frame_orientation(self._raw_u8, rotation_deg=preview_base_rotation_deg(self._landscape))
+        disp = apply_frame_orientation(
+            self._raw_u8,
+            rotation_deg=preview_base_rotation_deg(self._landscape),
+            flip_horizontal=self._flip_horizontal,
+        )
         img = np.ascontiguousarray(disp, dtype=np.uint8)
         h, w, c = img.shape
         qimg = QImage(img.data, w, h, w * c, QImage.Format_RGB888).copy()
@@ -297,12 +325,17 @@ class FlatbedCanvasWidget(QWidget):
         if self._landscape:
             u0, du = box.y_mm, box.h_mm
             v0, dv = self.bed_width_mm - (box.x_mm + box.w_mm), box.w_mm
-            return QRectF(bed.left() + u0 * su, bed.top() + v0 * sv, du * su, dv * sv)
-        return QRectF(bed.left() + box.x_mm * su, bed.top() + box.y_mm * sv, box.w_mm * su, box.h_mm * sv)
+        else:
+            u0, du = box.x_mm, box.w_mm
+            v0, dv = box.y_mm, box.h_mm
+        if self._flip_horizontal:
+            u0 = dw - (u0 + du)
+        return QRectF(bed.left() + u0 * su, bed.top() + v0 * sv, du * su, dv * sv)
 
     def _px_to_mm(self, pt: QPointF, bed: QRectF) -> QPointF:
         dw, dh = self._disp_dims_mm()
-        u_mm = (pt.x() - bed.left()) * dw / max(1.0, bed.width())
+        u_disp = (pt.x() - bed.left()) * dw / max(1.0, bed.width())
+        u_mm = (dw - u_disp) if self._flip_horizontal else u_disp
         v_mm = (pt.y() - bed.top()) * dh / max(1.0, bed.height())
         x_mm, y_mm = (self.bed_width_mm - v_mm, u_mm) if self._landscape else (u_mm, v_mm)
         return QPointF(max(0.0, min(self.bed_width_mm, x_mm)), max(0.0, min(self.bed_height_mm, y_mm)))
@@ -330,7 +363,7 @@ class FlatbedCanvasWidget(QWidget):
 
     def _rot_knob_px(self, box: FrameBox, bed: QRectF) -> QPointF:
         center, _, hh = self._box_geom_px(box, bed)
-        return self._from_local_px(0.0, -(hh + self._ROT_STEM_PX), center, float(box.rotation_deg))
+        return self._from_local_px(0.0, -(hh + self._ROT_STEM_PX), center, self._visual_rot_deg(box))
 
     def _cursor_for_mode(self, mode: Optional[str], rot_deg: float, in_bed: bool) -> Qt.CursorShape:
         if mode == "rotate":
@@ -369,7 +402,7 @@ class FlatbedCanvasWidget(QWidget):
         for idx in reversed(order):
             box = self.frames[idx]
             center, hw, hh = self._box_geom_px(box, bed)
-            lp = self._to_local_px(pos, center, float(box.rotation_deg))
+            lp = self._to_local_px(pos, center, self._visual_rot_deg(box))
             lx, ly = lp.x(), lp.y()
             if abs(lx) > hw + h or abs(ly) > hh + h:
                 continue
@@ -461,16 +494,21 @@ class FlatbedCanvasWidget(QWidget):
             return
         if self._drag_mode and self._drag_orig_box and 0 <= self.selected_idx < len(self.frames):
             dw, dh = self._disp_dims_mm()
-            du_mm = (pos.x() - self._drag_start_px.x()) * dw / max(1.0, bed.width())
+            du_screen_mm = (pos.x() - self._drag_start_px.x()) * dw / max(1.0, bed.width())
+            du_mm = -du_screen_mm if self._flip_horizontal else du_screen_mm
             dv_mm = (pos.y() - self._drag_start_px.y()) * dh / max(1.0, bed.height())
             dx_mm = -dv_mm if self._landscape else du_mm
             dy_mm = du_mm if self._landscape else dv_mm
             orig = self._drag_orig_box
             if self._drag_mode == "rotate":
                 center, _, _ = self._box_geom_px(orig, bed)
-                deg = math.degrees(math.atan2(pos.x() - center.x(), -(pos.y() - center.y())))
-                deg = round(deg / 15.0) * 15.0 if (event.modifiers() & Qt.ShiftModifier) else round(deg, 1)
-                target_deg = normalize_angle_deg(deg)
+                screen_deg = math.degrees(math.atan2(pos.x() - center.x(), -(pos.y() - center.y())))
+                screen_deg = (
+                    round(screen_deg / 15.0) * 15.0
+                    if (event.modifiers() & Qt.ShiftModifier)
+                    else round(screen_deg, 1)
+                )
+                target_deg = normalize_angle_deg(-screen_deg if self._flip_horizontal else screen_deg)
                 delta_deg = normalize_angle_deg(target_deg - float(orig.rotation_deg))
                 for i, ob in self._drag_orig_boxes.items():
                     if 0 <= i < len(self.frames):
@@ -495,9 +533,14 @@ class FlatbedCanvasWidget(QWidget):
                     box.x_mm, box.y_mm = clamp_rotated_move_mm(orig, dx_mm, dy_mm, self.bed_width_mm, self.bed_height_mm)
                     self._drag_moved = True
             else:
+                resize_mode = (
+                    self._FLIP_H_RESIZE_MODE.get(self._drag_mode, self._drag_mode)
+                    if self._flip_horizontal
+                    else self._drag_mode
+                )
                 box = self.frames[self.selected_idx]
                 box.x_mm, box.y_mm, box.w_mm, box.h_mm = compute_rotated_resize_box(
-                    orig, self._drag_mode, du_mm, dv_mm, self._landscape,
+                    orig, resize_mode, du_mm, dv_mm, self._landscape,
                     self.bed_width_mm, self.bed_height_mm, self._MIN_SIZE_MM,
                 )
                 self._drag_moved = True
@@ -505,7 +548,7 @@ class FlatbedCanvasWidget(QWidget):
             return
 
         hover_idx, hover_mode = self._hit_test(pos)
-        hover_rot = float(self.frames[hover_idx].rotation_deg) if 0 <= hover_idx < len(self.frames) else 0.0
+        hover_rot = self._visual_rot_deg(self.frames[hover_idx]) if 0 <= hover_idx < len(self.frames) else 0.0
         self.setCursor(self._cursor_for_mode(hover_mode, hover_rot, bed.contains(pos)))
 
     def mouseReleaseEvent(self, event) -> None:

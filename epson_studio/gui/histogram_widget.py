@@ -1,8 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Real-time RGB / Luminance Histogram widget for Scan Studio for coolscan."""
+"""Real-time RGB / Luminance Histogram widget in Neutral Grey flat styling."""
 from __future__ import annotations
 
-import sys
 from typing import Optional
 
 import numpy as np
@@ -10,7 +9,7 @@ from PyQt5.QtCore import QPointF, QRectF, Qt
 from PyQt5.QtGui import QColor, QFont, QPainter, QPainterPath, QPen
 from PyQt5.QtWidgets import QSizePolicy, QWidget
 
-_UI_FONT = "Apple SD Gothic Neo" if sys.platform == "darwin" else "Malgun Gothic"
+from .theme import BORDER_HAIRLINE, MONO_FONT, TEXT_DISABLED, TEXT_SECONDARY, UI_FONT
 
 
 class HistogramWidget(QWidget):
@@ -18,7 +17,7 @@ class HistogramWidget(QWidget):
 
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__(parent)
-        self.setMinimumHeight(130)
+        self.setMinimumHeight(98)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
 
         self._has_data = False
@@ -106,39 +105,39 @@ class HistogramWidget(QWidget):
         p.setRenderHint(QPainter.Antialiasing)
 
         outer = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
-        p.setPen(QPen(QColor("#2b3240"), 1.0))
-        p.setBrush(QColor("#0e1116"))
-        p.drawRoundedRect(outer, 5, 5)
+        p.setPen(QPen(QColor(BORDER_HAIRLINE), 1.0))
+        p.setBrush(QColor("#181818"))
+        p.drawRoundedRect(outer, 3, 3)
 
-        footer_h = 20.0
-        plot = outer.adjusted(6.0, 6.0, -6.0, -(footer_h + 4.0))
+        footer_h = 18.0
+        plot = outer.adjusted(6.0, 5.0, -6.0, -(footer_h + 3.0))
 
-        # Subtle zone guides at 25%, 50%, 75%
-        p.setPen(QPen(QColor("#1e2532"), 1.0, Qt.DashLine))
+        # Subtle neutral zone guides at 25%, 50%, 75%
+        p.setPen(QPen(QColor("#292929"), 1.0, Qt.DashLine))
         for frac in (0.25, 0.50, 0.75):
             gx = plot.left() + plot.width() * frac
             p.drawLine(QPointF(gx, plot.top()), QPointF(gx, plot.bottom()))
 
         if not self._has_data or self._hist_luma is None:
-            p.setPen(QColor("#64748b"))
-            p.setFont(QFont(_UI_FONT, 9))
+            p.setPen(QColor(TEXT_DISABLED))
+            p.setFont(QFont(UI_FONT, 9))
             p.drawText(plot, Qt.AlignCenter, "히스토그램 데이터 없음")
             return
 
         if self._is_grayscale:
             fill_path = self._build_curve_path(self._hist_luma, plot, closed=True)
             p.setPen(Qt.NoPen)
-            p.setBrush(QColor(226, 232, 240, 105))
+            p.setBrush(QColor(224, 224, 224, 100))
             p.drawPath(fill_path)
             line_path = self._build_curve_path(self._hist_luma, plot, closed=False)
             p.setBrush(Qt.NoBrush)
-            p.setPen(QPen(QColor("#e2e8f0"), 1.3))
+            p.setPen(QPen(QColor("#e0e0e0"), 1.2))
             p.drawPath(line_path)
         else:
             channels = [
-                (self._hist_r, QColor(239, 68, 68, 65), QColor(239, 68, 68, 175)),
-                (self._hist_g, QColor(34, 197, 94, 65), QColor(34, 197, 94, 175)),
-                (self._hist_b, QColor(59, 130, 246, 65), QColor(59, 130, 246, 175)),
+                (self._hist_r, QColor(230, 86, 86, 62), QColor(230, 86, 86, 180)),
+                (self._hist_g, QColor(74, 212, 128, 56), QColor(74, 212, 128, 175)),
+                (self._hist_b, QColor(96, 165, 250, 62), QColor(96, 165, 250, 180)),
             ]
             for h_arr, fill_col, stroke_col in channels:
                 if h_arr is None:
@@ -151,11 +150,11 @@ class HistogramWidget(QWidget):
                 p.drawPath(self._build_curve_path(h_arr, plot, closed=False))
 
             p.setBrush(Qt.NoBrush)
-            p.setPen(QPen(QColor(248, 250, 252, 165), 1.1))
+            p.setPen(QPen(QColor(224, 224, 224, 165), 1.1))
             p.drawPath(self._build_curve_path(self._hist_luma, plot, closed=False))
 
         footer = QRectF(outer.left() + 6.0, outer.bottom() - footer_h - 1.0, outer.width() - 12.0, footer_h)
-        p.setPen(QColor("#94a3b8"))
-        p.setFont(QFont(_UI_FONT, 8))
-        stats_txt = f"평균 {self._mean_val:.0f}  ·  암부 {self._shadow_pct:.1f}%  ·  명부 {self._high_pct:.1f}%"
+        p.setPen(QColor(TEXT_SECONDARY))
+        p.setFont(QFont(MONO_FONT, 8))
+        stats_txt = f"AVG {self._mean_val:3.0f}  ·  SHD {self._shadow_pct:4.1f}%  ·  HLT {self._high_pct:4.1f}%"
         p.drawText(footer, Qt.AlignCenter, stats_txt)

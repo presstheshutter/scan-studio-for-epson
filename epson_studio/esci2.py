@@ -290,7 +290,13 @@ def build_fs_scan_params(
     linear_gamma: bool = True,
     block_lines: int = 16,
 ) -> bytes:
-    """Build a 64-byte ESC/I-2 FS W parameter block (little-endian) for linear 16-bit RGB/IR capture."""
+    """Build a 64-byte ESC/I-2 FS W parameter block (little-endian) for linear 16-bit RGB/Gray/IR capture.
+
+    color_mode:
+      - "rgb": 3-channel RGB (buf[24]=0x13, buf[32]=0x00, buf[33]=0x80)
+      - "gray": 1-channel monochrome/grayscale (buf[24]=0x00, buf[32]=0x00, buf[33]=0x80)
+      - "ir": 1-channel hardware infrared dust pass (buf[24]=0x00, opt=0x03/0x06, buf[32]=0x01, buf[33]=0x00)
+    """
     dpi_i = max(50, int(dpi))
     x0 = max(0, int(x_px))
     y0 = max(0, int(y_px))
@@ -380,6 +386,11 @@ def unpack_epson_16bit_ir(raw_bytes: bytes | bytearray, width: int, height: int)
     else:
         arr = np.frombuffer(buf[:needed], dtype="<u2", count=w * h)
     return arr.reshape((h, w)).astype(np.uint16, copy=True)
+
+
+def unpack_epson_16bit_gray(raw_bytes: bytes | bytearray, width: int, height: int) -> np.ndarray:
+    """Unpack little-endian uint16 single-channel grayscale bytes into (height, width) uint16 array."""
+    return unpack_epson_16bit_ir(raw_bytes, width, height)
 
 
 def repair_esci2_block_packet_rotation(

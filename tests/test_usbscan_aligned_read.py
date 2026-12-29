@@ -76,6 +76,40 @@ class TestUsbScanAlignedRead(unittest.TestCase):
         tr.write(b"\x1cF")
         self.assertEqual(tr.flush_rx_buffer(), b"")
 
+    def test_usbscan_read_error_records_rx_buf_len_and_req_size(self) -> None:
+        from unittest.mock import patch
+        from epson_studio.transport import EpsonTransportError
+
+        class _PartialThenFailKernel32(_FakeKernel32):
+            def __init__(self) -> None:
+                super().__init__([b"B" * 65536])
+                self.calls = 0
+
+            def ReadFile(self, handle, buf, n_to_read: int, lp_got, overlapped) -> int:
+                self.calls += 1
+                if self.calls == 1:
+                    return super().ReadFile(handle, buf, n_to_read, lp_got, overlapped)
+                self.req_sizes.append(int(n_to_read))
+                return 0
+
+            def DeviceIoControl(self, *_args) -> int:
+                return 1
+
+            def CancelIoEx(self, *_args) -> int:
+                return 1
+
+        tr = EpsonUsbScanTransport()
+        fake = _PartialThenFailKernel32()
+        tr._k32 = fake
+        tr._handle = 1234
+        tr._max_packet_size = 512
+        with patch("epson_studio.transport.ctypes.get_last_error", return_value=121):
+            with self.assertRaises(EpsonTransportError) as ctx:
+                tr.read(100000, exact=True)
+        self.assertEqual(ctx.exception.winerror, 121)
+        self.assertEqual(ctx.exception.rx_buf_len, 65536)
+        self.assertEqual(ctx.exception.req_size, 34816)  # ceil(34464 / 512) * 512
+
     def test_large_read_caps_each_request_at_65536(self) -> None:
         chunk1 = b"1" * 65536
         chunk2 = b"2" * 65536

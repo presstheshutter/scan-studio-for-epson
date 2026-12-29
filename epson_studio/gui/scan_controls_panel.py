@@ -6,7 +6,7 @@ from typing import Any, Optional
 
 import cv2
 import numpy as np
-from PyQt5.QtCore import QEvent, QSettings, QSize, Qt
+from PyQt5.QtCore import QSettings, Qt
 from PyQt5.QtGui import QFont, QTextOption
 from PyQt5.QtWidgets import (
     QCheckBox,
@@ -31,42 +31,75 @@ from ..models import FrameBox, ScanResult
 from ..processing import RenderParams, _is_positive_film, develop_overview_preview, extract_strip_calibration
 from .export_controls import ExportSettingsGroup
 from .noritsu_pad import format_cmyd_compact
-from .theme import UI_FONT
+from .studio_widgets import ElidedLabel, SegmentedButtonBar
+from .theme import (
+    BG_PANEL,
+    BG_TITLEBAR,
+    BORDER_HAIRLINE,
+    TEXT_PRIMARY,
+    TEXT_SECONDARY,
+    UI_FONT,
+)
 
 
 class ScannerToolbarWidget(QFrame):
-    """Top connection/scanner-discovery toolbar for EpsonMainWindow."""
+    """Unified slim 36px top bar: scanner connection | 1/2 mode switcher | Zen/Connect/About."""
 
     def __init__(self, app_name: str, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
-        self.setStyleSheet("QFrame { background-color: #1c2029; border: 1px solid #2b3240; border-radius: 6px; }")
+        self.setObjectName("scannerToolbar")
+        self.setFixedHeight(38)
+        self.setStyleSheet(
+            f"QFrame#scannerToolbar {{ background-color: {BG_TITLEBAR}; border-bottom: 1px solid {BORDER_HAIRLINE}; }}"
+        )
         tb = QHBoxLayout(self)
-        tb.setContentsMargins(8, 5, 8, 5)
-        tb.setSpacing(6)
+        tb.setContentsMargins(10, 4, 10, 4)
+        tb.setSpacing(7)
 
         title = QLabel(app_name)
-        title.setFont(QFont(UI_FONT, 11, QFont.Bold))
-        title.setStyleSheet("color: #f8fafc; border: none;")
+        title.setFont(QFont(UI_FONT, 10, QFont.Bold))
+        title.setStyleSheet(f"color: {TEXT_PRIMARY}; border: none;")
         tb.addWidget(title)
 
         self.lbl_status = QLabel("● 미연결")
-        self.lbl_status.setStyleSheet("color: #94a3b8; border: none; font-weight: bold;")
+        self.lbl_status.setStyleSheet(f"color: {TEXT_SECONDARY}; border: none; font-weight: bold; font-size: 11px;")
         tb.addWidget(self.lbl_status)
 
         self.combo_scanner = QComboBox()
-        self.combo_scanner.setMinimumWidth(180)
-        tb.addWidget(self.combo_scanner, stretch=1)
+        self.combo_scanner.setFocusPolicy(Qt.ClickFocus)
+        self.combo_scanner.setMinimumWidth(140)
+        self.combo_scanner.setMaximumWidth(260)
+        tb.addWidget(self.combo_scanner)
 
         self.btn_refresh = QPushButton("새로고침")
+        self.btn_refresh.setStyleSheet("padding: 3px 7px; font-size: 11px;")
         tb.addWidget(self.btn_refresh)
 
         self.chk_sim = QCheckBox("시뮬레이션")
+        self.chk_sim.setStyleSheet("font-size: 11px;")
         tb.addWidget(self.chk_sim)
 
+        tb.addStretch(1)
+        self.tab_switcher = SegmentedButtonBar(
+            [("1. 평판 TPU", "0"), ("2. 프레임 현상", "1")],
+            parent=self,
+        )
+        tb.addWidget(self.tab_switcher)
+        tb.addStretch(1)
+
+        self.btn_zen = QPushButton("Zen (Tab)")
+        self.btn_zen.setCheckable(True)
+        self.btn_zen.setFocusPolicy(Qt.NoFocus)
+        self.btn_zen.setToolTip("좌/우 패널을 모두 접어 캔버스만 표시합니다 (Tab)")
+        self.btn_zen.setStyleSheet("padding: 3px 8px; font-size: 11px;")
+        tb.addWidget(self.btn_zen)
+
         self.btn_connect = QPushButton("연결 / 진단")
+        self.btn_connect.setStyleSheet("padding: 3px 8px; font-size: 11px;")
         tb.addWidget(self.btn_connect)
 
-        self.btn_about = QPushButton("정보 / 라이선스")
+        self.btn_about = QPushButton("정보")
+        self.btn_about.setStyleSheet("padding: 3px 8px; font-size: 11px;")
         tb.addWidget(self.btn_about)
 
     def set_busy(self, busy: bool) -> None:
@@ -87,6 +120,16 @@ class FlatbedActionBarWidget(QWidget):
         ("4×5 2매", "v700_4x5_2"),
         ("슬라이드 12컷", "v700_slide_12"),
     )
+    WIDE_PRESET_LABELS: dict[str, str] = {
+        "v700_35mm_12": "35mm 24컷",
+        "v700_120_6x45": "6×4.5 ×8",
+        "v700_120_6x6": "6×6 ×6",
+        "v700_120_6x7": "6×7 ×6",
+        "v700_120_6x9": "6×9 ×4",
+        "v700_120_6x10": "6×10 ×4",
+        "v700_4x5_2": "4×5 2매",
+        "v700_slide_12": "슬라이드 12컷",
+    }
 
     def __init__(self, on_preset, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
@@ -109,7 +152,7 @@ class FlatbedActionBarWidget(QWidget):
             "기본: 전체 프레임(다중 선택 시 선택 프레임만) · Shift+클릭: 선택 프레임만 맞춤"
         )
         lbl_inset = QLabel("여백:")
-        lbl_inset.setStyleSheet("color: #94a3b8; border: none;")
+        lbl_inset.setStyleSheet(f"color: {TEXT_SECONDARY}; border: none; font-size: 11px;")
         self.spin_auto_fit_inset = QDoubleSpinBox()
         self.spin_auto_fit_inset.setRange(0.0, 3.0)
         self.spin_auto_fit_inset.setSingleStep(0.1)
@@ -124,6 +167,12 @@ class FlatbedActionBarWidget(QWidget):
         self.btn_landscape.setToolTip(
             "프리뷰 보기 방향(가로/세로)은 90°/180° 회전 및 최종 저장 결과물의 기준 방향과 동일하게 연동됩니다."
         )
+        self.btn_flip_h = QPushButton("좌우 반전")
+        self.btn_flip_h.setCheckable(True)
+        self.btn_flip_h.setChecked(False)
+        self.btn_flip_h.setToolTip(
+            "유제면이 위로 향하게 ANR 글라스로 눌러 스캔할 때 프리뷰·현상·자동 저장 결과를 모두 좌우 반전합니다. (소스별 기억)"
+        )
         self.chk_overview_dev = QCheckBox("네거티브 반전 프리뷰")
         self.chk_overview_dev.setChecked(True)
         for w in (
@@ -133,6 +182,7 @@ class FlatbedActionBarWidget(QWidget):
             lbl_inset,
             self.spin_auto_fit_inset,
             self.btn_landscape,
+            self.btn_flip_h,
             self.chk_overview_dev,
         ):
             row1.addWidget(w)
@@ -154,7 +204,7 @@ class FlatbedActionBarWidget(QWidget):
         row2.setContentsMargins(0, 0, 0, 0)
         row2.setSpacing(6)
         lbl_preset = QLabel("홀더 프리셋:")
-        lbl_preset.setStyleSheet("color: #94a3b8; border: none;")
+        lbl_preset.setStyleSheet(f"color: {TEXT_SECONDARY}; border: none; font-size: 11px;")
         row2.addWidget(lbl_preset)
         self.preset_buttons: dict[str, QPushButton] = {}
         for lbl, key in self.PRESETS:
@@ -163,6 +213,12 @@ class FlatbedActionBarWidget(QWidget):
             btn.clicked.connect(lambda _=False, k=key: on_preset(k))
             self.preset_buttons[key] = btn
             row2.addWidget(btn)
+        self.chk_auto_fit_after_overview = QCheckBox("프리뷰 후 자동 맞춤")
+        self.chk_auto_fit_after_overview.setChecked(False)
+        self.chk_auto_fit_after_overview.setToolTip(
+            "평판 전체 프리뷰 스캔 완료 직후 현재 프레임들의 경계를 자동으로 맞춥니다."
+        )
+        row2.addWidget(self.chk_auto_fit_after_overview)
         row2.addStretch(1)
         outer.addLayout(row2)
 
@@ -172,71 +228,28 @@ class FlatbedActionBarWidget(QWidget):
         self.btn_focus_cal.setEnabled((not self._busy) and self._focus_cal_supported)
         self.btn_auto_fit.setEnabled(not self._busy)
         self.spin_auto_fit_inset.setEnabled(not self._busy)
+        self.chk_auto_fit_after_overview.setEnabled(not self._busy)
 
     def apply_source_optics(self, optics: EpsonOpticsInfo) -> None:
-        self._focus_cal_supported = str(optics.option_unit or "tpu").strip().lower() == "tpu"
+        is_tpu1 = str(optics.option_unit or "tpu").strip().lower() == "tpu"
+        self._focus_cal_supported = is_tpu1
         self.btn_focus_cal.setEnabled((not self._busy) and self._focus_cal_supported)
         self.btn_focus_cal.setToolTip(
             "TPU1 필름 홀더(6400 DPI 렌즈)의 최적 초점 높이를 측정합니다."
             if self._focus_cal_supported
             else "홀더 높이 포커스 캘리브레이션은 TPU1 필름 홀더 모드(6400 DPI 렌즈)에서만 지원됩니다."
         )
-
-
-class ElidedLabel(QLabel):
-    """Single-line label that elides long text without expanding its parent layout."""
-
-    def __init__(
-        self,
-        text: str = "",
-        elide_mode: Qt.TextElideMode = Qt.ElideRight,
-        parent: Optional[QWidget] = None,
-    ) -> None:
-        super().__init__(parent)
-        self._full_text = str(text or "")
-        self._elide_mode = elide_mode
-        self.setWordWrap(False)
-        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
-        self.setMinimumWidth(0)
-        self._apply_elided_text()
-
-    def fullText(self) -> str:
-        return self._full_text
-
-    def setText(self, text: str) -> None:
-        self._full_text = str(text or "")
-        self._apply_elided_text()
-
-    def sizeHint(self) -> QSize:
-        sh = super().sizeHint()
-        return QSize(0, max(sh.height(), self.fontMetrics().height() + 2))
-
-    def minimumSizeHint(self) -> QSize:
-        sh = super().minimumSizeHint()
-        return QSize(0, max(sh.height(), self.fontMetrics().height() + 2))
-
-    def resizeEvent(self, event) -> None:
-        super().resizeEvent(event)
-        self._apply_elided_text()
-
-    def changeEvent(self, event) -> None:
-        super().changeEvent(event)
-        if event.type() in (QEvent.FontChange, QEvent.StyleChange):
-            self._apply_elided_text()
-
-    def _apply_elided_text(self) -> None:
-        single_line = " ".join(self._full_text.splitlines()).strip()
-        avail = max(0, self.contentsRect().width())
-        if avail > 0 and single_line:
-            shown = self.fontMetrics().elidedText(single_line, self._elide_mode, avail)
-        else:
-            shown = single_line
-        super().setText(shown)
-        self.setToolTip(self._full_text if shown != single_line else "")
+        for base_lbl, key in self.PRESETS:
+            btn = self.preset_buttons.get(key)
+            if btn is None:
+                continue
+            lbl = base_lbl if is_tpu1 else self.WIDE_PRESET_LABELS.get(key, base_lbl)
+            btn.setText(lbl)
+            btn.setToolTip(f"{lbl} {'홀더' if is_tpu1 else '광폭 2열'} 프레임 배치 불러오기")
 
 
 class ScanControlsPanel(QWidget):
-    """Right sidebar housing scan source/film/DPI/IR, export settings, actions, and logs."""
+    """Left full-height rail housing scan source/film/DPI/IR, export settings, actions, and logs."""
 
     def __init__(
         self,
@@ -249,10 +262,11 @@ class ScanControlsPanel(QWidget):
 
     def _build_ui(self, initial_output_dir: str, settings: Optional[QSettings]) -> None:
         self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Expanding)
-        self.setMinimumWidth(240)
+        self.setMinimumWidth(220)
+        self.setStyleSheet(f"ScanControlsPanel {{ background-color: {BG_PANEL}; }}")
         lay = QVBoxLayout(self)
         lay.setContentsMargins(6, 6, 6, 6)
-        lay.setSpacing(8)
+        lay.setSpacing(6)
 
         grp_scan = QGroupBox("스캔 설정")
         grp_scan.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
@@ -614,7 +628,7 @@ def build_about_html(app_name: str, version: str) -> str:
         '• <b>자발적 후원 (Ko-fi):</b> <a href="https://ko-fi.com/presstheshutter" '
         'style="color:#93c5fd;">ko-fi.com/presstheshutter</a>'
         "</p>"
-        '<p style="color:#94a3b8;">'
+        '<p style="color:#9a9a9a;">'
         "※ 본 프로젝트는 여가 시간에 유지보수하는 독립 오픈소스 소프트웨어(AS-IS)이며, "
         "제조사명(Epson 등)은 하드웨어 호환성 식별 목적으로만 사용됩니다."
         "</p>"

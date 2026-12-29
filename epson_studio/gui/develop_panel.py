@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Tab 2 real-time non-destructive develop, Noritsu CMY+D, fine rotation & IR panel."""
+"""Tab 2 Proposal C (Zero-Scroll Pro Lab) non-destructive develop, Noritsu CMY+D & IR panel."""
 from __future__ import annotations
 
 from dataclasses import replace
@@ -7,13 +7,13 @@ from typing import Optional
 
 import numpy as np
 from PyQt5.QtCore import QSignalBlocker, Qt, QTimer, pyqtSignal
-from PyQt5.QtGui import QImage, QPixmap
+from PyQt5.QtGui import QFont, QImage, QPixmap
 from PyQt5.QtWidgets import (
     QComboBox, QFrame, QHBoxLayout, QLabel, QPushButton, QScrollArea,
-    QSizePolicy, QVBoxLayout, QWidget,
+    QSizePolicy, QSplitter, QVBoxLayout, QWidget,
 )
 
-from ..frame_geometry import compute_effective_rotation_deg
+from ..frame_geometry import compute_effective_flip_horizontal, compute_effective_rotation_deg
 from ..models import ScanResult
 from ..processing import RenderParams
 from .develop_controls import (
@@ -23,15 +23,39 @@ from .develop_controls import (
     contrast_slider_to_param,
 )
 from .histogram_widget import HistogramWidget
-from .noritsu_pad import COLOR_LOCK_BTN_STYLE, NoritsuKeypadWidget, apply_cmyd_delta, format_color_lock_label
+from .noritsu_pad import (
+    COLOR_LOCK_BTN_STYLE,
+    NoritsuKeypadWidget,
+    apply_cmyd_delta,
+    format_cmyd_compact,
+    format_color_lock_label,
+    has_slider_adjustments,
+)
 from .preview_view import DevelopPreviewCanvas, PreviewZoomBar
+from .studio_widgets import CompactLogMirrorWidget, FilmstripBarWidget, SegmentedButtonBar
+from .theme import (
+    BG_PANEL,
+    BORDER_HAIRLINE,
+    MONO_FONT,
+    STATUS_WARN,
+    TEXT_SECONDARY,
+)
 from .workers import DevelopPreviewWorker
 
 _PLACEHOLDER_TEXT = "Tab 1에서 프레임을 스캔하면 여기에 현상 결과가 표시됩니다."
 
 
+def _is_frame_modified(params: RenderParams) -> bool:
+    return bool(
+        format_cmyd_compact(params)
+        or has_slider_adjustments(params)
+        or int(params.rotation_deg) % 360 != 0
+        or abs(float(getattr(params, "fine_rotation_deg", 0.0) or 0.0)) >= 0.05
+    )
+
+
 class DevelopPanel(QWidget):
-    """Tab 2 panel for non-destructive C-41/B&W/Slide develop, Noritsu CMY+D, rotation & IR."""
+    """Tab 2 Zero-Scroll Pro Lab: Left sliders | Center 4-mode canvas & filmstrip | Right console."""
 
     paramsChanged = pyqtSignal(int)
     exportFrameRequested = pyqtSignal(int)
@@ -46,6 +70,9 @@ class DevelopPanel(QWidget):
         self._preview_gen = 0
         self._updating = False
         self._preview_landscape: bool = True
+        self._preview_flip_horizontal: bool = False
+        self._zen_mode: bool = False
+        self._last_view_mode: str = "result"
 
         self._preview_worker = DevelopPreviewWorker(parent=self)
         self._preview_worker.previewReady.connect(self._on_preview_ready)
@@ -90,6 +117,7 @@ class DevelopPanel(QWidget):
 
     def set_params(self, frame_idx: int, params: RenderParams) -> None:
         self._params[frame_idx] = replace(params)
+        self._filmstrip.set_frame_modified(frame_idx, _is_frame_modified(self._params[frame_idx]))
         if self.current_frame_idx() == frame_idx:
             self._sync_controls_from_current()
             if frame_idx in self._frames:
@@ -103,6 +131,7 @@ class DevelopPanel(QWidget):
         cur = self._params.get(frame_idx, replace(self._default_params))
         updated = apply_cmyd_delta(cur, axis, delta)
         self._params[frame_idx] = updated
+        self._filmstrip.set_frame_modified(frame_idx, _is_frame_modified(updated))
         if self.current_frame_idx() == frame_idx:
             self._sync_controls_from_current()
             if frame_idx in self._frames:
@@ -117,6 +146,7 @@ class DevelopPanel(QWidget):
         cur = self._params.get(frame_idx, replace(self._default_params))
         updated = replace(cur, rotation_deg=(int(cur.rotation_deg) + int(delta_deg)) % 360)
         self._params[frame_idx] = updated
+        self._filmstrip.set_frame_modified(frame_idx, _is_frame_modified(updated))
         if self.current_frame_idx() == frame_idx:
             self._sync_controls_from_current()
             if frame_idx in self._frames:
@@ -143,93 +173,60 @@ class DevelopPanel(QWidget):
     def _current_frame_idx(self) -> Optional[int]:
         return self.current_frame_idx()
 
+    def set_zen_mode(self, enabled: bool) -> None:
+        self._zen_mode = bool(enabled)
+        self._left_rail.setVisible(not self._zen_mode)
+        self._right_rail.setVisible(not self._zen_mode)
+        self._filmstrip.setVisible(not self._zen_mode)
+
+    def toggle_clipping(self) -> None:
+        self._btn_clipping.setChecked(not self._btn_clipping.isChecked())
+
+    def set_hold_before(self, active: bool) -> None:
+        self._preview.set_hold_before(bool(active))
+
+    def append_log_mirror(self, msg: str) -> None:
+        self._log_mirror.append_log(msg)
+
+    def set_status_mirror(self, msg: str) -> None:
+        self._log_mirror.set_status(msg)
+
     def clear(self) -> None:
         self._frames.clear()
         self._params.clear()
         self._exit_straighten_mode()
+        self._filmstrip.clear()
         self._refresh_combo()
         self._preview.set_pixmap(None)
+        self._preview.set_before_pixmap(None)
         self._preview.set_placeholder_text(_PLACEHOLDER_TEXT)
         self._lbl_meta.setText("스캔 대기 중")
         self._lbl_meta.setToolTip("")
         self._histogram.set_image(None)
 
     def _build_ui(self) -> None:
-        lay = QHBoxLayout(self)
-        lay.setContentsMargins(8, 8, 8, 8)
-        lay.setSpacing(10)
+        outer = QHBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
 
-        left = QVBoxLayout()
-        left.setSpacing(6)
-        top = QHBoxLayout()
-        top.setSpacing(6)
-        top.addWidget(QLabel("프레임:"))
-        self._combo_frame = QComboBox()
-        self._combo_frame.setMinimumWidth(72)
-        self._combo_frame.currentIndexChanged.connect(self._on_frame_selected)
-        top.addWidget(self._combo_frame)
+        self._dev_splitter = QSplitter(Qt.Horizontal)
+        self._dev_splitter.setChildrenCollapsible(False)
+        outer.addWidget(self._dev_splitter)
 
-        top.addWidget(QLabel("채널:"))
-        self._combo_view = QComboBox()
-        self._combo_view.addItem("결과 (현상 + IR)", "result")
-        self._combo_view.addItem("원본 네거티브", "negative")
-        self._combo_view.addItem("IR 먼지 마스크", "ir_mask")
-        self._combo_view.currentIndexChanged.connect(lambda _: self.refresh_preview())
-        top.addWidget(self._combo_view)
-
-        self._btn_straighten = QPushButton("직선 수평 보정")
-        self._btn_straighten.setCheckable(True)
-        self._btn_straighten.setToolTip("프리뷰 위에서 수평/수직 기준선을 드래그해 미세 기울기를 자동 보정합니다.")
-        self._btn_straighten.setStyleSheet(
-            "QPushButton:checked { background-color: #d97706; border-color: #fbbf24; color: #0f172a; font-weight: bold; }"
+        # ---- Left Rail: Orientation + Develop & IR Sliders ----
+        self._left_rail = QScrollArea()
+        self._left_rail.setWidgetResizable(True)
+        self._left_rail.setFrameShape(QFrame.NoFrame)
+        self._left_rail.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self._left_rail.setMinimumWidth(232)
+        self._left_rail.setStyleSheet(
+            f"QScrollArea {{ background-color: {BG_PANEL}; border-right: 1px solid {BORDER_HAIRLINE}; }}"
         )
-        self._btn_straighten.toggled.connect(self._on_straighten_toggled)
-        top.addWidget(self._btn_straighten)
-        self._btn_color_lock = QPushButton(format_color_lock_label(False))
-        self._btn_color_lock.setCheckable(True)
-        self._btn_color_lock.setStyleSheet(COLOR_LOCK_BTN_STYLE)
-        self._btn_color_lock.setToolTip("홀더 전체 기준 필름 베이스·농도·화이트밸런스를 모든 컷에 동일 적용합니다.")
-        self._btn_color_lock.toggled.connect(self.colorLockToggled.emit)
-        top.addWidget(self._btn_color_lock)
-        top.addStretch(1)
-        self._zoom_bar = PreviewZoomBar()
-        top.addWidget(self._zoom_bar)
-        left.addLayout(top)
-
-        self._lbl_meta = QLabel("스캔 대기 중")
-        self._lbl_meta.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
-        self._lbl_meta.setStyleSheet("color: #94a3b8; padding: 0 2px;")
-        left.addWidget(self._lbl_meta)
-
-        self._preview = DevelopPreviewCanvas(_PLACEHOLDER_TEXT)
-        self._preview.straightenAngleChosen.connect(self._on_straighten_angle_chosen)
-        self._preview.zoomChanged.connect(self._zoom_bar.set_zoom_label)
-        self._zoom_bar.btn_fit.clicked.connect(self._preview.set_zoom_fit)
-        self._zoom_bar.btn_out.clicked.connect(lambda: self._preview.zoom_by(1.0 / 1.2))
-        self._zoom_bar.btn_in.clicked.connect(lambda: self._preview.zoom_by(1.2))
-        self._zoom_bar.btn_1to1.clicked.connect(self._preview.set_zoom_one_to_one)
-        left.addWidget(self._preview, stretch=1)
-        lay.addLayout(left, stretch=3)
-
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setFrameShape(QFrame.NoFrame)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        scroll.setFixedWidth(308)
-
-        right_inner = QWidget()
-        right = QVBoxLayout(right_inner)
-        right.setContentsMargins(2, 0, 6, 4)
-        right.setSpacing(6)
-
-        self._histogram = HistogramWidget()
-        self._histogram.setMinimumHeight(105)
-        right.addWidget(self._histogram)
-
-        self._noritsu_pad = NoritsuKeypadWidget()
-        self._noritsu_pad.adjusted.connect(self._on_noritsu_adjusted)
-        self._noritsu_pad.resetRequested.connect(self._on_noritsu_reset)
-        right.addWidget(self._noritsu_pad)
+        left_inner = QWidget()
+        left_inner.setStyleSheet(f"background-color: {BG_PANEL};")
+        left_lay = QVBoxLayout(left_inner)
+        left_lay.setContentsMargins(8, 8, 8, 8)
+        left_lay.setSpacing(8)
 
         grp_orient, ow = build_orient_group(
             self._rotate,
@@ -242,7 +239,7 @@ class DevelopPanel(QWidget):
         self._sld_fine = ow["sld_fine"]
         self._spin_fine = ow["spin_fine"]
         self._combo_border = ow["combo_border"]
-        right.addWidget(grp_orient)
+        left_lay.addWidget(grp_orient)
 
         grp_dev, dw = build_develop_group(
             lambda: self._on_controls_edited(debounced=True),
@@ -265,7 +262,127 @@ class DevelopPanel(QWidget):
         self._lbl_ir = dw["lbl_ir"]
         self._refresh_dev_labels = dw["refresh_labels"]
         self._chk_ir = dw["chk_ir"]
-        right.addWidget(grp_dev)
+        left_lay.addWidget(grp_dev)
+        left_lay.addStretch(1)
+        self._left_rail.setWidget(left_inner)
+        self._dev_splitter.addWidget(self._left_rail)
+
+        # ---- Center Stage: Segmented Top Bar + Canvas + Filmstrip ----
+        self._center_stage = QWidget()
+        self._center_stage.setMinimumWidth(420)
+        center = QVBoxLayout(self._center_stage)
+        center.setContentsMargins(0, 0, 0, 0)
+        center.setSpacing(0)
+
+        top_bar = QFrame()
+        top_bar.setStyleSheet(
+            f"QFrame {{ background-color: {BG_PANEL}; border-bottom: 1px solid {BORDER_HAIRLINE}; }}"
+        )
+        top = QHBoxLayout(top_bar)
+        top.setContentsMargins(8, 5, 8, 5)
+        top.setSpacing(6)
+
+        self._combo_frame = QComboBox()
+        self._combo_frame.setFixedWidth(64)
+        self._combo_frame.setStyleSheet(f"font-family: '{MONO_FONT}'; font-size: 11px;")
+        self._combo_frame.currentIndexChanged.connect(self._on_frame_selected)
+        top.addWidget(self._combo_frame)
+
+        # Hidden legacy-compatible combo synced bidirectionally with 4-mode segmented bar
+        self._combo_view = QComboBox()
+        self._combo_view.addItem("AFTER (현상 + IR)", "result")
+        self._combo_view.addItem("BEFORE (기준 현상)", "before")
+        self._combo_view.addItem("원본 네거티브", "negative")
+        self._combo_view.addItem("IR 먼지 마스크", "ir_mask")
+        self._combo_view.setVisible(False)
+        self._combo_view.currentIndexChanged.connect(self._on_view_combo_changed)
+        top.addWidget(self._combo_view)
+
+        self._view_seg = SegmentedButtonBar(
+            [
+                ("AFTER", "result"),
+                ("BEFORE", "before"),
+                ("NEG", "negative"),
+                ("IR MASK", "ir_mask"),
+            ]
+        )
+        self._view_seg.valueChanged.connect(self._on_view_seg_changed)
+        top.addWidget(self._view_seg)
+
+        self._btn_split = QPushButton("SPLIT")
+        self._btn_split.setCheckable(True)
+        self._btn_split.setStyleSheet("padding: 3px 8px; font-size: 11px;")
+        self._btn_split.setToolTip("사진 위 세로선을 좌우로 드래그해 BEFORE / AFTER 비교")
+        self._btn_split.toggled.connect(self._on_split_toggled)
+        top.addWidget(self._btn_split)
+
+        self._btn_clipping = QPushButton("클리핑 J")
+        self._btn_clipping.setCheckable(True)
+        self._btn_clipping.setStyleSheet("padding: 3px 7px; font-size: 11px;")
+        self._btn_clipping.setToolTip("암부(파랑)/명부(빨강) 클리핑 경고 토글 (단축키 J)")
+        self._btn_clipping.toggled.connect(self._preview_clipping_toggled)
+        top.addWidget(self._btn_clipping)
+
+        self._btn_straighten = QPushButton("수평 보정")
+        self._btn_straighten.setCheckable(True)
+        self._btn_straighten.setStyleSheet("padding: 3px 7px; font-size: 11px;")
+        self._btn_straighten.setToolTip("프리뷰 위에서 수평/수직 기준선을 드래그해 미세 기울기를 자동 보정합니다.")
+        self._btn_straighten.toggled.connect(self._on_straighten_toggled)
+        top.addWidget(self._btn_straighten)
+
+        self._btn_color_lock = QPushButton(format_color_lock_label(False))
+        self._btn_color_lock.setCheckable(True)
+        self._btn_color_lock.setStyleSheet(COLOR_LOCK_BTN_STYLE)
+        self._btn_color_lock.setToolTip("홀더 전체 기준 필름 베이스·농도·화이트밸런스를 모든 컷에 동일 적용합니다.")
+        self._btn_color_lock.toggled.connect(self.colorLockToggled.emit)
+        top.addWidget(self._btn_color_lock)
+
+        top.addStretch(1)
+        self._zoom_bar = PreviewZoomBar()
+        top.addWidget(self._zoom_bar)
+        center.addWidget(top_bar)
+
+        self._lbl_meta = QLabel("스캔 대기 중")
+        self._lbl_meta.setFont(QFont(MONO_FONT, 8))
+        self._lbl_meta.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self._lbl_meta.setStyleSheet(f"color: {TEXT_SECONDARY}; background-color: #171717; padding: 3px 10px 0px 10px;")
+        center.addWidget(self._lbl_meta)
+
+        self._preview = DevelopPreviewCanvas(_PLACEHOLDER_TEXT)
+        self._preview.straightenAngleChosen.connect(self._on_straighten_angle_chosen)
+        self._preview.zoomChanged.connect(self._zoom_bar.set_zoom_label)
+        self._zoom_bar.btn_fit.clicked.connect(self._preview.set_zoom_fit)
+        self._zoom_bar.btn_out.clicked.connect(lambda: self._preview.zoom_by(1.0 / 1.2))
+        self._zoom_bar.btn_in.clicked.connect(lambda: self._preview.zoom_by(1.2))
+        self._zoom_bar.btn_1to1.clicked.connect(self._preview.set_zoom_one_to_one)
+        center.addWidget(self._preview, stretch=1)
+
+        self._filmstrip = FilmstripBarWidget()
+        self._filmstrip.frameSelected.connect(self._on_filmstrip_selected)
+        center.addWidget(self._filmstrip)
+        self._dev_splitter.addWidget(self._center_stage)
+
+        # ---- Right Rail: Histogram + Noritsu CMY+D + Export + Compact Log ----
+        self._right_rail = QFrame()
+        self._right_rail.setMinimumWidth(256)
+        self._right_rail.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Expanding)
+        self._right_rail.setStyleSheet(
+            f"QFrame#devRightRail {{ background-color: {BG_PANEL}; border-left: 1px solid {BORDER_HAIRLINE}; }}"
+        )
+        self._right_rail.setObjectName("devRightRail")
+        right = QVBoxLayout(self._right_rail)
+        right.setContentsMargins(8, 8, 8, 8)
+        right.setSpacing(7)
+
+        self._histogram = HistogramWidget()
+        self._histogram.setMinimumHeight(98)
+        self._histogram.setMaximumHeight(112)
+        right.addWidget(self._histogram)
+
+        self._noritsu_pad = NoritsuKeypadWidget()
+        self._noritsu_pad.adjusted.connect(self._on_noritsu_adjusted)
+        self._noritsu_pad.resetRequested.connect(self._on_noritsu_reset)
+        right.addWidget(self._noritsu_pad)
 
         btn_save_cur = QPushButton("현재 프레임 저장")
         btn_save_cur.setObjectName("primaryBtn")
@@ -276,21 +393,76 @@ class DevelopPanel(QWidget):
         btn_save_all.clicked.connect(self._on_export_all)
         right.addWidget(btn_save_all)
 
-        right.addStretch(1)
-        scroll.setWidget(right_inner)
-        lay.addWidget(scroll)
+        self._log_mirror = CompactLogMirrorWidget()
+        right.addWidget(self._log_mirror, stretch=1)
+        self._dev_splitter.addWidget(self._right_rail)
+
+        self._dev_splitter.setStretchFactor(0, 0)
+        self._dev_splitter.setStretchFactor(1, 1)
+        self._dev_splitter.setStretchFactor(2, 0)
+        self._dev_splitter.setSizes([254, 800, 282])
+
+    def _on_view_seg_changed(self, value: str) -> None:
+        idx = self._combo_view.findData(value)
+        if idx >= 0:
+            with QSignalBlocker(self._combo_view):
+                self._combo_view.setCurrentIndex(idx)
+        if value != "result" and self._btn_split.isChecked():
+            with QSignalBlocker(self._btn_split):
+                self._btn_split.setChecked(False)
+            self._preview.set_split_mode(False)
+        self.refresh_preview()
+
+    def _on_view_combo_changed(self) -> None:
+        val = str(self._combo_view.currentData() or "result")
+        self._view_seg.set_value(val, emit=False)
+        if val != "result" and self._btn_split.isChecked():
+            with QSignalBlocker(self._btn_split):
+                self._btn_split.setChecked(False)
+            self._preview.set_split_mode(False)
+        self.refresh_preview()
+
+    def _on_split_toggled(self, checked: bool) -> None:
+        if checked:
+            if str(self._combo_view.currentData() or "result") != "result":
+                self._view_seg.set_value("result", emit=False)
+                with QSignalBlocker(self._combo_view):
+                    self._combo_view.setCurrentIndex(self._combo_view.findData("result"))
+            with QSignalBlocker(self._btn_straighten):
+                self._btn_straighten.setChecked(False)
+            self._preview.set_straighten_mode(False)
+            self._preview.set_split_mode(True)
+            self.refresh_preview()
+        else:
+            self._preview.set_split_mode(False)
+
+    def _preview_clipping_toggled(self, checked: bool) -> None:
+        self._preview.set_clipping_overlay(bool(checked))
+
+    def _on_filmstrip_selected(self, frame_idx: int) -> None:
+        pos = self._combo_frame.findData(int(frame_idx))
+        if pos >= 0:
+            self._combo_frame.setCurrentIndex(pos)
 
     def _refresh_combo(self, select_idx: Optional[int] = None) -> None:
         self._combo_frame.blockSignals(True)
         prev = select_idx if select_idx is not None else self.current_frame_idx()
         self._combo_frame.clear()
-        for fidx in sorted(self._frames.keys()):
+        frame_ids = sorted(self._frames.keys())
+        for fidx in frame_ids:
             self._combo_frame.addItem(f"F{fidx}", fidx)
+        chosen: Optional[int] = None
         if prev is not None:
             pos = self._combo_frame.findData(prev)
             if pos >= 0:
                 self._combo_frame.setCurrentIndex(pos)
+                chosen = int(prev)
+        elif frame_ids:
+            self._combo_frame.setCurrentIndex(0)
+            chosen = frame_ids[0]
         self._combo_frame.blockSignals(False)
+        mods = {fid: _is_frame_modified(self.get_params(fid)) for fid in frame_ids}
+        self._filmstrip.set_frames(frame_ids, chosen, modified_map=mods)
         self._sync_controls_from_current()
 
     def _sync_controls_from_current(self) -> None:
@@ -325,10 +497,15 @@ class DevelopPanel(QWidget):
 
     def _on_frame_selected(self) -> None:
         self._exit_straighten_mode()
+        self._filmstrip.set_selected(self.current_frame_idx())
         self._sync_controls_from_current()
         self.refresh_preview()
 
     def _on_straighten_toggled(self, checked: bool) -> None:
+        if checked and self._btn_split.isChecked():
+            with QSignalBlocker(self._btn_split):
+                self._btn_split.setChecked(False)
+            self._preview.set_split_mode(False)
         self._preview.set_straighten_mode(bool(checked))
 
     def _on_straighten_angle_chosen(self, delta: float) -> None:
@@ -340,6 +517,7 @@ class DevelopPanel(QWidget):
         cur = self._params.get(fidx, replace(self._default_params))
         new_fine = round(max(-15.0, min(15.0, float(cur.fine_rotation_deg) + float(delta))), 1)
         self._params[fidx] = replace(cur, fine_rotation_deg=new_fine)
+        self._filmstrip.set_frame_modified(fidx, _is_frame_modified(self._params[fidx]))
         self._sync_controls_from_current()
         self.paramsChanged.emit(fidx)
         self.refresh_preview()
@@ -364,6 +542,7 @@ class DevelopPanel(QWidget):
             return
         cur = self._params.get(fidx, replace(self._default_params))
         self._params[fidx] = replace(cur, fine_rotation_deg=0.0)
+        self._filmstrip.set_frame_modified(fidx, _is_frame_modified(self._params[fidx]))
         self._sync_controls_from_current()
         self.paramsChanged.emit(fidx)
         self.refresh_preview()
@@ -385,7 +564,7 @@ class DevelopPanel(QWidget):
         if fidx is None:
             return
         cur = self._params.get(fidx, self._default_params)
-        self._params[fidx] = replace(
+        updated = replace(
             cur,
             exposure_ev=self._sld_exp.value() / 100.0,
             contrast=contrast_slider_to_param(self._sld_con.value()),
@@ -399,6 +578,8 @@ class DevelopPanel(QWidget):
             fine_rotation_deg=round(float(self._spin_fine.value()), 1),
             rotation_crop_mode=str(self._combo_border.currentData() or "black_fill"),
         )
+        self._params[fidx] = updated
+        self._filmstrip.set_frame_modified(fidx, _is_frame_modified(updated))
         self.paramsChanged.emit(fidx)
         if debounced:
             self._debounce.start()
@@ -417,6 +598,7 @@ class DevelopPanel(QWidget):
             self._sync_controls_from_current()
             return
         self._params[fidx] = replace(self._default_params)
+        self._filmstrip.set_frame_modified(fidx, False)
         self._sync_controls_from_current()
         self.paramsChanged.emit(fidx)
         self.refresh_preview()
@@ -437,11 +619,23 @@ class DevelopPanel(QWidget):
         self._preview_landscape = val
         self.refresh_preview()
 
+    def set_preview_flip_horizontal(self, flip_horizontal: bool) -> None:
+        val = bool(flip_horizontal)
+        if val == self._preview_flip_horizontal:
+            return
+        self._preview_flip_horizontal = val
+        self.refresh_preview()
+
     def effective_params(self, frame_idx: int) -> RenderParams:
-        """Return RenderParams with Tab 1 preview orientation folded into rotation_deg."""
+        """Return RenderParams with Tab 1 preview orientation & mirror folded in."""
         p = self.get_params(frame_idx)
-        eff_rot = compute_effective_rotation_deg(p.rotation_deg, self._preview_landscape)
-        return replace(p, rotation_deg=eff_rot)
+        eff_rot = compute_effective_rotation_deg(
+            p.rotation_deg,
+            self._preview_landscape,
+            self._preview_flip_horizontal,
+        )
+        eff_flip = compute_effective_flip_horizontal(p.flip_horizontal, self._preview_flip_horizontal)
+        return replace(p, rotation_deg=eff_rot, flip_horizontal=eff_flip)
 
     def refresh_preview(self) -> None:
         fidx = self.current_frame_idx()
@@ -450,6 +644,7 @@ class DevelopPanel(QWidget):
         res = self._frames[fidx]
         p = self.effective_params(fidx)
         view_mode = str(self._combo_view.currentData() or "result")
+        self._last_view_mode = view_mode
         lens = str(getattr(res, "active_lens", "") or "TPU1 6400 DPI")
         focus_mm = float(getattr(res, "focus_plane_mm", 3.0))
         lock_tag = " · 컬러잠금" if p.locked_calibration is not None else ""
@@ -458,6 +653,14 @@ class DevelopPanel(QWidget):
         self._lbl_meta.setToolTip(meta_txt)
         self._preview_gen += 1
         self._preview_worker.enqueue(self._preview_gen, fidx, res.rgb, res.ir, res.dpi, p, view_mode)
+
+    @staticmethod
+    def _array_to_qimage(arr: np.ndarray) -> QImage:
+        contig = np.ascontiguousarray(arr, dtype=np.uint8)
+        if contig.ndim == 2:
+            contig = np.ascontiguousarray(np.stack([contig, contig, contig], axis=-1), dtype=np.uint8)
+        h, w, c = contig.shape
+        return QImage(contig.data, w, h, w * c, QImage.Format_RGB888).copy()
 
     def _on_preview_ready(
         self,
@@ -473,7 +676,8 @@ class DevelopPanel(QWidget):
             self._preview.set_pixmap(None)
             self._preview.set_placeholder_text(f"프리뷰 오류: {err}")
             return
-        ir_label = (info or {}).get("ir_label")
+        info_d = info or {}
+        ir_label = info_d.get("ir_label")
         if ir_label and fidx in self._frames:
             res = self._frames[fidx]
             p = self.get_params(fidx)
@@ -483,13 +687,23 @@ class DevelopPanel(QWidget):
             meta_txt = f"F{fidx} · {res.width_px}×{res.height_px}px · {res.dpi} DPI · {lens} ({focus_mm:.1f}mm){lock_tag} · {ir_label}"
             self._lbl_meta.setText(meta_txt)
             self._lbl_meta.setToolTip(meta_txt)
-            color = "#f59e0b" if ">22%" in str(ir_label) else "#94a3b8"
-            self._lbl_meta.setStyleSheet(f"color: {color}; padding: 0 2px;")
+            color = STATUS_WARN if ">22%" in str(ir_label) else TEXT_SECONDARY
+            self._lbl_meta.setStyleSheet(f"color: {color}; background-color: #171717; padding: 3px 10px 0px 10px;")
         else:
-            self._lbl_meta.setStyleSheet("color: #94a3b8; padding: 0 2px;")
-        arr = np.ascontiguousarray(disp, dtype=np.uint8)
-        h, w, c = arr.shape
-        qimg = QImage(arr.data, w, h, w * c, QImage.Format_RGB888).copy()
-        self._preview.set_pixmap(QPixmap.fromImage(qimg))
-        is_gray = self.get_params(fidx).film_type == "bw_negative" or str(self._combo_view.currentData()) == "ir_mask"
-        self._histogram.set_image(arr, is_grayscale=is_gray)
+            self._lbl_meta.setStyleSheet(f"color: {TEXT_SECONDARY}; background-color: #171717; padding: 3px 10px 0px 10px;")
+
+        qimg = self._array_to_qimage(disp)
+        pix = QPixmap.fromImage(qimg)
+        self._preview.set_pixmap(pix)
+        self._preview.set_display_image(qimg)
+
+        before_disp = info_d.get("before_disp")
+        if before_disp is not None:
+            b_qimg = self._array_to_qimage(before_disp)
+            self._preview.set_before_pixmap(QPixmap.fromImage(b_qimg))
+
+        view_mode = str(self._combo_view.currentData() or "result")
+        if view_mode == "result":
+            self._filmstrip.set_frame_thumbnail(fidx, pix)
+        is_gray = self.get_params(fidx).film_type == "bw_negative" or view_mode == "ir_mask"
+        self._histogram.set_image(np.ascontiguousarray(disp, dtype=np.uint8), is_grayscale=is_gray)

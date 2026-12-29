@@ -50,14 +50,14 @@ class SharpnessChartWidget(QWidget):
     def paintEvent(self, event) -> None:
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing, True)
-        p.fillRect(self.rect(), QColor("#111622"))
+        p.fillRect(self.rect(), QColor("#181818"))
 
         plot = QRectF(52, 20, max(60, self.width() - 72), max(60, self.height() - 52))
-        p.setPen(QPen(QColor("#334155"), 1.0))
+        p.setPen(QPen(QColor("#333333"), 1.0))
         p.drawRect(plot)
 
         if not self._points:
-            p.setPen(QColor("#94a3b8"))
+            p.setPen(QColor("#9a9a9a"))
             p.drawText(plot, Qt.AlignCenter, "홀더 높이를 변경하며 100% 크롭 스캔을 실행하면\n선예도 곡선이 여기에 표시됩니다.")
             return
 
@@ -74,9 +74,9 @@ class SharpnessChartWidget(QWidget):
         for i in range(5):
             frac = i / 4.0
             gy = plot.bottom() - frac * plot.height()
-            p.setPen(QPen(QColor("#1e293b"), 1.0))
+            p.setPen(QPen(QColor("#292929"), 1.0))
             p.drawLine(QPointF(plot.left(), gy), QPointF(plot.right(), gy))
-            p.setPen(QColor("#94a3b8"))
+            p.setPen(QColor("#9a9a9a"))
             val = y_min + frac * (y_max - y_min)
             p.drawText(QRectF(2, gy - 8, 46, 16), Qt.AlignRight | Qt.AlignVCenter, f"{val:.1f}")
 
@@ -90,27 +90,27 @@ class SharpnessChartWidget(QWidget):
             path = QPainterPath(pts_px[0])
             for q in pts_px[1:]:
                 path.lineTo(q)
-            p.setPen(QPen(QColor("#38bdf8"), 2.0))
+            p.setPen(QPen(QColor("#d0d0d0"), 2.0))
             p.drawPath(path)
 
         best = find_best_focus_measurement(self._points)
         for pt, px in zip(self._points, pts_px):
             is_best = best is not None and pt is best
-            p.setBrush(QColor("#22c55e") if is_best else QColor("#38bdf8"))
-            p.setPen(QPen(QColor("#0f172a"), 1.2))
+            p.setBrush(QColor("#78c68a") if is_best else QColor("#e0e0e0"))
+            p.setPen(QPen(QColor("#1e1e1e"), 1.2))
             r = 6.0 if is_best else 4.5
             p.drawEllipse(px, r, r)
-            p.setPen(QColor("#e2e8f0"))
+            p.setPen(QColor("#e0e0e0"))
             p.drawText(QRectF(px.x() - 24, plot.bottom() + 4, 48, 16), Qt.AlignCenter, f"{pt.height_mm:.2f}")
             if is_best:
-                p.setPen(QColor("#4ade80"))
+                p.setPen(QColor("#78c68a"))
                 p.drawText(
                     QRectF(px.x() - 40, max(2.0, px.y() - 20), 80, 16),
                     Qt.AlignCenter,
                     f"최적 {pt.height_mm:.2f}mm",
                 )
 
-        p.setPen(QColor("#94a3b8"))
+        p.setPen(QColor("#9a9a9a"))
         p.drawText(QRectF(plot.left(), self.height() - 18, plot.width(), 16), Qt.AlignCenter, "홀더 높이 (mm)")
 
 

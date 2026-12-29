@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Sequence
 
 from PyQt5.QtCore import QSettings, QUrl
 from PyQt5.QtGui import QDesktopServices
@@ -35,6 +35,7 @@ class ExportSettingsGroup(QGroupBox):
         self._settings = settings
         self._batch_start_num: Optional[int] = None
         self._batch_scanned_frames: list[int] = []
+        self._batch_frame_order: dict[int, int] = {}
         self._build_ui(initial_output_dir)
         if self._settings is not None:
             self.load_settings()
@@ -171,9 +172,15 @@ class ExportSettingsGroup(QGroupBox):
         self._settings.setValue("export/prevent_overwrite", bool(self.chk_prevent_overwrite.isChecked()))
         self._settings.setValue("export/dump_raw_ir", bool(self.chk_dump_raw_ir.isChecked()))
 
-    def begin_batch(self) -> None:
+    def begin_batch(self, frame_indices: Optional[Sequence[int]] = None) -> None:
         self._batch_start_num = int(self.spin_start.value())
         self._batch_scanned_frames = []
+        self._batch_frame_order = {}
+        if frame_indices is not None:
+            for fidx in frame_indices:
+                key = int(fidx)
+                if key not in self._batch_frame_order:
+                    self._batch_frame_order[key] = len(self._batch_frame_order)
 
     def record_scanned(self, fidx: int) -> None:
         if fidx not in self._batch_scanned_frames:
@@ -182,6 +189,9 @@ class ExportSettingsGroup(QGroupBox):
     def save_num_for(self, fidx: int) -> int:
         if self._batch_start_num is None:
             return int(fidx)
+        key = int(fidx)
+        if key in self._batch_frame_order:
+            return self._batch_start_num + self._batch_frame_order[key]
         if fidx in self._batch_scanned_frames:
             return self._batch_start_num + self._batch_scanned_frames.index(fidx)
         return self._batch_start_num + len(self._batch_scanned_frames)
@@ -189,10 +199,16 @@ class ExportSettingsGroup(QGroupBox):
     def finish_batch(self) -> Optional[str]:
         count = len(self._batch_scanned_frames)
         start = self._batch_start_num
+        assigned_nums = [self.save_num_for(fidx) for fidx in self._batch_scanned_frames]
+        has_order = bool(self._batch_frame_order)
         self._batch_start_num = None
         self._batch_scanned_frames = []
+        self._batch_frame_order = {}
         if start is None or count <= 0:
             return None
-        next_num = min(99999, start + count)
+        if has_order and assigned_nums:
+            next_num = min(99999, max(max(assigned_nums) + 1, start + count))
+        else:
+            next_num = min(99999, start + count)
         self.spin_start.setValue(next_num)
         return f"[카운터] 다음 시작 번호 자동 증가: {start} → {next_num} ({count}프레임)"

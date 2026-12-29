@@ -213,6 +213,10 @@ class SimulatedEpsonScanner(EpsonScannerBase):
             film_type=film_type,
             defocus_sigma_px=defocus,
         )
+        if str(film_type).strip().lower() == "bw_negative":
+            rf = rgb.astype(np.float32)
+            gray = 0.299 * rf[..., 0] + 0.587 * rf[..., 1] + 0.114 * rf[..., 2]
+            rgb = np.clip(np.rint(gray), 0.0, 65535.0).astype(np.uint16)
         if progress_cb:
             progress_cb(1.0, "Epson 시뮬레이션 스캔 완료")
         h_px, w_px = rgb.shape[:2]
