@@ -14,6 +14,7 @@ Epson Perfection V700 / V750 / V800 / V850 (`GT-X900 / GT-X970 / GT-X980`) 평�
 - **Windows 포터블 ZIP (권장):** `ScanStudioForEpson_v0.5.2_win64_portable.zip` — 압축 해제 후 폴더 내 `ScanStudioForEpson_v0.5.2.exe` 실행 (즉시 실행 · 백신 오탐 최소화)
 - **Windows 단일 실행 파일:** `ScanStudioForEpson_v0.5.2.exe` — 파일 속성 제품 버전 `0.5.2.0`
 - **macOS Apple Silicon (M1~M4):** `ScanStudioForEpson_v0.5.2_macos_arm64.zip` — 압축 해제 후 `ScanStudioForEpson.app` 실행
+- **macOS Intel (x86_64, macOS 13+):** `ScanStudioForEpson_v0.5.2_macos_x86_64.zip` — 압축 해제 후 `ScanStudioForEpson.app` 실행 (독립 워크플로우로 빌드 후 릴리즈에 첨부)
 
 ## 실행 방법
 ```bash
@@ -46,6 +47,7 @@ python -m unittest discover -s tests -v
 
 ### macOS 연결 및 백그라운드 앱 주의사항
 - 공증 전 오픈소스 앱이므로 처음 실행 시 앱을 `/Applications`로 이동한 뒤 터미널에서 `xattr -cr /Applications/ScanStudioForEpson.app`을 실행해 주세요.
+- macOS 12(Monterey) 이하 구형 Intel Mac에서는 배포 번들이 호환되지 않을 수 있으므로, 터미널에서 `brew install libusb && pip3 install -r requirements.txt && python3 main.py`로 소스 직접 실행을 권장합니다.
 - **이미지 캡처(Image Capture), 미리보기(Preview), Epson Scan, Epson Scanner Monitor** 등 다른 스캐너 앱이 실행 중이면 USB 인터페이스 점유 오류(`EBUSY`/`EACCES`)가 발생할 수 있으므로 완전히 종료한 뒤 실행해 주세요.
 - 장시간 배치 스캔 중 디스플레이 꺼짐과 함께 자동 잠자기 진입이 동작하지 않도록 **시스템 설정 → 에너지 / 배터리** 옵션을 확인해 주세요.
 
