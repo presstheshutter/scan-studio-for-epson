@@ -81,6 +81,7 @@ jobs:
             '--hidden-import', 'epson_studio.it8_calibration',
             '--hidden-import', 'epson_studio.gui.focus_cal_dialog',
             '--hidden-import', 'epson_studio.gui.focus_tutorial',
+            '--hidden-import', 'epson_studio.gui.studio_widgets',
             '--exclude-module', 'matplotlib', '--exclude-module', 'scipy', '--exclude-module', 'pandas',
             '--exclude-module', 'sklearn', '--exclude-module', 'IPython', '--exclude-module', 'jupyter',
             '--exclude-module', 'tkinter', '--exclude-module', '_tkinter', '--exclude-module', 'sympy',
@@ -215,6 +216,7 @@ jobs:
             --hidden-import epson_studio.it8_calibration \
             --hidden-import epson_studio.gui.focus_cal_dialog \
             --hidden-import epson_studio.gui.focus_tutorial \
+            --hidden-import epson_studio.gui.studio_widgets \
             --exclude-module matplotlib \
             --exclude-module tkinter \
             --exclude-module pytest \
@@ -289,6 +291,7 @@ jobs:
           - **Windows 포터블 ZIP (권장):** `ScanStudioForEpson_v__VER___win64_portable.zip` — 압축 해제 후 폴더 내 `ScanStudioForEpson_v__VER__.exe` 실행 (즉시 실행 · 백신 오탐 최소화)
           - **Windows 단일 실행 파일:** `ScanStudioForEpson_v__VER__.exe` — 파일 1개로 실행 (`--onefile`, 첫 실행 시 임시 폴더 압축 해제로 수 초 소요)
           - **macOS Apple Silicon (M1~M4):** `ScanStudioForEpson_v__VER___macos_arm64.zip` — 압축 해제 후 `ScanStudioForEpson.app` 실행
+          - **macOS Intel (x86_64, macOS 13+):** `ScanStudioForEpson_v__VER___macos_x86_64.zip` — 별도 워크플로우(`release-macos-intel.yml`)로 빌드 후 동일 릴리즈에 첨부 (구형 macOS 12 이하는 소스 직접 실행 권장)
 
           ### 지원 스캐너 & 광학 경로
           - **Epson Perfection V700 / V750 / V800 / V850** (`GT-X900 / GT-X970 / GT-X980`, Windows `usbscan.sys` / macOS `libusb`)
