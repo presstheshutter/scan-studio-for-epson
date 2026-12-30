@@ -74,15 +74,26 @@ class TestDefaultSaveDirAndLayout(unittest.TestCase):
         self.assertTrue(replaced)
         self.assertEqual(resolved, "/Users/alice/Pictures/ScanStudioForEpson")
 
-        # macOS valid user path
-        self.assertFalse(is_unusable_output_dir("/Users/alice/Pictures/MyScans", platform="darwin"))
-        res_ok, rep_ok = resolve_safe_output_dir(
-            "/Users/alice/Pictures/MyScans",
-            fallback_dir="/Users/alice/Pictures/ScanStudioForEpson",
-            platform="darwin",
-        )
-        self.assertFalse(rep_ok)
-        self.assertEqual(res_ok, "/Users/alice/Pictures/MyScans")
+        # macOS valid user path (use a real writable tempdir when executing live on darwin CI)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            valid_mac = (
+                os.path.join(tmpdir, "MyScans")
+                if sys.platform == "darwin"
+                else "/Users/alice/Pictures/MyScans"
+            )
+            fallback_mac = (
+                os.path.join(tmpdir, DEFAULT_SCAN_FOLDER_NAME)
+                if sys.platform == "darwin"
+                else "/Users/alice/Pictures/ScanStudioForEpson"
+            )
+            self.assertFalse(is_unusable_output_dir(valid_mac, platform="darwin"))
+            res_ok, rep_ok = resolve_safe_output_dir(
+                valid_mac,
+                fallback_dir=fallback_mac,
+                platform="darwin",
+            )
+            self.assertFalse(rep_ok)
+            self.assertEqual(res_ok, valid_mac)
 
         # Windows invalid / protected paths
         for bad_win in (
