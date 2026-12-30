@@ -14,6 +14,7 @@ Epson Perfection V700/V750/V800/V850 필름 스캐너용 데스크톱 스캔·�
 - `epson_studio/frame_geometry.py` — 회전 프레임 AABB 계산, RGB/IR 자동 회전·크롭, 이동/리사이즈 기하 헬퍼
 - `epson_studio/view_transform.py` — D4 8방향(회전 4 × 반전 2) 정규형 좌표 변환 및 보기 기준 프레임 번호 재정렬
 - `epson_studio/custom_grid.py` — 필름 규격·열×행 커스텀 격자 일괄 생성 및 D4 역변환/영역 초과 처리
+- `epson_studio/disk_queue.py` — Tab 2 현상 후 저장용 디스크 백킹 큐(`.npy`/프록시/썸네일/메타·공간 점검·스테일 정리)
 - `epson_studio/frame_autofit.py` — 프리뷰 이미지 기반 프레임 경계(홀더/유리면/네거티브 여백) 자동 감지 및 스냅
 - `build_version_info.py` / `build_exe.bat` — Windows PE 버전 정보 생성기 및 로컬 EXE·포터블 ZIP 빌드 스크립트
 - `epson_studio/gui/theme.py` — 공용 뉴트럴 그레이 플랫 테마 토큰·QSS 및 크로스플랫폼 폰트
@@ -79,4 +80,5 @@ Epson Perfection V700/V750/V800/V850 필름 스캐너용 데스크톱 스캔·�
 - [x] Coolscan IR v4 먼지·스크래치 복원 알고리즘 이식 (등방 `2×2` 다운샘플 전방향 0~180° + 2스케일 Fine/Wide 리지 맵, 가로·세로 등방 점형 필터, 점/스크래치 분리 팽창 + `3×3` 끊김 보강 + 굴절 헤일로 흡수, 동적 Telea 인페인팅 반경 `최대 8.5×scale`·패딩 `20×scale`, Epson `v700_ir_mode` 근포화 보호 유지) — `6da528b`
 - [x] [Phase 1/4] Tab 1/Tab 2 통합 앵커 줌 엔진(`zoom_at` 포인터/좌상단 고정), `QSettings` 자동 캐시 확장(`film_type`/`scan_dpi`/`include_ir`/`auto_fit_inset`/`overview_dev`, 300ms 디바운스·손상값 폴백), 프레임 최소 크기 `2.0 mm` 단일 상수화(`MIN_FRAME_SIZE_MM`, `<16px` 인터록·IR `<128px` 폴백 안내) — `feat/viewport-d4-grid-queue` (`367d2a5`, 118건 테스트 통과)
 - [x] [Phase 2/4] 프리뷰 해상도 선택(`150/300/600 DPI`) + `2400px` 표시 프록시 캐싱, D4 8방향 회전/플립(`↺ 90°`/`↻ 90°`/`⇄ 좌우`/`⇅ 상하`, `view_transform.py`), 프레임 번호 유지 및 선택적 `[번호 정렬]`(빈 영역 우클릭/목록 버튼), 소스별 `view_rot/{opt}` 마이그레이션 — `feat/viewport-d4-grid-queue` (`036f0ce`, 123건 테스트 통과)
-- [x] [Phase 3/4] 필름 타입 + 가로×세로(열×행) 커스텀 격자 일괄 생성(`custom_grid.py`, `custom_grid_dialog.py`), D4 보기 방향 연동 중앙 배치·초과 시 자동 맞춤/제외, `QSettings` 기억 및 PyInstaller `--hidden-import` 동기화 — `feat/viewport-d4-grid-queue` (127건 테스트 통과)
+- [x] [Phase 3/4] 필름 타입 + 가로×세로(열×행) 커스텀 격자 일괄 생성(`custom_grid.py`, `custom_grid_dialog.py`), D4 보기 방향 연동 중앙 배치·초과 시 자동 맞춤/제외, `QSettings` 기억 및 PyInstaller `--hidden-import` 동기화 — `feat/viewport-d4-grid-queue` (`5a84416`, 127건 테스트 통과)
+- [x] [Phase 4/4] `스캔 즉시 저장` vs `Tab 2 현상 후 저장` 2-way 토글 및 디스크 백킹 큐(`disk_queue.py`), `ExportWorker` 백그라운드 스테이징/스트리밍 Export(`_wait_export_and_settle` 직렬화 유지), `DevelopPreviewWorker` `cache_key`/`is_proxy`, Tab 2 `[현재 설정 전체 적용]`·`[대기열 비우기]`, 미저장 확인/여유 공간 경고/종료·스테일 클린업 — `feat/viewport-d4-grid-queue` (130건 테스트 통과)

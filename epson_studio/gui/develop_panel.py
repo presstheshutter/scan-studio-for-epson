@@ -62,10 +62,15 @@ class DevelopPanel(QWidget):
     exportFrameRequested = pyqtSignal(int)
     exportAllRequested = pyqtSignal()
     colorLockToggled = pyqtSignal(bool)
+    clearQueueRequested = pyqtSignal()
+    applyAllCompleted = pyqtSignal(int, int)
 
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__(parent)
         self._frames: dict[int, ScanResult] = {}
+        self._queued_refs: dict[int, Any] = {}
+        self._disk_queue: Optional[Any] = None
+        self._active_proxy: Optional[tuple[str, np.ndarray, Optional[np.ndarray], int]] = None
         self._params: dict[int, RenderParams] = {}
         self._default_params = RenderParams()
         self._preview_gen = 0
@@ -103,7 +108,11 @@ class DevelopPanel(QWidget):
             self._params[k] = replace(p, film_type=film_type)
         self.refresh_preview()
 
+    def _all_frame_ids(self) -> list[int]:
+        return sorted(set(self._frames.keys()) | set(self._queued_refs.keys()))
+
     def set_frame_result(self, frame_idx: int, res: ScanResult) -> None:
+        self._queued_refs.pop(frame_idx, None)
         self._frames[frame_idx] = res
         pre_rot = float((res.stitch_info or {}).get("pre_rotated_deg", 0.0) or 0.0)
         if frame_idx not in self._params:
@@ -113,6 +122,66 @@ class DevelopPanel(QWidget):
         self._refresh_combo(select_idx=frame_idx)
         self.refresh_preview()
 
+    def set_queued_frame(self, frame_idx: int, ref: Any, disk_queue: Any) -> None:
+        """Register a lightweight disk-backed frame handle without keeping full-res pixels in RAM."""
+        fidx = int(frame_idx)
+        self._disk_queue = disk_queue
+        self._frames.pop(fidx, None)
+        self._queued_refs[fidx] = ref
+        pre_rot = float(((getattr(ref, "stitch_info", None) or {})).get("pre_rotated_deg", 0.0) or 0.0)
+        if fidx not in self._params:
+            self._params[fidx] = replace(
+                self._default_params,
+                film_type=str(getattr(ref, "film_type", self._default_params.film_type)),
+                fine_rotation_deg=0.0,
+            )
+        elif abs(pre_rot) > 1e-4 and abs(float(self._params[fidx].fine_rotation_deg)) > 1e-4:
+            self._params[fidx] = replace(self._params[fidx], fine_rotation_deg=0.0)
+        had_sel = self.current_frame_idx() is not None
+        self._refresh_combo(select_idx=None if had_sel else fidx)
+        thumb_path = getattr(ref, "thumb_path", None)
+        if thumb_path is not None:
+            pix = QPixmap(str(thumb_path))
+            if not pix.isNull():
+                self._filmstrip.set_frame_thumbnail(fidx, pix)
+        if self.current_frame_idx() == fidx:
+            self.refresh_preview()
+
+    def apply_current_params_to_all(self) -> int:
+        """Copy current frame's develop/CMY+D/IR settings to all other queued/loaded frames."""
+        src_fidx = self.current_frame_idx()
+        if src_fidx is None:
+            return 0
+        src = self.get_params(src_fidx)
+        others = [fid for fid in self._all_frame_ids() if fid != src_fidx]
+        for fid in others:
+            cur = self._params.get(fid, replace(self._default_params))
+            updated = replace(
+                cur,
+                exposure_ev=src.exposure_ev,
+                contrast=src.contrast,
+                temperature=src.temperature,
+                tint=src.tint,
+                black_clip_pct=src.black_clip_pct,
+                white_clip_pct=src.white_clip_pct,
+                saturation=src.saturation,
+                sharpness=src.sharpness,
+                ir_dust_removal=src.ir_dust_removal,
+                ir_sensitivity=src.ir_sensitivity,
+                cmy_c=src.cmy_c,
+                cmy_m=src.cmy_m,
+                cmy_y=src.cmy_y,
+                cmy_d=src.cmy_d,
+                slide_auto_levels=src.slide_auto_levels,
+                rotation_crop_mode=src.rotation_crop_mode,
+            )
+            self._params[fid] = updated
+            self._filmstrip.set_frame_modified(fid, _is_frame_modified(updated))
+            self.paramsChanged.emit(fid)
+        if others:
+            self.applyAllCompleted.emit(src_fidx, len(others))
+        return len(others)
+
     def get_params(self, frame_idx: int) -> RenderParams:
         return self._params.get(frame_idx, self._default_params)
 
@@ -121,7 +190,7 @@ class DevelopPanel(QWidget):
         self._filmstrip.set_frame_modified(frame_idx, _is_frame_modified(self._params[frame_idx]))
         if self.current_frame_idx() == frame_idx:
             self._sync_controls_from_current()
-            if frame_idx in self._frames:
+            if frame_idx in self._frames or frame_idx in self._queued_refs:
                 self.refresh_preview()
         self.paramsChanged.emit(frame_idx)
 
@@ -135,7 +204,7 @@ class DevelopPanel(QWidget):
         self._filmstrip.set_frame_modified(frame_idx, _is_frame_modified(updated))
         if self.current_frame_idx() == frame_idx:
             self._sync_controls_from_current()
-            if frame_idx in self._frames:
+            if frame_idx in self._frames or frame_idx in self._queued_refs:
                 self._debounce.start()
         self.paramsChanged.emit(frame_idx)
         return updated
@@ -150,7 +219,7 @@ class DevelopPanel(QWidget):
         self._filmstrip.set_frame_modified(frame_idx, _is_frame_modified(updated))
         if self.current_frame_idx() == frame_idx:
             self._sync_controls_from_current()
-            if frame_idx in self._frames:
+            if frame_idx in self._frames or frame_idx in self._queued_refs:
                 self.refresh_preview()
         self.paramsChanged.emit(frame_idx)
         return updated
@@ -194,6 +263,8 @@ class DevelopPanel(QWidget):
 
     def clear(self) -> None:
         self._frames.clear()
+        self._queued_refs.clear()
+        self._active_proxy = None
         self._params.clear()
         self._exit_straighten_mode()
         self._filmstrip.clear()
@@ -394,6 +465,21 @@ class DevelopPanel(QWidget):
         btn_save_all.clicked.connect(self._on_export_all)
         right.addWidget(btn_save_all)
 
+        queue_row = QHBoxLayout()
+        queue_row.setContentsMargins(0, 0, 0, 0)
+        queue_row.setSpacing(5)
+        self.btn_apply_all = QPushButton("현재 설정 전체 적용")
+        self.btn_apply_all.setStyleSheet("padding: 3px 6px; font-size: 11px;")
+        self.btn_apply_all.setToolTip("현재 컷의 현상·CMY·D·IR 설정을 대기열의 모든 컷에 복사합니다. (개별 회전/반전 제외)")
+        self.btn_apply_all.clicked.connect(self.apply_current_params_to_all)
+        self.btn_clear_queue = QPushButton("대기열 비우기")
+        self.btn_clear_queue.setStyleSheet("padding: 3px 6px; font-size: 11px;")
+        self.btn_clear_queue.setToolTip("Tab 2 작업 대기열과 임시 캐시 파일을 비웁니다.")
+        self.btn_clear_queue.clicked.connect(self.clearQueueRequested.emit)
+        queue_row.addWidget(self.btn_apply_all, stretch=1)
+        queue_row.addWidget(self.btn_clear_queue)
+        right.addLayout(queue_row)
+
         self._log_mirror = CompactLogMirrorWidget()
         right.addWidget(self._log_mirror, stretch=1)
         self._dev_splitter.addWidget(self._right_rail)
@@ -449,7 +535,7 @@ class DevelopPanel(QWidget):
         self._combo_frame.blockSignals(True)
         prev = select_idx if select_idx is not None else self.current_frame_idx()
         self._combo_frame.clear()
-        frame_ids = sorted(self._frames.keys())
+        frame_ids = self._all_frame_ids()
         for fidx in frame_ids:
             self._combo_frame.addItem(f"F{fidx}", fidx)
         chosen: Optional[int] = None
@@ -606,11 +692,11 @@ class DevelopPanel(QWidget):
 
     def _on_export_current(self) -> None:
         fidx = self.current_frame_idx()
-        if fidx is not None and fidx in self._frames:
+        if fidx is not None and (fidx in self._frames or fidx in self._queued_refs):
             self.exportFrameRequested.emit(fidx)
 
     def _on_export_all(self) -> None:
-        if self._frames:
+        if self._frames or self._queued_refs:
             self.exportAllRequested.emit()
 
     def set_preview_rotation_deg(self, rot_deg: int) -> None:
@@ -645,6 +731,7 @@ class DevelopPanel(QWidget):
             return
         prev_cur = self.current_frame_idx()
         self._frames = {int(old_to_new.get(k, k)): v for k, v in self._frames.items()}
+        self._queued_refs = {int(old_to_new.get(k, k)): v for k, v in self._queued_refs.items()}
         self._params = {int(old_to_new.get(k, k)): v for k, v in self._params.items()}
         new_sel = int(old_to_new.get(prev_cur, prev_cur)) if prev_cur is not None else None
         self._refresh_combo(select_idx=new_sel)
@@ -664,20 +751,47 @@ class DevelopPanel(QWidget):
 
     def refresh_preview(self) -> None:
         fidx = self.current_frame_idx()
-        if fidx is None or fidx not in self._frames:
+        if fidx is None:
             return
-        res = self._frames[fidx]
         p = self.effective_params(fidx)
         view_mode = str(self._combo_view.currentData() or "result")
         self._last_view_mode = view_mode
-        lens = str(getattr(res, "active_lens", "") or "TPU1 6400 DPI")
-        focus_mm = float(getattr(res, "focus_plane_mm", 3.0))
         lock_tag = " · 컬러잠금" if p.locked_calibration is not None else ""
-        meta_txt = f"F{fidx} · {res.width_px}×{res.height_px}px · {res.dpi} DPI · {lens} ({focus_mm:.1f}mm){lock_tag}"
+        if fidx in self._frames:
+            res = self._frames[fidx]
+            lens = str(getattr(res, "active_lens", "") or "TPU1 6400 DPI")
+            focus_mm = float(getattr(res, "focus_plane_mm", 3.0))
+            meta_txt = f"F{fidx} · {res.width_px}×{res.height_px}px · {res.dpi} DPI · {lens} ({focus_mm:.1f}mm){lock_tag}"
+            self._lbl_meta.setText(meta_txt)
+            self._lbl_meta.setToolTip(meta_txt)
+            self._preview_gen += 1
+            self._preview_worker.enqueue(self._preview_gen, fidx, res.rgb, res.ir, res.dpi, p, view_mode)
+            return
+        qref = self._queued_refs.get(fidx)
+        if qref is None or self._disk_queue is None:
+            return
+        if self._active_proxy is None or self._active_proxy[0] != qref.cache_key:
+            p_rgb, p_ir, p_dpi = self._disk_queue.load_proxy(qref)
+            self._active_proxy = (qref.cache_key, p_rgb, p_ir, p_dpi)
+        else:
+            _, p_rgb, p_ir, p_dpi = self._active_proxy
+        lens = str(getattr(qref, "active_lens", "") or "TPU1 6400 DPI")
+        focus_mm = float(getattr(qref, "focus_plane_mm", 3.0))
+        meta_txt = f"F{fidx} · {qref.width_px}×{qref.height_px}px · {qref.dpi} DPI · {lens} ({focus_mm:.1f}mm){lock_tag} · 대기열"
         self._lbl_meta.setText(meta_txt)
         self._lbl_meta.setToolTip(meta_txt)
         self._preview_gen += 1
-        self._preview_worker.enqueue(self._preview_gen, fidx, res.rgb, res.ir, res.dpi, p, view_mode)
+        self._preview_worker.enqueue(
+            self._preview_gen,
+            fidx,
+            p_rgb,
+            p_ir,
+            p_dpi,
+            p,
+            view_mode,
+            cache_key=qref.cache_key,
+            is_proxy=True,
+        )
 
     @staticmethod
     def _array_to_qimage(arr: np.ndarray) -> QImage:
@@ -703,13 +817,14 @@ class DevelopPanel(QWidget):
             return
         info_d = info or {}
         ir_label = info_d.get("ir_label")
-        if ir_label and fidx in self._frames:
-            res = self._frames[fidx]
+        src_meta = self._frames.get(fidx) or self._queued_refs.get(fidx)
+        if ir_label and src_meta is not None:
             p = self.get_params(fidx)
-            lens = str(getattr(res, "active_lens", "") or "TPU1 6400 DPI")
-            focus_mm = float(getattr(res, "focus_plane_mm", 3.0))
+            lens = str(getattr(src_meta, "active_lens", "") or "TPU1 6400 DPI")
+            focus_mm = float(getattr(src_meta, "focus_plane_mm", 3.0))
             lock_tag = " · 컬러잠금" if p.locked_calibration is not None else ""
-            meta_txt = f"F{fidx} · {res.width_px}×{res.height_px}px · {res.dpi} DPI · {lens} ({focus_mm:.1f}mm){lock_tag} · {ir_label}"
+            q_tag = " · 대기열" if (fidx in self._queued_refs and fidx not in self._frames) else ""
+            meta_txt = f"F{fidx} · {src_meta.width_px}×{src_meta.height_px}px · {src_meta.dpi} DPI · {lens} ({focus_mm:.1f}mm){lock_tag}{q_tag} · {ir_label}"
             self._lbl_meta.setText(meta_txt)
             self._lbl_meta.setToolTip(meta_txt)
             color = STATUS_WARN if ">22%" in str(ir_label) else TEXT_SECONDARY

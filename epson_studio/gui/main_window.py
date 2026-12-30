@@ -14,6 +14,12 @@ from PyQt5.QtWidgets import (
 )
 
 from .. import __app_name__, __version__
+from ..disk_queue import (
+    DiskBackedScanQueue,
+    check_queue_disk_space,
+    cleanup_stale_queue_sessions,
+    estimate_queue_batch_bytes,
+)
 from ..esci2 import mm_to_epson_px, resolve_option_unit_optics
 from ..models import EpsonDiagnostic, FrameBox, ScanResult
 from ..processing import _is_positive_film
@@ -35,8 +41,8 @@ from .overview_grading import render_graded_overview
 from .scan_controls_panel import (
     FlatbedActionBarWidget, ScanControlsPanel, ScannerToolbarWidget,
     bind_scanner_from_summary, build_export_job, build_overview_display_raw,
-    extract_holder_calibration, open_focus_calibration_dialog, populate_scanner_combo,
-    render_base_overview_u8, show_about_dialog, teardown_window_workers,
+    build_stage_job, extract_holder_calibration, open_focus_calibration_dialog,
+    populate_scanner_combo, render_base_overview_u8, show_about_dialog, teardown_window_workers,
 )
 from .session_settings import (
     load_flatbed_session_settings,
@@ -82,10 +88,18 @@ class EpsonMainWindow(QMainWindow):
         self._settings = settings if settings is not None else QSettings("ScanStudioForEpson", "ScanStudioForEpson")
         self._usb_lock = threading.Lock()
         self._frame_export_enqueued = threading.Event()
+        self._disk_queue = DiskBackedScanQueue()
+        try:
+            cleanup_stale_queue_sessions(current_session_dir=self._disk_queue.session_dir)
+        except Exception:
+            pass
+        self._active_batch_workflow_mode = "immediate"
         self._worker: Optional[FlatbedScanWorker] = None
         self._export_worker = ExportWorker(parent=self)
         self._export_worker.frameExported.connect(lambda idx, p: self._log(f"[저장 완료] F{idx} → {p}"))
         self._export_worker.exportFailed.connect(lambda idx, err: self._log(f"[저장 실패] F{idx}: {err}"))
+        self._export_worker.frameStaged.connect(self._on_frame_staged)
+        self._export_worker.stagingFailed.connect(self._on_staging_failed)
         self._export_worker.start()
 
         self._output_dir = str(Path.cwd() / "scans")
@@ -159,6 +173,10 @@ class EpsonMainWindow(QMainWindow):
         self._develop_panel.exportFrameRequested.connect(self._enqueue_frame_export)
         self._develop_panel.exportAllRequested.connect(self._on_export_all_requested)
         self._develop_panel.colorLockToggled.connect(self._on_color_lock_toggled)
+        self._develop_panel.clearQueueRequested.connect(self._on_clear_queue_requested)
+        self._develop_panel.applyAllCompleted.connect(
+            lambda src, cnt: self._log(f"[일괄 적용] F{src} 현상 설정을 다른 {cnt}개 프레임에 적용했습니다.")
+        )
 
         self._tabs.addTab(self._build_flatbed_tab(), "1. 평판 TPU 프리뷰 && 프레임 지정")
         self._tabs.addTab(self._develop_panel, "2. 프레임 현상 && IR 먼지 확인")
@@ -200,6 +218,7 @@ class EpsonMainWindow(QMainWindow):
         self._combo_film.currentIndexChanged.connect(self._on_film_type_changed)
         self._combo_dpi.currentIndexChanged.connect(lambda _: self._schedule_settings_save())
         self._chk_ir.toggled.connect(lambda _: self._schedule_settings_save())
+        c.workflow_mode_bar.valueChanged.connect(lambda _: self._schedule_settings_save())
         self._btn_scan_single.clicked.connect(self._on_scan_single_clicked)
         self._btn_scan_batch.clicked.connect(self._on_scan_batch_clicked)
         self._btn_cancel.clicked.connect(self._on_cancel_clicked)
@@ -331,11 +350,58 @@ class EpsonMainWindow(QMainWindow):
         self._controls.set_busy(busy)
         self._frame_panel.set_busy(busy)
 
+    def _workflow_mode(self) -> str:
+        val = self._controls.workflow_mode_bar.current_value()
+        return "develop_first" if val == "develop_first" else "immediate"
+
+    def _prepare_scan_frames(self, frames: list[FrameBox]) -> bool:
+        if not frames:
+            return False
+        if self._disk_queue.has_unsaved():
+            unsaved = self._disk_queue.unsaved_count()
+            box = QMessageBox(self)
+            box.setIcon(QMessageBox.Question)
+            box.setWindowTitle("미저장 대기열 확인")
+            box.setText(f"Tab 2 대기열에 미저장 프레임 {unsaved}컷이 남아 있습니다.\n어떻게 진행할까요?")
+            btn_append = box.addButton("기존 목록에 추가", QMessageBox.AcceptRole)
+            btn_clear = box.addButton("기존 목록 비우고 새로 시작", QMessageBox.DestructiveRole)
+            btn_cancel = box.addButton("취소", QMessageBox.RejectRole)
+            box.setDefaultButton(btn_append)
+            box.exec_()
+            clicked = box.clickedButton()
+            if clicked == btn_cancel:
+                return False
+            if clicked == btn_clear:
+                self._clear_all_queue_and_results()
+        if self._workflow_mode() == "develop_first":
+            dpi = int(self._combo_dpi.currentData() or 2400)
+            include_ir = bool(self._chk_ir.isChecked()) and resolve_option_unit_optics(
+                str(self._combo_source.currentData() or "tpu")
+            ).supports_ir
+            req_bytes = estimate_queue_batch_bytes(
+                frames, dpi, include_ir=include_ir, film_type=str(self._combo_film.currentData() or "color_negative")
+            )
+            ok, free_b, req_b = check_queue_disk_space(self._disk_queue.session_dir, req_bytes)
+            if not ok:
+                ans = QMessageBox.warning(
+                    self,
+                    "임시 저장 공간 부족 경고",
+                    f"Tab 2 디스크 큐 예상 필요 용량({req_b / (1024**3):.2f} GB)이 "
+                    f"임시 폴더 여유 공간({free_b / (1024**3):.2f} GB)보다 큽니다.\n계속 진행할까요?",
+                    QMessageBox.Yes | QMessageBox.No,
+                    QMessageBox.No,
+                )
+                if ans != QMessageBox.Yes:
+                    return False
+        return True
+
     def _start_worker(self, action: str, frames: Optional[list[FrameBox]] = None) -> None:
         if self._close_pending or (self._worker and self._worker.isRunning()):
             return
         if action == "scan_frames":
-            self._controls.export_group.begin_batch(frame_indices=[f.index for f in (frames or [])])
+            self._active_batch_workflow_mode = self._workflow_mode()
+            if self._active_batch_workflow_mode == "immediate":
+                self._controls.export_group.begin_batch(frame_indices=[f.index for f in (frames or [])])
         self._set_busy(True)
         self._progress.setValue(0)
         cfg = {
@@ -431,6 +497,8 @@ class EpsonMainWindow(QMainWindow):
 
             with QSignalBlocker(self._chk_ir):
                 self._chk_ir.setChecked(bool(cfg["include_ir"]))
+
+            self._controls.workflow_mode_bar.set_value(str(cfg.get("workflow_mode", "immediate")), emit=False)
         finally:
             self._restoring_source_state = False
 
@@ -457,6 +525,7 @@ class EpsonMainWindow(QMainWindow):
                 "include_ir": bool(self._chk_ir.isChecked()),
                 "auto_fit_inset": float(self._action_bar.spin_auto_fit_inset.value()),
                 "overview_dev": bool(self._chk_overview_dev.isChecked()),
+                "workflow_mode": self._workflow_mode(),
             },
         )
 
@@ -520,14 +589,17 @@ class EpsonMainWindow(QMainWindow):
     def _on_scan_single_clicked(self) -> None:
         selected = self._canvas.get_selected_indices()
         if selected:
-            self._start_worker("scan_frames", frames=[self._canvas.frames[i] for i in selected])
+            targets = [self._canvas.frames[i] for i in selected]
+            if self._prepare_scan_frames(targets):
+                self._start_worker("scan_frames", frames=targets)
         else:
             QMessageBox.information(self, "프레임 선택", "스캔할 프레임을 선택하세요.")
 
     def _on_scan_batch_clicked(self) -> None:
         targets = [f for f in self._canvas.frames if f.enabled]
         if targets:
-            self._start_worker("scan_frames", frames=targets)
+            if self._prepare_scan_frames(targets):
+                self._start_worker("scan_frames", frames=targets)
         else:
             QMessageBox.information(self, "프레임 없음", "체크된 프레임이 없습니다.")
 
@@ -594,8 +666,9 @@ class EpsonMainWindow(QMainWindow):
             self._canvas.view_rotation_deg(),
             self._canvas.is_flip_horizontal(),
         )
-        if self._scanned_frames and old_to_new:
+        if (self._scanned_frames or self._disk_queue.all_refs()) and old_to_new:
             self._scanned_frames = {int(old_to_new.get(k, k)): v for k, v in self._scanned_frames.items()}
+            self._disk_queue.remap_indices(old_to_new)
             self._develop_panel.remap_frame_indices(old_to_new)
         self._canvas.set_frames(renumbered, select_idx=0 if renumbered else -1)
         msg = f"[번호 재정렬] 현재 보기 기준(좌→우, 위→아래)으로 {len(renumbered)}개 프레임 번호를 다시 매겼습니다."
@@ -659,41 +732,107 @@ class EpsonMainWindow(QMainWindow):
             self._sync_grade_bar()
             self._apply_overview_grading()
 
-    def _enqueue_frame_export(self, frame_idx: int) -> None:
+    def _enqueue_frame_export(self, frame_idx: int, *, save_num: Optional[int] = None) -> None:
         res = self._scanned_frames.get(frame_idx)
-        if res is None:
+        qref = self._disk_queue.get(frame_idx) if res is None else None
+        if res is None and qref is None:
             self._log(f"[저장 안내] F{frame_idx} 스캔 데이터가 없습니다.")
             return
         eg = self._controls.export_group
+        if save_num is None and qref is not None:
+            eff_num = int(eg.spin_start.value())
+            eg.spin_start.setValue(min(99999, eff_num + 1))
+        elif save_num is not None:
+            eff_num = int(save_num)
+        else:
+            eff_num = eg.save_num_for(frame_idx)
         self._export_worker.enqueue(build_export_job(
-            frame_idx, eg.save_num_for(frame_idx), res, self._develop_panel.effective_params(frame_idx),
+            frame_idx, eff_num, res, self._develop_panel.effective_params(frame_idx),
             self._edit_dir.text().strip() or self._output_dir,
             self._edit_prefix.text().strip() or "epson_scan",
             str(self._combo_fmt.currentData() or "tif"),
             jpeg_quality=int(eg.spin_jpg_quality.value()),
             prevent_overwrite=bool(eg.chk_prevent_overwrite.isChecked()),
             dump_raw_ir=bool(eg.chk_dump_raw_ir.isChecked()),
+            queued_ref=qref,
+            disk_queue=self._disk_queue if qref is not None else None,
         ))
 
     def _on_frame_scanned(self, frame_idx: int, res: ScanResult) -> None:
         try:
-            self._scanned_frames[frame_idx] = res
-            self._controls.export_group.record_scanned(frame_idx)
-            self._develop_panel.set_frame_result(frame_idx, res)
-            self._refresh_frame_list()
-            self._enqueue_frame_export(frame_idx)
+            if self._active_batch_workflow_mode == "develop_first":
+                ft = str(self._combo_film.currentData() or "color_negative")
+                self._export_worker.enqueue(
+                    build_stage_job(
+                        frame_idx,
+                        res,
+                        self._disk_queue,
+                        film_type=ft,
+                        view_rotation_deg=self._canvas.view_rotation_deg(),
+                        view_flip_h=self._canvas.is_flip_horizontal(),
+                        locked_calibration=self._locked_calibration,
+                    )
+                )
+            else:
+                self._scanned_frames[frame_idx] = res
+                self._controls.export_group.record_scanned(frame_idx)
+                self._develop_panel.set_frame_result(frame_idx, res)
+                self._refresh_frame_list()
+                self._enqueue_frame_export(frame_idx)
         finally:
             self._frame_export_enqueued.set()
 
+    def _on_frame_staged(self, frame_idx: int, ref: Any) -> None:
+        self._develop_panel.set_queued_frame(frame_idx, ref, self._disk_queue)
+        self._refresh_frame_list()
+        self._log(f"[대기열 등록] F{frame_idx} ({ref.width_px}×{ref.height_px}px, {ref.dpi} DPI)")
+
+    def _on_staging_failed(self, frame_idx: int, err: str) -> None:
+        self._log(f"[대기열 오류] F{frame_idx}: {err}")
+
+    def _clear_all_queue_and_results(self) -> None:
+        self._scanned_frames.clear()
+        self._disk_queue.clear()
+        self._develop_panel.clear()
+        self._refresh_frame_list()
+
+    def _on_clear_queue_requested(self) -> None:
+        if self._is_busy:
+            return
+        if self._disk_queue.has_unsaved():
+            unsaved = self._disk_queue.unsaved_count()
+            ans = QMessageBox.question(
+                self,
+                "대기열 비우기",
+                f"미저장 프레임 {unsaved}컷의 임시 디스크 파일을 삭제합니다.\n계속할까요?",
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.No,
+            )
+            if ans != QMessageBox.Yes:
+                return
+        self._clear_all_queue_and_results()
+        self._log("[대기열] 작업 대기열 및 임시 캐시 파일을 비웠습니다.")
+
     def _on_export_all_requested(self) -> None:
-        if not self._scanned_frames:
+        all_ids = sorted(set(self._scanned_frames.keys()) | set(self._disk_queue.all_refs().keys()))
+        if not all_ids:
             self._log("[저장 안내] 저장할 스캔 프레임이 없습니다.")
             return
-        for fidx in sorted(self._scanned_frames.keys()):
-            self._enqueue_frame_export(fidx)
+        has_queued = bool(self._disk_queue.all_refs())
+        if has_queued:
+            eg = self._controls.export_group
+            eg.begin_batch(frame_indices=all_ids)
+            for fidx in all_ids:
+                eg.record_scanned(fidx)
+                self._enqueue_frame_export(fidx, save_num=eg.save_num_for(fidx))
+            if (counter_msg := eg.finish_batch()):
+                self._log(counter_msg)
+        else:
+            for fidx in all_ids:
+                self._enqueue_frame_export(fidx)
 
-    def _on_worker_finished(self, action: str, _ok: bool, msg: str) -> None:
-        if action == "scan_frames":
+    def _on_worker_finished(self, action: str, ok: bool, msg: str) -> None:
+        if action == "scan_frames" and self._active_batch_workflow_mode == "immediate":
             if (counter_msg := self._controls.export_group.finish_batch()):
                 self._log(counter_msg)
         if self._close_pending:
@@ -702,6 +841,16 @@ class EpsonMainWindow(QMainWindow):
         self._set_busy(False)
         self._set_status_msg(msg)
         self._log(msg)
+        if (
+            action == "scan_frames"
+            and ok
+            and self._active_batch_workflow_mode == "develop_first"
+            and self._disk_queue.all_refs()
+        ):
+            self._log("[Tab 2 대기열] 스캔 완료 — Tab 2에서 현상 후 저장하세요.")
+            with QSignalBlocker(self._tabs):
+                self._tabs.setCurrentIndex(1)
+            self._toolbar.tab_switcher.set_value("1", emit=False)
 
     def _apply_preset(self, key: str) -> None:
         boxes = build_epson_holder_preset(key, self._canvas.bed_width_mm, self._canvas.bed_height_mm)
@@ -833,9 +982,10 @@ class EpsonMainWindow(QMainWindow):
     def _check_unscanned_frames(self) -> None:
         if self._is_busy or not self._canvas.frames:
             return
+        known_ids = set(self._scanned_frames.keys()) | set(self._disk_queue.all_refs().keys())
         unscanned = 0
         for box in self._canvas.frames:
-            box.enabled = box.index not in self._scanned_frames
+            box.enabled = box.index not in known_ids
             if box.enabled:
                 unscanned += 1
         self._canvas.update()
@@ -931,9 +1081,10 @@ class EpsonMainWindow(QMainWindow):
         super().keyReleaseEvent(event)
 
     def _refresh_frame_list(self) -> None:
+        known_ids = set(self._scanned_frames.keys()) | set(self._disk_queue.all_refs().keys())
         self._frame_panel.refresh(
             self._canvas.frames,
-            set(self._scanned_frames.keys()),
+            known_ids,
             self._develop_panel.all_params(),
             self._canvas.get_selected_indices(),
             self._canvas.selected_idx,
@@ -948,7 +1099,7 @@ class EpsonMainWindow(QMainWindow):
     def _open_frame_in_develop(self, idx: int) -> None:
         if 0 <= idx < len(self._canvas.frames):
             fidx = self._canvas.frames[idx].index
-            if fidx in self._scanned_frames:
+            if fidx in self._scanned_frames or self._disk_queue.get(fidx) is not None:
                 self._develop_panel._refresh_combo(select_idx=fidx)
                 with QSignalBlocker(self._tabs):
                     self._tabs.setCurrentIndex(1)
@@ -995,4 +1146,8 @@ class EpsonMainWindow(QMainWindow):
         self._flush_flatbed_settings()
         self._controls.export_group.save_settings()
         teardown_window_workers(self._worker, self._develop_panel, self._export_worker, self.real_scanner, self._usb_lock)
+        try:
+            self._disk_queue.cleanup_session()
+        except Exception:
+            pass
         super().closeEvent(event)

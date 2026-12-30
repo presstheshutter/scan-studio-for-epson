@@ -12,6 +12,7 @@ VALID_OPTION_UNITS: tuple[str, ...] = ("tpu", "tpu2", "flatbed")
 VALID_FILM_TYPES: tuple[str, ...] = ("color_negative", "bw_negative", "positive")
 VALID_SCAN_DPIS: tuple[int, ...] = (300, 600, 1200, 2400, 3200, 4800, 6400)
 VALID_OVERVIEW_DPIS: tuple[int, ...] = (150, 300, 600)
+VALID_WORKFLOW_MODES: tuple[str, ...] = ("immediate", "develop_first")
 
 
 def read_settings_int(
@@ -124,6 +125,7 @@ def load_flatbed_session_settings(settings: Optional[Any]) -> dict[str, Any]:
             max_val=3.0,
         ),
         "overview_dev": read_settings_bool(settings, "flatbed/overview_dev", True),
+        "workflow_mode": read_settings_choice(settings, "export/workflow_mode", VALID_WORKFLOW_MODES, "immediate"),
     }
 
 
@@ -166,6 +168,10 @@ def save_flatbed_session_settings(settings: Optional[Any], state: dict[str, Any]
     settings.setValue("flatbed/include_ir", bool(state.get("include_ir", True)))
     settings.setValue("flatbed/auto_fit_inset", inset)
     settings.setValue("flatbed/overview_dev", bool(state.get("overview_dev", True)))
+    wf = str(state.get("workflow_mode", "immediate") or "immediate").strip().lower()
+    if wf not in VALID_WORKFLOW_MODES:
+        wf = "immediate"
+    settings.setValue("export/workflow_mode", wf)
 
 
 def load_custom_grid_settings(settings: Optional[Any]) -> dict[str, Any]:

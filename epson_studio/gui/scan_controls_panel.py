@@ -354,6 +354,16 @@ class ScanControlsPanel(QWidget):
         self.btn_dir = self.export_group.btn_dir
         lay.addWidget(self.export_group)
 
+        self.workflow_mode_bar = SegmentedButtonBar(
+            [("스캔 즉시 저장", "immediate"), ("Tab 2 현상 후 저장", "develop_first")],
+            parent=self,
+        )
+        self.workflow_mode_bar.setToolTip(
+            "스캔 즉시 저장: 스캔 직후 출력 폴더에 바로 저장\n"
+            "Tab 2 현상 후 저장: 임시 디스크 큐에 원본 보관 후 Tab 2에서 현상·일괄 저장"
+        )
+        lay.addWidget(self.workflow_mode_bar)
+
         self.btn_scan_single = QPushButton("선택 프레임 스캔")
         lay.addWidget(self.btn_scan_single)
 
@@ -382,7 +392,7 @@ class ScanControlsPanel(QWidget):
         lay.addWidget(self.log_box, stretch=1)
 
     def set_busy(self, busy: bool) -> None:
-        for w in (self.btn_scan_single, self.btn_scan_batch, self.combo_source):
+        for w in (self.btn_scan_single, self.btn_scan_batch, self.combo_source, self.workflow_mode_bar):
             w.setEnabled(not busy)
         self.btn_cancel.setEnabled(busy)
 
@@ -615,10 +625,33 @@ def bind_scanner_from_summary(summary: Any, current_scanner: Any, usb_lock: Any)
         return EpsonScanner(create_epson_transport(summary)) if isinstance(summary, EpsonDeviceSummary) else EpsonScanner()
 
 
+def build_stage_job(
+    frame_idx: int,
+    res: ScanResult,
+    disk_queue: Any,
+    *,
+    film_type: str = "color_negative",
+    view_rotation_deg: int = 270,
+    view_flip_h: bool = False,
+    locked_calibration: Optional[dict[str, Any]] = None,
+) -> dict[str, Any]:
+    """Assemble an ExportWorker job payload that stages a raw scan into DiskBackedScanQueue."""
+    return {
+        "mode": "stage_to_queue",
+        "frame_index": int(frame_idx),
+        "result": res,
+        "disk_queue": disk_queue,
+        "film_type": str(film_type),
+        "view_rotation_deg": int(view_rotation_deg),
+        "view_flip_h": bool(view_flip_h),
+        "locked_calibration": locked_calibration,
+    }
+
+
 def build_export_job(
     frame_idx: int,
     save_num: int,
-    res: ScanResult,
+    res: Optional[ScanResult],
     params: RenderParams,
     out_dir: str,
     prefix: str,
@@ -626,12 +659,18 @@ def build_export_job(
     jpeg_quality: int = 100,
     prevent_overwrite: bool = True,
     dump_raw_ir: bool = False,
+    *,
+    queued_ref: Optional[Any] = None,
+    disk_queue: Optional[Any] = None,
 ) -> dict[str, Any]:
-    """Assemble an ExportWorker job payload dict."""
+    """Assemble an ExportWorker job payload dict (in-memory or disk-backed streaming)."""
     return {
+        "mode": "export",
         "frame_index": frame_idx,
         "save_num": save_num,
         "result": res,
+        "queued_ref": queued_ref,
+        "disk_queue": disk_queue,
         "params": params,
         "out_dir": out_dir,
         "prefix": prefix,
