@@ -11,10 +11,15 @@ import numpy as np
 
 from .esci2 import mm_to_epson_px
 from .models import FrameBox, ScanResult
+from .view_transform import disp_delta_to_bed_delta_mm, normalize_view_rotation_deg
 
 
 class ScanCoordinateError(ValueError):
     """Raised when a requested scan window or rotated frame AABB violates hardware bounds."""
+
+
+MIN_FRAME_SIZE_MM: float = 2.0
+MIN_SCAN_WINDOW_PX: int = 16
 
 
 def validate_scan_window_mm(
@@ -83,18 +88,34 @@ def validate_rotated_frame_scan_window(
             f"({box.x_mm}, {box.y_mm}, {box.w_mm}, {box.h_mm}), unit={option_unit}, "
             f"bounds=({area_w_mm}, {area_h_mm})"
         )
+    if float(box.w_mm) < MIN_FRAME_SIZE_MM - 1e-4 or float(box.h_mm) < MIN_FRAME_SIZE_MM - 1e-4:
+        raise ScanCoordinateError(
+            f"F{box.index} 프레임 크기 최소 하한 미달: "
+            f"{box.w_mm:.2f}×{box.h_mm:.2f} mm < 최소 {MIN_FRAME_SIZE_MM:.1f}×{MIN_FRAME_SIZE_MM:.1f} mm"
+        )
+
+    def _check_min_px(win: tuple[float, float, float, float]) -> tuple[float, float, float, float]:
+        w_px = mm_to_epson_px(win[2], dpi)
+        h_px = mm_to_epson_px(win[3], dpi)
+        if w_px < MIN_SCAN_WINDOW_PX or h_px < MIN_SCAN_WINDOW_PX:
+            raise ScanCoordinateError(
+                f"F{box.index} 스캔 픽셀 크기 부족({w_px}×{h_px}px < 최소 {MIN_SCAN_WINDOW_PX}×{MIN_SCAN_WINDOW_PX}px, dpi={dpi})"
+            )
+        return win
 
     rot = float(getattr(box, "rotation_deg", 0.0) or 0.0)
     if abs(rot) < 1e-4:
-        return validate_scan_window_mm(
-            box.x_mm,
-            box.y_mm,
-            box.w_mm,
-            box.h_mm,
-            area_w_mm,
-            area_h_mm,
-            option_unit=option_unit,
-            edge_tol_mm=edge_tol_mm,
+        return _check_min_px(
+            validate_scan_window_mm(
+                box.x_mm,
+                box.y_mm,
+                box.w_mm,
+                box.h_mm,
+                area_w_mm,
+                area_h_mm,
+                option_unit=option_unit,
+                edge_tol_mm=edge_tol_mm,
+            )
         )
 
     tol = max(0.0, float(edge_tol_mm))
@@ -138,15 +159,17 @@ def validate_rotated_frame_scan_window(
             f"(면적비={aabb_area / max(1e-6, orig_area):.2f}x > 한도 {ratio_limit:.2f}x)"
         )
 
-    return validate_scan_window_mm(
-        ax,
-        ay,
-        aw,
-        ah,
-        area_w_mm,
-        area_h_mm,
-        option_unit=option_unit,
-        edge_tol_mm=edge_tol_mm,
+    return _check_min_px(
+        validate_scan_window_mm(
+            ax,
+            ay,
+            aw,
+            ah,
+            area_w_mm,
+            area_h_mm,
+            option_unit=option_unit,
+            edge_tol_mm=edge_tol_mm,
+        )
     )
 
 
@@ -167,11 +190,17 @@ def preview_base_rotation_deg(landscape: bool) -> int:
 
 def compute_effective_rotation_deg(
     user_rotation_deg: int,
-    landscape: bool,
+    landscape: bool = True,
     preview_flip_horizontal: bool = False,
+    *,
+    base_rotation_deg: Optional[int] = None,
 ) -> int:
     """Combine Tab 1 preview base rotation/mirror with user 90°/180°/270° frame rotation."""
-    base = preview_base_rotation_deg(landscape)
+    base = (
+        normalize_view_rotation_deg(base_rotation_deg)
+        if base_rotation_deg is not None
+        else preview_base_rotation_deg(landscape)
+    )
     user = int(user_rotation_deg)
     return ((base - user) if bool(preview_flip_horizontal) else (base + user)) % 360
 
@@ -353,21 +382,30 @@ def compute_rotated_resize_box(
     landscape: bool,
     bed_w_mm: float,
     bed_h_mm: float,
-    min_size_mm: float = 8.0,
+    min_size_mm: float = MIN_FRAME_SIZE_MM,
+    view_rotation_deg: Optional[int] = None,
 ) -> tuple[float, float, float, float]:
     """Resize a (possibly rotated) FrameBox along its local screen axes while keeping the opposite edge fixed."""
     rot = float(getattr(orig, "rotation_deg", 0.0) or 0.0)
+    vrot = (
+        normalize_view_rotation_deg(view_rotation_deg)
+        if view_rotation_deg is not None
+        else (270 if landscape else 0)
+    )
     scr_l = "left" in mode or mode in ("tl", "bl")
     scr_r = "right" in mode or mode in ("tr", "br")
     scr_t = "top" in mode or mode in ("tl", "tr")
     scr_b = "bottom" in mode or mode in ("bl", "br")
 
     if abs(rot) < 1e-4:
-        dx_mm = -dv_mm if landscape else du_mm
-        dy_mm = du_mm if landscape else dv_mm
+        dx_mm, dy_mm = disp_delta_to_bed_delta_mm(du_mm, dv_mm, vrot, flip_h=False)
         left, right = float(orig.x_mm), float(orig.x_mm + orig.w_mm)
         top, bottom = float(orig.y_mm), float(orig.y_mm + orig.h_mm)
-        if landscape:
+        if vrot == 90:
+            adj_l, adj_r, adj_t, adj_b = scr_t, scr_b, scr_r, scr_l
+        elif vrot == 180:
+            adj_l, adj_r, adj_t, adj_b = scr_r, scr_l, scr_b, scr_t
+        elif vrot == 270:
             adj_l, adj_r, adj_t, adj_b = scr_b, scr_t, scr_l, scr_r
         else:
             adj_l, adj_r, adj_t, adj_b = scr_l, scr_r, scr_t, scr_b
@@ -382,8 +420,9 @@ def compute_rotated_resize_box(
         return (round(left, 2), round(top, 2), round(right - left, 2), round(bottom - top, 2))
 
     # Frame dimensions in display axes (u, v)
-    disp_w = float(orig.h_mm) if landscape else float(orig.w_mm)
-    disp_h = float(orig.w_mm) if landscape else float(orig.h_mm)
+    swapped = vrot in (90, 270)
+    disp_w = float(orig.h_mm) if swapped else float(orig.w_mm)
+    disp_h = float(orig.w_mm) if swapped else float(orig.h_mm)
     hw0, hh0 = disp_w * 0.5, disp_h * 0.5
 
     # Rotate display delta (du, dv) into frame-local coords by -rot
@@ -415,14 +454,10 @@ def compute_rotated_resize_box(
     shift_dv = shift_lx * sin_a + shift_ly * cos_a
 
     cx0, cy0 = frame_center_mm(orig)
-    if landscape:
-        ncx = cx0 - shift_dv
-        ncy = cy0 + shift_du
-        new_w, new_h = new_disp_h, new_disp_w
-    else:
-        ncx = cx0 + shift_du
-        ncy = cy0 + shift_dv
-        new_w, new_h = new_disp_w, new_disp_h
+    shift_dx, shift_dy = disp_delta_to_bed_delta_mm(shift_du, shift_dv, vrot, flip_h=False)
+    ncx = cx0 + shift_dx
+    ncy = cy0 + shift_dy
+    new_w, new_h = (new_disp_h, new_disp_w) if swapped else (new_disp_w, new_disp_h)
 
     ncx = max(0.0, min(float(bed_w_mm), ncx))
     ncy = max(0.0, min(float(bed_h_mm), ncy))

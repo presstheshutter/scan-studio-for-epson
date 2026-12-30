@@ -23,6 +23,7 @@ class FrameListPanelWidget(QGroupBox):
     addRequested = pyqtSignal()
     removeRequested = pyqtSignal()
     checkUnscannedRequested = pyqtSignal()
+    renumberRequested = pyqtSignal()
     selectionIndicesChanged = pyqtSignal(object, int)
     itemCheckToggled = pyqtSignal(int, bool)
 
@@ -63,6 +64,12 @@ class FrameListPanelWidget(QGroupBox):
         self.btn_check_unscanned.setStyleSheet("padding: 3px 7px; font-size: 11px;")
         self.btn_check_unscanned.clicked.connect(self.checkUnscannedRequested.emit)
         hdr.addWidget(self.btn_check_unscanned)
+
+        self.btn_renumber = QPushButton("번호 정렬")
+        self.btn_renumber.setToolTip("현재 보기 기준(좌→우, 위→아래)으로 프레임 번호를 다시 매깁니다.")
+        self.btn_renumber.setStyleSheet("padding: 3px 6px; font-size: 11px;")
+        self.btn_renumber.clicked.connect(self.renumberRequested.emit)
+        hdr.addWidget(self.btn_renumber)
 
         hdr.addStretch(1)
         self.lbl_selection = QLabel("선택: 0개")
@@ -112,6 +119,7 @@ class FrameListPanelWidget(QGroupBox):
         self.btn_add_frame.setEnabled(not self._busy)
         self.btn_remove_frame.setEnabled((not self._busy) and self._has_selection)
         self.btn_check_unscanned.setEnabled(not self._busy)
+        self.btn_renumber.setEnabled(not self._busy)
 
     def refresh(
         self,

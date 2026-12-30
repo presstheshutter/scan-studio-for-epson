@@ -7,7 +7,7 @@ from typing import Optional
 
 import numpy as np
 from PyQt5.QtCore import QPointF, QRectF, Qt, pyqtSignal
-from PyQt5.QtGui import QColor, QFont, QFontMetricsF, QImage, QPainter, QPen, QPixmap
+from PyQt5.QtGui import QColor, QCursor, QFont, QFontMetricsF, QImage, QPainter, QPen, QPixmap
 from PyQt5.QtWidgets import QHBoxLayout, QLabel, QPushButton, QSizePolicy, QWidget
 
 from .theme import BG_CANVAS, MONO_FONT, TEXT_SECONDARY, UI_FONT
@@ -284,33 +284,54 @@ class DevelopPreviewCanvas(QWidget):
         max_y = max(0.0, (dh - avail_h) * 0.5 + 40.0)
         return QPointF(max(-max_x, min(max_x, pan.x())), max(-max_y, min(max_y, pan.y())))
 
-    def zoom_by(self, factor: float, anchor: Optional[QPointF] = None) -> None:
+    def _resolve_zoom_anchor_vp(self, anchor_viewport_pos: Optional[QPointF]) -> Optional[QPointF]:
+        rect = QRectF(self.rect())
+        if anchor_viewport_pos is not None:
+            pt = QPointF(anchor_viewport_pos)
+            return pt if rect.contains(pt) else None
+        if self.isVisible() and self.underMouse():
+            local = QPointF(self.mapFromGlobal(QCursor.pos()))
+            return local if rect.contains(local) else None
+        return None
+
+    def zoom_at(self, new_scale: float, anchor_viewport_pos: Optional[QPointF] = None) -> None:
         if self._pixmap is None or self._pixmap.isNull():
             return
         old_z = self._zoom
-        new_z = max(1.0, min(8.0, old_z * float(factor)))
+        new_z = max(1.0, min(8.0, float(new_scale)))
         if new_z <= 1.001:
             self.set_zoom_fit()
             return
         if abs(new_z - old_z) < 1e-4:
             return
+        old_rect = self._image_rect()
         pad = 8.0
         avail_w = max(1.0, float(self.width()) - 2.0 * pad)
         avail_h = max(1.0, float(self.height()) - 2.0 * pad)
         pw, ph = max(1.0, float(self._pixmap.width())), max(1.0, float(self._pixmap.height()))
         fit_scale = min(avail_w / pw, avail_h / ph)
-        if anchor is not None:
-            center_base = QPointF(pad + avail_w * 0.5, pad + avail_h * 0.5)
-            old_center = center_base + self._pan
-            ratio = new_z / old_z
-            new_pan = (anchor - center_base) - (anchor - old_center) * ratio
+        new_dw, new_dh = pw * fit_scale * new_z, ph * fit_scale * new_z
+        center_base = QPointF(pad + avail_w * 0.5, pad + avail_h * 0.5)
+        resolved_anchor = self._resolve_zoom_anchor_vp(anchor_viewport_pos)
+        if resolved_anchor is not None:
+            u_frac = (resolved_anchor.x() - old_rect.left()) / max(1.0, old_rect.width())
+            v_frac = (resolved_anchor.y() - old_rect.top()) / max(1.0, old_rect.height())
+            target_x, target_y = resolved_anchor.x(), resolved_anchor.y()
         else:
-            new_pan = self._pan * (new_z / old_z)
+            # Pointer outside canvas: anchor image top-left (0, 0).
+            u_frac, v_frac = 0.0, 0.0
+            target_x, target_y = old_rect.left(), old_rect.top()
+        new_cx = target_x + (0.5 - u_frac) * new_dw
+        new_cy = target_y + (0.5 - v_frac) * new_dh
+        new_pan = QPointF(new_cx - center_base.x(), new_cy - center_base.y())
         self._zoom = new_z
-        self._pan = self._clamp_pan(new_pan, pw * fit_scale * new_z, ph * fit_scale * new_z)
+        self._pan = self._clamp_pan(new_pan, new_dw, new_dh)
         self._sync_cursor()
         self.zoomChanged.emit(self._zoom)
         self.update()
+
+    def zoom_by(self, factor: float, anchor: Optional[QPointF] = None) -> None:
+        self.zoom_at(self._zoom * float(factor), anchor_viewport_pos=anchor)
 
     def _image_rect(self) -> QRectF:
         pad = 8.0

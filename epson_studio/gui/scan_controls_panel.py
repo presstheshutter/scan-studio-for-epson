@@ -6,7 +6,7 @@ from typing import Any, Optional
 
 import cv2
 import numpy as np
-from PyQt5.QtCore import QSettings, Qt
+from PyQt5.QtCore import QSettings, QSignalBlocker, Qt
 from PyQt5.QtGui import QFont, QTextOption
 from PyQt5.QtWidgets import (
     QCheckBox,
@@ -29,6 +29,7 @@ from ..esci2 import EpsonOpticsInfo
 from ..frame_geometry import extract_overview_frame_crop
 from ..models import FrameBox, ScanResult
 from ..processing import RenderParams, _is_positive_film, develop_overview_preview, extract_strip_calibration
+from ..view_transform import format_view_orientation_summary, normalize_view_rotation_deg
 from .export_controls import ExportSettingsGroup
 from .noritsu_pad import format_cmyd_compact
 from .studio_widgets import ElidedLabel, SegmentedButtonBar
@@ -140,8 +141,15 @@ class FlatbedActionBarWidget(QWidget):
         row1 = QHBoxLayout()
         row1.setContentsMargins(0, 0, 0, 0)
         row1.setSpacing(6)
-        self.btn_overview = QPushButton("평판 전체 프리뷰 스캔 (150 DPI)")
+        self.btn_overview = QPushButton("평판 전체 프리뷰")
         self.btn_overview.setObjectName("primaryBtn")
+        self.btn_overview.setToolTip("선택한 해상도로 평판 전체 프리뷰를 스캔합니다.")
+        self.combo_overview_dpi = QComboBox()
+        self.combo_overview_dpi.addItem("150 DPI (빠름)", 150)
+        self.combo_overview_dpi.addItem("300 DPI (정밀)", 300)
+        self.combo_overview_dpi.addItem("600 DPI (초정밀)", 600)
+        self.combo_overview_dpi.setFixedWidth(116)
+        self.combo_overview_dpi.setToolTip("프리뷰 스캔 해상도 (150: 빠름 · 300: 정밀 · 600: 초정밀)")
         self.btn_focus_cal = QPushButton("포커스 캘리브레이션")
         self._busy = False
         self._focus_cal_supported = True
@@ -161,28 +169,44 @@ class FlatbedActionBarWidget(QWidget):
         self.spin_auto_fit_inset.setSuffix(" mm")
         self.spin_auto_fit_inset.setFixedWidth(74)
         self.spin_auto_fit_inset.setToolTip("감지된 경계에서 안쪽으로 들어와 맞추는 안전 여백(mm)")
-        self.btn_landscape = QPushButton("가로 보기")
+
+        # Hidden backward-compatible shim for legacy callers referencing btn_landscape
+        self.btn_landscape = QPushButton("가로 보기", self)
         self.btn_landscape.setCheckable(True)
         self.btn_landscape.setChecked(True)
-        self.btn_landscape.setToolTip(
-            "프리뷰 보기 방향(가로/세로)은 90°/180° 회전 및 최종 저장 결과물의 기준 방향과 동일하게 연동됩니다."
-        )
-        self.btn_flip_h = QPushButton("좌우 반전")
+        self.btn_landscape.setVisible(False)
+
+        # Compact 4-button D4 view orientation group (↺ 90° / ↻ 90° / ⇄ 좌우 / ⇅ 상하)
+        self.btn_rot_ccw = QPushButton("↺ 90°")
+        self.btn_rot_ccw.setStyleSheet("padding: 3px 6px; font-size: 11px;")
+        self.btn_rot_ccw.setToolTip("현재 보기 기준으로 반시계 90° 회전 (프레임 번호 유지)")
+        self.btn_rot_cw = QPushButton("↻ 90°")
+        self.btn_rot_cw.setStyleSheet("padding: 3px 6px; font-size: 11px;")
+        self.btn_rot_cw.setToolTip("현재 보기 기준으로 시계 90° 회전 (프레임 번호 유지)")
+        self.btn_flip_h = QPushButton("⇄ 좌우")
         self.btn_flip_h.setCheckable(True)
         self.btn_flip_h.setChecked(False)
+        self.btn_flip_h.setStyleSheet("padding: 3px 6px; font-size: 11px;")
         self.btn_flip_h.setToolTip(
-            "유제면이 위로 향하게 ANR 글라스로 눌러 스캔할 때 프리뷰·현상·자동 저장 결과를 모두 좌우 반전합니다. (소스별 기억)"
+            "유제면이 위로 향하게 ANR 글라스로 눌러 스캔할 때 프리뷰·현상·자동 저장 결과를 좌우 반전합니다. (소스별 기억)"
         )
+        self.btn_flip_v = QPushButton("⇅ 상하")
+        self.btn_flip_v.setStyleSheet("padding: 3px 6px; font-size: 11px;")
+        self.btn_flip_v.setToolTip("현재 보기 기준으로 상하 반전 (180° + 좌우 반전으로 환원, 프레임 번호 유지)")
+
         self.chk_overview_dev = QCheckBox("네거티브 반전 프리뷰")
         self.chk_overview_dev.setChecked(True)
         for w in (
             self.btn_overview,
+            self.combo_overview_dpi,
             self.btn_focus_cal,
             self.btn_auto_fit,
             lbl_inset,
             self.spin_auto_fit_inset,
-            self.btn_landscape,
+            self.btn_rot_ccw,
+            self.btn_rot_cw,
             self.btn_flip_h,
+            self.btn_flip_v,
             self.chk_overview_dev,
         ):
             row1.addWidget(w)
@@ -213,6 +237,10 @@ class FlatbedActionBarWidget(QWidget):
             btn.clicked.connect(lambda _=False, k=key: on_preset(k))
             self.preset_buttons[key] = btn
             row2.addWidget(btn)
+        self.btn_custom_grid = QPushButton("커스텀 격자...")
+        self.btn_custom_grid.setStyleSheet("padding: 3px 8px; font-size: 11px;")
+        self.btn_custom_grid.setToolTip("필름 규격과 열×행 수량을 지정해 커스텀 프레임 격자를 일괄 생성합니다.")
+        row2.addWidget(self.btn_custom_grid)
         self.chk_auto_fit_after_overview = QCheckBox("프리뷰 후 자동 맞춤")
         self.chk_auto_fit_after_overview.setChecked(False)
         self.chk_auto_fit_after_overview.setToolTip(
@@ -222,12 +250,28 @@ class FlatbedActionBarWidget(QWidget):
         row2.addStretch(1)
         outer.addLayout(row2)
 
+    def set_orientation_state(self, rot_deg: int, flip_h: bool) -> None:
+        r = normalize_view_rotation_deg(rot_deg)
+        fh = bool(flip_h)
+        summary = format_view_orientation_summary(r, fh)
+        with QSignalBlocker(self.btn_flip_h):
+            self.btn_flip_h.setChecked(fh)
+        with QSignalBlocker(self.btn_landscape):
+            self.btn_landscape.setChecked(r in (90, 270))
+        self.btn_landscape.setText("가로 보기" if r in (90, 270) else "세로 보기")
+        self.btn_rot_ccw.setToolTip(f"반시계 90° 회전 · 현재: {summary}")
+        self.btn_rot_cw.setToolTip(f"시계 90° 회전 · 현재: {summary}")
+        self.btn_flip_h.setToolTip(f"좌우 반전 (소스별 기억) · 현재: {summary}")
+        self.btn_flip_v.setToolTip(f"상하 반전 (180° + 좌우반전) · 현재: {summary}")
+
     def set_busy(self, busy: bool) -> None:
         self._busy = bool(busy)
         self.btn_overview.setEnabled(not self._busy)
+        self.combo_overview_dpi.setEnabled(not self._busy)
         self.btn_focus_cal.setEnabled((not self._busy) and self._focus_cal_supported)
         self.btn_auto_fit.setEnabled(not self._busy)
         self.spin_auto_fit_inset.setEnabled(not self._busy)
+        self.btn_custom_grid.setEnabled(not self._busy)
         self.chk_auto_fit_after_overview.setEnabled(not self._busy)
 
     def apply_source_optics(self, optics: EpsonOpticsInfo) -> None:
@@ -310,6 +354,16 @@ class ScanControlsPanel(QWidget):
         self.btn_dir = self.export_group.btn_dir
         lay.addWidget(self.export_group)
 
+        self.workflow_mode_bar = SegmentedButtonBar(
+            [("스캔 즉시 저장", "immediate"), ("Tab 2 현상 후 저장", "develop_first")],
+            parent=self,
+        )
+        self.workflow_mode_bar.setToolTip(
+            "스캔 즉시 저장: 스캔 직후 출력 폴더에 바로 저장\n"
+            "Tab 2 현상 후 저장: 임시 디스크 큐에 원본 보관 후 Tab 2에서 현상·일괄 저장"
+        )
+        lay.addWidget(self.workflow_mode_bar)
+
         self.btn_scan_single = QPushButton("선택 프레임 스캔")
         lay.addWidget(self.btn_scan_single)
 
@@ -338,7 +392,7 @@ class ScanControlsPanel(QWidget):
         lay.addWidget(self.log_box, stretch=1)
 
     def set_busy(self, busy: bool) -> None:
-        for w in (self.btn_scan_single, self.btn_scan_batch, self.combo_source):
+        for w in (self.btn_scan_single, self.btn_scan_batch, self.combo_source, self.workflow_mode_bar):
             w.setEnabled(not busy)
         self.btn_cancel.setEnabled(busy)
 
@@ -374,17 +428,44 @@ class ScanControlsPanel(QWidget):
             )
 
 
-def render_base_overview_u8(res: Optional[ScanResult], film_type: str, develop_negative: bool) -> Optional[np.ndarray]:
+def build_overview_display_raw(
+    res: Optional[ScanResult],
+    max_dim: int = 2400,
+) -> Optional[np.ndarray]:
+    """Return a display-sized overview array capped at max_dim px so 300/600 DPI stays responsive."""
+    if res is None or res.rgb is None or res.rgb.size == 0:
+        return None
+    rgb = res.rgb
+    h, w = rgb.shape[:2]
+    lim = max(256, int(max_dim))
+    if max(h, w) <= lim:
+        return rgb
+    scale = float(lim) / float(max(h, w))
+    new_w = max(1, int(round(w * scale)))
+    new_h = max(1, int(round(h * scale)))
+    return cv2.resize(rgb, (new_w, new_h), interpolation=cv2.INTER_AREA)
+
+
+def render_base_overview_u8(
+    res: Optional[ScanResult],
+    film_type: str,
+    develop_negative: bool,
+    *,
+    display_raw: Optional[np.ndarray] = None,
+) -> Optional[np.ndarray]:
     """Convert raw flatbed overview ScanResult into an 8-bit display base image."""
     if res is None:
         return None
+    src = display_raw if (display_raw is not None and display_raw.size > 0) else build_overview_display_raw(res)
+    if src is None or src.size == 0:
+        return None
     if develop_negative:
-        return develop_overview_preview(res.rgb, film_type=film_type)
-    if res.rgb.dtype == np.uint16:
+        return develop_overview_preview(src, film_type=film_type)
+    if src.dtype == np.uint16:
         return np.clip(
-            res.rgb.astype(np.float32) * np.float32(255.0 / 65535.0) + np.float32(0.5), 0, 255
+            src.astype(np.float32) * np.float32(255.0 / 65535.0) + np.float32(0.5), 0, 255
         ).astype(np.uint8)
-    return res.rgb.astype(np.uint8)
+    return src.astype(np.uint8)
 
 
 def extract_holder_calibration(
@@ -544,10 +625,33 @@ def bind_scanner_from_summary(summary: Any, current_scanner: Any, usb_lock: Any)
         return EpsonScanner(create_epson_transport(summary)) if isinstance(summary, EpsonDeviceSummary) else EpsonScanner()
 
 
+def build_stage_job(
+    frame_idx: int,
+    res: ScanResult,
+    disk_queue: Any,
+    *,
+    film_type: str = "color_negative",
+    view_rotation_deg: int = 270,
+    view_flip_h: bool = False,
+    locked_calibration: Optional[dict[str, Any]] = None,
+) -> dict[str, Any]:
+    """Assemble an ExportWorker job payload that stages a raw scan into DiskBackedScanQueue."""
+    return {
+        "mode": "stage_to_queue",
+        "frame_index": int(frame_idx),
+        "result": res,
+        "disk_queue": disk_queue,
+        "film_type": str(film_type),
+        "view_rotation_deg": int(view_rotation_deg),
+        "view_flip_h": bool(view_flip_h),
+        "locked_calibration": locked_calibration,
+    }
+
+
 def build_export_job(
     frame_idx: int,
     save_num: int,
-    res: ScanResult,
+    res: Optional[ScanResult],
     params: RenderParams,
     out_dir: str,
     prefix: str,
@@ -555,12 +659,18 @@ def build_export_job(
     jpeg_quality: int = 100,
     prevent_overwrite: bool = True,
     dump_raw_ir: bool = False,
+    *,
+    queued_ref: Optional[Any] = None,
+    disk_queue: Optional[Any] = None,
 ) -> dict[str, Any]:
-    """Assemble an ExportWorker job payload dict."""
+    """Assemble an ExportWorker job payload dict (in-memory or disk-backed streaming)."""
     return {
+        "mode": "export",
         "frame_index": frame_idx,
         "save_num": save_num,
         "result": res,
+        "queued_ref": queued_ref,
+        "disk_queue": disk_queue,
         "params": params,
         "out_dir": out_dir,
         "prefix": prefix,

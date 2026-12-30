@@ -9,12 +9,18 @@ from typing import Any, Optional
 import numpy as np
 from PyQt5.QtCore import QSettings, QSignalBlocker, Qt, QTimer
 from PyQt5.QtWidgets import (
-    QApplication, QFrame, QMainWindow, QMessageBox, QScrollArea,
+    QApplication, QDialog, QFrame, QMainWindow, QMessageBox, QScrollArea,
     QSizePolicy, QSplitter, QTabWidget, QVBoxLayout, QWidget,
 )
 
 from .. import __app_name__, __version__
-from ..esci2 import resolve_option_unit_optics
+from ..disk_queue import (
+    DiskBackedScanQueue,
+    check_queue_disk_space,
+    cleanup_stale_queue_sessions,
+    estimate_queue_batch_bytes,
+)
+from ..esci2 import mm_to_epson_px, resolve_option_unit_optics
 from ..models import EpsonDiagnostic, FrameBox, ScanResult
 from ..processing import _is_positive_film
 from ..scanner import EpsonScanner
@@ -34,9 +40,19 @@ from .noritsu_pad import FlatbedGradeBarWidget, _TEXT_INPUT_TYPES, parse_noritsu
 from .overview_grading import render_graded_overview
 from .scan_controls_panel import (
     FlatbedActionBarWidget, ScanControlsPanel, ScannerToolbarWidget,
-    bind_scanner_from_summary, build_export_job, extract_holder_calibration,
-    open_focus_calibration_dialog, populate_scanner_combo,
-    render_base_overview_u8, show_about_dialog, teardown_window_workers,
+    bind_scanner_from_summary, build_export_job, build_overview_display_raw,
+    build_stage_job, extract_holder_calibration, open_focus_calibration_dialog,
+    populate_scanner_combo, render_base_overview_u8, show_about_dialog, teardown_window_workers,
+)
+from .session_settings import (
+    load_flatbed_session_settings,
+    load_source_view_rotation,
+    save_flatbed_session_settings,
+)
+from ..view_transform import (
+    apply_view_action,
+    normalize_view_rotation_deg,
+    renumber_frames_by_view,
 )
 from .theme import (
     BG_PANEL,
@@ -72,15 +88,24 @@ class EpsonMainWindow(QMainWindow):
         self._settings = settings if settings is not None else QSettings("ScanStudioForEpson", "ScanStudioForEpson")
         self._usb_lock = threading.Lock()
         self._frame_export_enqueued = threading.Event()
+        self._disk_queue = DiskBackedScanQueue()
+        try:
+            cleanup_stale_queue_sessions(current_session_dir=self._disk_queue.session_dir)
+        except Exception:
+            pass
+        self._active_batch_workflow_mode = "immediate"
         self._worker: Optional[FlatbedScanWorker] = None
         self._export_worker = ExportWorker(parent=self)
         self._export_worker.frameExported.connect(lambda idx, p: self._log(f"[저장 완료] F{idx} → {p}"))
         self._export_worker.exportFailed.connect(lambda idx, err: self._log(f"[저장 실패] F{idx}: {err}"))
+        self._export_worker.frameStaged.connect(self._on_frame_staged)
+        self._export_worker.stagingFailed.connect(self._on_staging_failed)
         self._export_worker.start()
 
         self._output_dir = str(Path.cwd() / "scans")
         self._scanned_frames: dict[int, ScanResult] = {}
         self._last_overview: Optional[ScanResult] = None
+        self._display_overview_raw: Optional[np.ndarray] = None
         self._base_overview_u8: Optional[np.ndarray] = None
         self._locked_calibration: Optional[dict[str, Any]] = None
         self._is_busy = False
@@ -91,6 +116,9 @@ class EpsonMainWindow(QMainWindow):
         self._force_close_ready = False
         self._startup_timer = QTimer(self, singleShot=True)
         self._startup_timer.timeout.connect(self._on_connect_clicked)
+        self._settings_save_timer = QTimer(self, singleShot=True)
+        self._settings_save_timer.setInterval(300)
+        self._settings_save_timer.timeout.connect(self._flush_flatbed_settings)
         self._close_timer = QTimer(self, singleShot=True)
         self._close_timer.timeout.connect(self._on_close_timeout)
 
@@ -145,6 +173,10 @@ class EpsonMainWindow(QMainWindow):
         self._develop_panel.exportFrameRequested.connect(self._enqueue_frame_export)
         self._develop_panel.exportAllRequested.connect(self._on_export_all_requested)
         self._develop_panel.colorLockToggled.connect(self._on_color_lock_toggled)
+        self._develop_panel.clearQueueRequested.connect(self._on_clear_queue_requested)
+        self._develop_panel.applyAllCompleted.connect(
+            lambda src, cnt: self._log(f"[일괄 적용] F{src} 현상 설정을 다른 {cnt}개 프레임에 적용했습니다.")
+        )
 
         self._tabs.addTab(self._build_flatbed_tab(), "1. 평판 TPU 프리뷰 && 프레임 지정")
         self._tabs.addTab(self._develop_panel, "2. 프레임 현상 && IR 먼지 확인")
@@ -184,6 +216,9 @@ class EpsonMainWindow(QMainWindow):
 
         self._combo_source.currentIndexChanged.connect(self._on_source_changed)
         self._combo_film.currentIndexChanged.connect(self._on_film_type_changed)
+        self._combo_dpi.currentIndexChanged.connect(lambda _: self._schedule_settings_save())
+        self._chk_ir.toggled.connect(lambda _: self._schedule_settings_save())
+        c.workflow_mode_bar.valueChanged.connect(lambda _: self._schedule_settings_save())
         self._btn_scan_single.clicked.connect(self._on_scan_single_clicked)
         self._btn_scan_batch.clicked.connect(self._on_scan_batch_clicked)
         self._btn_cancel.clicked.connect(self._on_cancel_clicked)
@@ -223,18 +258,25 @@ class EpsonMainWindow(QMainWindow):
         self._btn_overview, self._btn_focus_cal, self._btn_landscape, self._chk_overview_dev = (
             a.btn_overview, a.btn_focus_cal, a.btn_landscape, a.chk_overview_dev,
         )
+        self._combo_overview_dpi = a.combo_overview_dpi
         self._btn_flip_h = a.btn_flip_h
         self._chk_auto_fit_after_overview = a.chk_auto_fit_after_overview
         self._btn_overview.clicked.connect(lambda: self._start_worker("overview"))
+        self._combo_overview_dpi.currentIndexChanged.connect(lambda _: self._schedule_settings_save())
         self._btn_focus_cal.clicked.connect(self._open_focus_calibration)
         a.btn_auto_fit.clicked.connect(self._on_auto_fit_clicked)
+        a.btn_rot_ccw.clicked.connect(lambda: self._apply_view_action("rot_ccw"))
+        a.btn_rot_cw.clicked.connect(lambda: self._apply_view_action("rot_cw"))
+        a.btn_flip_v.clicked.connect(lambda: self._apply_view_action("flip_v"))
+        a.btn_custom_grid.clicked.connect(self._open_custom_grid_dialog)
         self._btn_landscape.toggled.connect(self._on_landscape_toggled)
         self._btn_flip_h.toggled.connect(self._on_flip_h_toggled)
         self._chk_auto_fit_after_overview.toggled.connect(self._on_auto_fit_after_overview_toggled)
-        self._chk_overview_dev.toggled.connect(lambda _: self._rebuild_base_overview())
-        a.btn_zoom_out.clicked.connect(lambda: self._canvas.set_zoom(self._canvas.zoom_level() / 1.2))
-        a.btn_zoom_reset.clicked.connect(lambda: self._canvas.set_zoom(1.0))
-        a.btn_zoom_in.clicked.connect(lambda: self._canvas.set_zoom(self._canvas.zoom_level() * 1.2))
+        a.spin_auto_fit_inset.valueChanged.connect(lambda _: self._schedule_settings_save())
+        self._chk_overview_dev.toggled.connect(self._on_overview_dev_toggled)
+        a.btn_zoom_out.clicked.connect(lambda: self._canvas.zoom_by(1.0 / 1.2))
+        a.btn_zoom_reset.clicked.connect(lambda: self._canvas.zoom_at(1.0))
+        a.btn_zoom_in.clicked.connect(lambda: self._canvas.zoom_by(1.2))
         action_lay.addWidget(self._action_bar)
         center_lay.addWidget(action_wrap)
 
@@ -244,6 +286,7 @@ class EpsonMainWindow(QMainWindow):
         self._canvas.selectionChanged.connect(self._on_canvas_selection_changed)
         self._canvas.frameDoubleClicked.connect(self._open_frame_in_develop)
         self._canvas.deleteRequested.connect(self._delete_selected_frame)
+        self._canvas.renumberRequested.connect(self._renumber_frames_by_view)
         self._canvas.zoomChanged.connect(lambda z: self._action_bar.btn_zoom_reset.setText(f"{int(round(z * 100))}%"))
 
         scroll = QScrollArea(widgetResizable=True, frameShape=QFrame.NoFrame)
@@ -277,6 +320,7 @@ class EpsonMainWindow(QMainWindow):
         self._frame_panel.addRequested.connect(self._add_frame)
         self._frame_panel.removeRequested.connect(self._delete_selected_frame)
         self._frame_panel.checkUnscannedRequested.connect(self._check_unscanned_frames)
+        self._frame_panel.renumberRequested.connect(self._renumber_frames_by_view)
         self._frame_panel.selectionIndicesChanged.connect(self._on_list_selection_changed)
         self._frame_panel.itemCheckToggled.connect(self._on_list_item_check_toggled)
         right_lay.addWidget(self._frame_panel, stretch=1)
@@ -306,20 +350,76 @@ class EpsonMainWindow(QMainWindow):
         self._controls.set_busy(busy)
         self._frame_panel.set_busy(busy)
 
+    def _workflow_mode(self) -> str:
+        val = self._controls.workflow_mode_bar.current_value()
+        return "develop_first" if val == "develop_first" else "immediate"
+
+    def _prepare_scan_frames(self, frames: list[FrameBox]) -> bool:
+        if not frames:
+            return False
+        if self._disk_queue.has_unsaved():
+            unsaved = self._disk_queue.unsaved_count()
+            box = QMessageBox(self)
+            box.setIcon(QMessageBox.Question)
+            box.setWindowTitle("미저장 대기열 확인")
+            box.setText(f"Tab 2 대기열에 미저장 프레임 {unsaved}컷이 남아 있습니다.\n어떻게 진행할까요?")
+            btn_append = box.addButton("기존 목록에 추가", QMessageBox.AcceptRole)
+            btn_clear = box.addButton("기존 목록 비우고 새로 시작", QMessageBox.DestructiveRole)
+            btn_cancel = box.addButton("취소", QMessageBox.RejectRole)
+            box.setDefaultButton(btn_append)
+            box.exec_()
+            clicked = box.clickedButton()
+            if clicked == btn_cancel:
+                return False
+            if clicked == btn_clear:
+                self._clear_all_queue_and_results()
+        if self._workflow_mode() == "develop_first":
+            dpi = int(self._combo_dpi.currentData() or 2400)
+            include_ir = bool(self._chk_ir.isChecked()) and resolve_option_unit_optics(
+                str(self._combo_source.currentData() or "tpu")
+            ).supports_ir
+            req_bytes = estimate_queue_batch_bytes(
+                frames, dpi, include_ir=include_ir, film_type=str(self._combo_film.currentData() or "color_negative")
+            )
+            ok, free_b, req_b = check_queue_disk_space(self._disk_queue.session_dir, req_bytes)
+            if not ok:
+                ans = QMessageBox.warning(
+                    self,
+                    "임시 저장 공간 부족 경고",
+                    f"Tab 2 디스크 큐 예상 필요 용량({req_b / (1024**3):.2f} GB)이 "
+                    f"임시 폴더 여유 공간({free_b / (1024**3):.2f} GB)보다 큽니다.\n계속 진행할까요?",
+                    QMessageBox.Yes | QMessageBox.No,
+                    QMessageBox.No,
+                )
+                if ans != QMessageBox.Yes:
+                    return False
+        return True
+
     def _start_worker(self, action: str, frames: Optional[list[FrameBox]] = None) -> None:
         if self._close_pending or (self._worker and self._worker.isRunning()):
             return
         if action == "scan_frames":
-            self._controls.export_group.begin_batch(frame_indices=[f.index for f in (frames or [])])
+            self._active_batch_workflow_mode = self._workflow_mode()
+            if self._active_batch_workflow_mode == "immediate":
+                self._controls.export_group.begin_batch(frame_indices=[f.index for f in (frames or [])])
         self._set_busy(True)
         self._progress.setValue(0)
         cfg = {
-            "overview_dpi": 150,
+            "overview_dpi": int(self._combo_overview_dpi.currentData() or 150),
             "dpi": int(self._combo_dpi.currentData()),
             "include_ir": bool(self._chk_ir.isChecked()),
             "film_type": str(self._combo_film.currentData()),
             "option_unit": str(self._combo_source.currentData() or "tpu"),
         }
+        if action == "scan_frames" and frames and cfg["include_ir"] and resolve_option_unit_optics(cfg["option_unit"]).supports_ir:
+            for box in frames:
+                w_px = mm_to_epson_px(box.w_mm, cfg["dpi"])
+                h_px = mm_to_epson_px(box.h_mm, cfg["dpi"])
+                if min(w_px, h_px) < 128:
+                    self._log(
+                        f"[IR 안내] F{box.index} 영역({w_px}×{h_px}px)이 128px 미만이어서 "
+                        "IR 정합은 기본 오프셋 폴백으로 진행됩니다."
+                    )
         self._worker = FlatbedScanWorker(
             self._active_scanner(),
             action,
@@ -355,40 +455,99 @@ class EpsonMainWindow(QMainWindow):
         self._on_source_changed()
 
     def _restore_global_flatbed_settings(self) -> None:
-        landscape = read_settings_bool(self._settings, "flatbed/landscape", True)
-        with QSignalBlocker(self._btn_landscape):
-            self._btn_landscape.setChecked(landscape)
-        self._btn_landscape.setText("가로 보기" if landscape else "세로 보기")
-        self._canvas.set_landscape(landscape)
-        self._develop_panel.set_preview_landscape(landscape)
+        cfg = load_flatbed_session_settings(self._settings)
+        self._restoring_source_state = True
+        try:
+            landscape = bool(cfg["landscape"])
+            init_rot = 270 if landscape else 0
+            self._canvas.set_view_rotation_deg(init_rot)
+            self._develop_panel.set_preview_rotation_deg(init_rot)
+            self._action_bar.set_orientation_state(init_rot, self._canvas.is_flip_horizontal())
 
-        auto_fit_after = read_settings_bool(self._settings, "flatbed/auto_fit_after_overview", False)
-        with QSignalBlocker(self._chk_auto_fit_after_overview):
-            self._chk_auto_fit_after_overview.setChecked(auto_fit_after)
+            with QSignalBlocker(self._chk_auto_fit_after_overview):
+                self._chk_auto_fit_after_overview.setChecked(bool(cfg["auto_fit_after_overview"]))
 
-        saved_opt = str(self._settings.value("flatbed/option_unit", "tpu") or "tpu").strip().lower()
-        opt_idx = self._combo_source.findData(saved_opt)
-        if opt_idx >= 0:
-            with QSignalBlocker(self._combo_source):
-                self._combo_source.setCurrentIndex(opt_idx)
+            with QSignalBlocker(self._chk_overview_dev):
+                self._chk_overview_dev.setChecked(bool(cfg["overview_dev"]))
+
+            with QSignalBlocker(self._action_bar.spin_auto_fit_inset):
+                self._action_bar.spin_auto_fit_inset.setValue(float(cfg["auto_fit_inset"]))
+
+            ov_dpi_idx = self._combo_overview_dpi.findData(int(cfg["overview_dpi"]))
+            if ov_dpi_idx >= 0:
+                with QSignalBlocker(self._combo_overview_dpi):
+                    self._combo_overview_dpi.setCurrentIndex(ov_dpi_idx)
+
+            opt_idx = self._combo_source.findData(cfg["option_unit"])
+            if opt_idx >= 0:
+                with QSignalBlocker(self._combo_source):
+                    self._combo_source.setCurrentIndex(opt_idx)
+
+            ft = str(cfg["film_type"])
+            ft_idx = self._combo_film.findData(ft)
+            if ft_idx >= 0:
+                with QSignalBlocker(self._combo_film):
+                    self._combo_film.setCurrentIndex(ft_idx)
+                self._develop_panel.set_default_film_type(ft)
+
+            dpi_idx = self._combo_dpi.findData(int(cfg["scan_dpi"]))
+            if dpi_idx >= 0:
+                with QSignalBlocker(self._combo_dpi):
+                    self._combo_dpi.setCurrentIndex(dpi_idx)
+
+            with QSignalBlocker(self._chk_ir):
+                self._chk_ir.setChecked(bool(cfg["include_ir"]))
+
+            self._controls.workflow_mode_bar.set_value(str(cfg.get("workflow_mode", "immediate")), emit=False)
+        finally:
+            self._restoring_source_state = False
+
+    def _schedule_settings_save(self) -> None:
+        if self._restoring_source_state:
+            return
+        self._settings_save_timer.start()
+
+    def _flush_flatbed_settings(self, option_unit: Optional[str] = None) -> None:
+        self._settings_save_timer.stop()
+        if self._restoring_source_state:
+            return
+        opt = str(option_unit or self._active_option_unit or self._combo_source.currentData() or "tpu").strip().lower()
+        self._save_source_state(opt)
+        save_flatbed_session_settings(
+            self._settings,
+            {
+                "option_unit": opt,
+                "landscape": bool(self._canvas.is_landscape()),
+                "auto_fit_after_overview": bool(self._chk_auto_fit_after_overview.isChecked()),
+                "film_type": str(self._combo_film.currentData() or "color_negative"),
+                "scan_dpi": int(self._combo_dpi.currentData() or 2400),
+                "overview_dpi": int(self._combo_overview_dpi.currentData() or 150),
+                "include_ir": bool(self._chk_ir.isChecked()),
+                "auto_fit_inset": float(self._action_bar.spin_auto_fit_inset.value()),
+                "overview_dev": bool(self._chk_overview_dev.isChecked()),
+                "workflow_mode": self._workflow_mode(),
+            },
+        )
 
     def _save_source_state(self, option_unit: Optional[str] = None) -> None:
         if self._restoring_source_state:
             return
         opt = str(option_unit or self._active_option_unit or self._combo_source.currentData() or "tpu").strip().lower()
         self._settings.setValue(f"flatbed/frames/{opt}", serialize_frame_boxes(self._canvas.frames))
+        self._settings.setValue(f"flatbed/view_rot/{opt}", int(self._canvas.view_rotation_deg()))
         self._settings.setValue(f"flatbed/flip_h/{opt}", bool(self._canvas.is_flip_horizontal()))
 
     def _on_source_changed(self) -> None:
         prev_opt = self._active_option_unit
         opt = str(self._combo_source.currentData() or "tpu").strip().lower()
         if prev_opt is not None and prev_opt != opt:
+            self._settings_save_timer.stop()
             self._save_source_state(prev_opt)
 
         optics = resolve_option_unit_optics(opt)
         w_mm, h_mm = self._active_scanner().area_bounds_mm(opt)
         if self._last_overview is not None and getattr(self._last_overview, "option_unit", "tpu") != opt:
-            self._last_overview, self._base_overview_u8 = None, None
+            self._last_overview, self._display_overview_raw, self._base_overview_u8 = None, None, None
             self._canvas.set_bed_image(None, bed_width_mm=w_mm, bed_height_mm=h_mm)
             if self._locked_calibration is not None:
                 self._locked_calibration = None
@@ -407,11 +566,10 @@ class EpsonMainWindow(QMainWindow):
         if prev_opt != opt:
             self._restoring_source_state = True
             try:
+                legacy_land = read_settings_bool(self._settings, "flatbed/landscape", True)
+                view_rot = load_source_view_rotation(self._settings, opt, legacy_landscape=legacy_land)
                 flip_h = read_settings_bool(self._settings, f"flatbed/flip_h/{opt}", False)
-                with QSignalBlocker(self._btn_flip_h):
-                    self._btn_flip_h.setChecked(flip_h)
-                self._canvas.set_flip_horizontal(flip_h)
-                self._develop_panel.set_preview_flip_horizontal(flip_h)
+                self._set_view_orientation(view_rot, flip_h, save=False)
 
                 saved = deserialize_frame_boxes(self._settings.value(f"flatbed/frames/{opt}", ""), w_mm, h_mm)
                 if saved:
@@ -431,14 +589,17 @@ class EpsonMainWindow(QMainWindow):
     def _on_scan_single_clicked(self) -> None:
         selected = self._canvas.get_selected_indices()
         if selected:
-            self._start_worker("scan_frames", frames=[self._canvas.frames[i] for i in selected])
+            targets = [self._canvas.frames[i] for i in selected]
+            if self._prepare_scan_frames(targets):
+                self._start_worker("scan_frames", frames=targets)
         else:
             QMessageBox.information(self, "프레임 선택", "스캔할 프레임을 선택하세요.")
 
     def _on_scan_batch_clicked(self) -> None:
         targets = [f for f in self._canvas.frames if f.enabled]
         if targets:
-            self._start_worker("scan_frames", frames=targets)
+            if self._prepare_scan_frames(targets):
+                self._start_worker("scan_frames", frames=targets)
         else:
             QMessageBox.information(self, "프레임 없음", "체크된 프레임이 없습니다.")
 
@@ -472,33 +633,76 @@ class EpsonMainWindow(QMainWindow):
             self._develop_panel.set_locked_calibration(None)
         self._sync_grade_bar()
         self._rebuild_base_overview()
+        self._schedule_settings_save()
+
+    def _on_overview_dev_toggled(self, _checked: bool) -> None:
+        self._rebuild_base_overview()
+        self._schedule_settings_save()
+
+    def _set_view_orientation(self, rot_deg: int, flip_h: bool, *, save: bool = True) -> None:
+        rot = normalize_view_rotation_deg(rot_deg)
+        fh = bool(flip_h)
+        self._canvas.set_view_orientation(rot, fh)
+        self._develop_panel.set_preview_orientation(rot, fh)
+        self._action_bar.set_orientation_state(rot, fh)
+        if save:
+            self._schedule_settings_save()
+
+    def _apply_view_action(self, action: str) -> None:
+        new_rot, new_fh = apply_view_action(
+            self._canvas.view_rotation_deg(),
+            self._canvas.is_flip_horizontal(),
+            action,
+        )
+        self._set_view_orientation(new_rot, new_fh, save=True)
+
+    def _renumber_frames_by_view(self) -> None:
+        if self._is_busy or not self._canvas.frames:
+            return
+        renumbered, old_to_new = renumber_frames_by_view(
+            self._canvas.frames,
+            self._canvas.bed_width_mm,
+            self._canvas.bed_height_mm,
+            self._canvas.view_rotation_deg(),
+            self._canvas.is_flip_horizontal(),
+        )
+        if (self._scanned_frames or self._disk_queue.all_refs()) and old_to_new:
+            self._scanned_frames = {int(old_to_new.get(k, k)): v for k, v in self._scanned_frames.items()}
+            self._disk_queue.remap_indices(old_to_new)
+            self._develop_panel.remap_frame_indices(old_to_new)
+        self._canvas.set_frames(renumbered, select_idx=0 if renumbered else -1)
+        msg = f"[번호 재정렬] 현재 보기 기준(좌→우, 위→아래)으로 {len(renumbered)}개 프레임 번호를 다시 매겼습니다."
+        self._set_status_msg(msg)
+        self._log(msg)
 
     def _on_landscape_toggled(self, checked: bool) -> None:
-        self._canvas.set_landscape(checked)
-        self._btn_landscape.setText("가로 보기" if checked else "세로 보기")
-        self._develop_panel.set_preview_landscape(checked)
-        self._settings.setValue("flatbed/landscape", bool(checked))
+        self._set_view_orientation(270 if checked else 0, self._canvas.is_flip_horizontal(), save=True)
 
     def _on_flip_h_toggled(self, checked: bool) -> None:
-        val = bool(checked)
-        self._canvas.set_flip_horizontal(val)
-        self._develop_panel.set_preview_flip_horizontal(val)
-        if not self._restoring_source_state:
-            opt = str(self._active_option_unit or self._combo_source.currentData() or "tpu").strip().lower()
-            self._settings.setValue(f"flatbed/flip_h/{opt}", val)
+        self._set_view_orientation(self._canvas.view_rotation_deg(), bool(checked), save=True)
 
-    def _on_auto_fit_after_overview_toggled(self, checked: bool) -> None:
-        self._settings.setValue("flatbed/auto_fit_after_overview", bool(checked))
+    def _on_auto_fit_after_overview_toggled(self, _checked: bool) -> None:
+        self._schedule_settings_save()
 
     def _rebuild_base_overview(self) -> None:
         ft = str(self._combo_film.currentData() or "color_negative")
-        self._base_overview_u8 = render_base_overview_u8(self._last_overview, ft, self._chk_overview_dev.isChecked())
+        self._display_overview_raw = build_overview_display_raw(self._last_overview, max_dim=2400)
+        self._base_overview_u8 = render_base_overview_u8(
+            self._last_overview,
+            ft,
+            self._chk_overview_dev.isChecked(),
+            display_raw=self._display_overview_raw,
+        )
         self._apply_overview_grading()
 
     def _apply_overview_grading(self) -> None:
         ft = str(self._combo_film.currentData() or "color_negative")
         res = self._last_overview
-        raw_ov = res.rgb if (res is not None and self._chk_overview_dev.isChecked()) else None
+        raw_ov = (
+            self._display_overview_raw
+            if (res is not None and self._chk_overview_dev.isChecked())
+            else None
+        )
         w_mm = res.w_mm if res is not None else self._canvas.bed_width_mm
         h_mm = res.h_mm if res is not None else self._canvas.bed_height_mm
         graded, annotations = render_graded_overview(
@@ -528,41 +732,107 @@ class EpsonMainWindow(QMainWindow):
             self._sync_grade_bar()
             self._apply_overview_grading()
 
-    def _enqueue_frame_export(self, frame_idx: int) -> None:
+    def _enqueue_frame_export(self, frame_idx: int, *, save_num: Optional[int] = None) -> None:
         res = self._scanned_frames.get(frame_idx)
-        if res is None:
+        qref = self._disk_queue.get(frame_idx) if res is None else None
+        if res is None and qref is None:
             self._log(f"[저장 안내] F{frame_idx} 스캔 데이터가 없습니다.")
             return
         eg = self._controls.export_group
+        if save_num is None and qref is not None:
+            eff_num = int(eg.spin_start.value())
+            eg.spin_start.setValue(min(99999, eff_num + 1))
+        elif save_num is not None:
+            eff_num = int(save_num)
+        else:
+            eff_num = eg.save_num_for(frame_idx)
         self._export_worker.enqueue(build_export_job(
-            frame_idx, eg.save_num_for(frame_idx), res, self._develop_panel.effective_params(frame_idx),
+            frame_idx, eff_num, res, self._develop_panel.effective_params(frame_idx),
             self._edit_dir.text().strip() or self._output_dir,
             self._edit_prefix.text().strip() or "epson_scan",
             str(self._combo_fmt.currentData() or "tif"),
             jpeg_quality=int(eg.spin_jpg_quality.value()),
             prevent_overwrite=bool(eg.chk_prevent_overwrite.isChecked()),
             dump_raw_ir=bool(eg.chk_dump_raw_ir.isChecked()),
+            queued_ref=qref,
+            disk_queue=self._disk_queue if qref is not None else None,
         ))
 
     def _on_frame_scanned(self, frame_idx: int, res: ScanResult) -> None:
         try:
-            self._scanned_frames[frame_idx] = res
-            self._controls.export_group.record_scanned(frame_idx)
-            self._develop_panel.set_frame_result(frame_idx, res)
-            self._refresh_frame_list()
-            self._enqueue_frame_export(frame_idx)
+            if self._active_batch_workflow_mode == "develop_first":
+                ft = str(self._combo_film.currentData() or "color_negative")
+                self._export_worker.enqueue(
+                    build_stage_job(
+                        frame_idx,
+                        res,
+                        self._disk_queue,
+                        film_type=ft,
+                        view_rotation_deg=self._canvas.view_rotation_deg(),
+                        view_flip_h=self._canvas.is_flip_horizontal(),
+                        locked_calibration=self._locked_calibration,
+                    )
+                )
+            else:
+                self._scanned_frames[frame_idx] = res
+                self._controls.export_group.record_scanned(frame_idx)
+                self._develop_panel.set_frame_result(frame_idx, res)
+                self._refresh_frame_list()
+                self._enqueue_frame_export(frame_idx)
         finally:
             self._frame_export_enqueued.set()
 
+    def _on_frame_staged(self, frame_idx: int, ref: Any) -> None:
+        self._develop_panel.set_queued_frame(frame_idx, ref, self._disk_queue)
+        self._refresh_frame_list()
+        self._log(f"[대기열 등록] F{frame_idx} ({ref.width_px}×{ref.height_px}px, {ref.dpi} DPI)")
+
+    def _on_staging_failed(self, frame_idx: int, err: str) -> None:
+        self._log(f"[대기열 오류] F{frame_idx}: {err}")
+
+    def _clear_all_queue_and_results(self) -> None:
+        self._scanned_frames.clear()
+        self._disk_queue.clear()
+        self._develop_panel.clear()
+        self._refresh_frame_list()
+
+    def _on_clear_queue_requested(self) -> None:
+        if self._is_busy:
+            return
+        if self._disk_queue.has_unsaved():
+            unsaved = self._disk_queue.unsaved_count()
+            ans = QMessageBox.question(
+                self,
+                "대기열 비우기",
+                f"미저장 프레임 {unsaved}컷의 임시 디스크 파일을 삭제합니다.\n계속할까요?",
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.No,
+            )
+            if ans != QMessageBox.Yes:
+                return
+        self._clear_all_queue_and_results()
+        self._log("[대기열] 작업 대기열 및 임시 캐시 파일을 비웠습니다.")
+
     def _on_export_all_requested(self) -> None:
-        if not self._scanned_frames:
+        all_ids = sorted(set(self._scanned_frames.keys()) | set(self._disk_queue.all_refs().keys()))
+        if not all_ids:
             self._log("[저장 안내] 저장할 스캔 프레임이 없습니다.")
             return
-        for fidx in sorted(self._scanned_frames.keys()):
-            self._enqueue_frame_export(fidx)
+        has_queued = bool(self._disk_queue.all_refs())
+        if has_queued:
+            eg = self._controls.export_group
+            eg.begin_batch(frame_indices=all_ids)
+            for fidx in all_ids:
+                eg.record_scanned(fidx)
+                self._enqueue_frame_export(fidx, save_num=eg.save_num_for(fidx))
+            if (counter_msg := eg.finish_batch()):
+                self._log(counter_msg)
+        else:
+            for fidx in all_ids:
+                self._enqueue_frame_export(fidx)
 
-    def _on_worker_finished(self, action: str, _ok: bool, msg: str) -> None:
-        if action == "scan_frames":
+    def _on_worker_finished(self, action: str, ok: bool, msg: str) -> None:
+        if action == "scan_frames" and self._active_batch_workflow_mode == "immediate":
             if (counter_msg := self._controls.export_group.finish_batch()):
                 self._log(counter_msg)
         if self._close_pending:
@@ -571,10 +841,51 @@ class EpsonMainWindow(QMainWindow):
         self._set_busy(False)
         self._set_status_msg(msg)
         self._log(msg)
+        if (
+            action == "scan_frames"
+            and ok
+            and self._active_batch_workflow_mode == "develop_first"
+            and self._disk_queue.all_refs()
+        ):
+            self._log("[Tab 2 대기열] 스캔 완료 — Tab 2에서 현상 후 저장하세요.")
+            with QSignalBlocker(self._tabs):
+                self._tabs.setCurrentIndex(1)
+            self._toolbar.tab_switcher.set_value("1", emit=False)
 
     def _apply_preset(self, key: str) -> None:
         boxes = build_epson_holder_preset(key, self._canvas.bed_width_mm, self._canvas.bed_height_mm)
         self._canvas.set_frames(boxes, select_idx=0 if boxes else -1)
+
+    def _open_custom_grid_dialog(self) -> None:
+        if self._is_busy:
+            return
+        from .custom_grid_dialog import CustomGridDialog
+
+        dlg = CustomGridDialog(
+            bed_w_mm=self._canvas.bed_width_mm,
+            bed_h_mm=self._canvas.bed_height_mm,
+            view_rotation_deg=self._canvas.view_rotation_deg(),
+            flip_horizontal=self._canvas.is_flip_horizontal(),
+            option_unit=str(self._combo_source.currentData() or "tpu"),
+            settings=self._settings,
+            parent=self,
+        )
+        if dlg.exec_() == QDialog.Accepted and dlg.generated_plan and dlg.generated_plan.boxes:
+            plan = dlg.generated_plan
+            self._canvas.set_frames(plan.boxes, select_idx=0)
+            note = ""
+            if plan.overflowed:
+                note = (
+                    " (자동 맞춤 적용)"
+                    if plan.overflow_mode == "auto_fit"
+                    else f" (범위 밖 {plan.dropped_count}컷 제외)"
+                )
+            msg = (
+                f"[커스텀 격자] {plan.generated_cols}×{plan.generated_rows} "
+                f"({len(plan.boxes)}컷, {plan.effective_frame_w_mm:.1f}×{plan.effective_frame_h_mm:.1f}mm) 생성 완료{note}"
+            )
+            self._set_status_msg(msg)
+            self._log(msg)
 
     def _on_auto_fit_clicked(self) -> None:
         shift_held = bool(QApplication.keyboardModifiers() & Qt.ShiftModifier)
@@ -666,19 +977,20 @@ class EpsonMainWindow(QMainWindow):
         self._refresh_frame_list()
         self._sync_grade_bar()
         self._apply_overview_grading()
-        self._save_source_state()
+        self._schedule_settings_save()
 
     def _check_unscanned_frames(self) -> None:
         if self._is_busy or not self._canvas.frames:
             return
+        known_ids = set(self._scanned_frames.keys()) | set(self._disk_queue.all_refs().keys())
         unscanned = 0
         for box in self._canvas.frames:
-            box.enabled = box.index not in self._scanned_frames
+            box.enabled = box.index not in known_ids
             if box.enabled:
                 unscanned += 1
         self._canvas.update()
         self._refresh_frame_list()
-        self._save_source_state()
+        self._schedule_settings_save()
         msg = f"[미스캔 선택] {len(self._canvas.frames)}개 중 미스캔 {unscanned}개 프레임 체크됨"
         self._set_status_msg(msg)
         self._log(msg)
@@ -769,9 +1081,10 @@ class EpsonMainWindow(QMainWindow):
         super().keyReleaseEvent(event)
 
     def _refresh_frame_list(self) -> None:
+        known_ids = set(self._scanned_frames.keys()) | set(self._disk_queue.all_refs().keys())
         self._frame_panel.refresh(
             self._canvas.frames,
-            set(self._scanned_frames.keys()),
+            known_ids,
             self._develop_panel.all_params(),
             self._canvas.get_selected_indices(),
             self._canvas.selected_idx,
@@ -781,12 +1094,12 @@ class EpsonMainWindow(QMainWindow):
         if 0 <= row < len(self._canvas.frames):
             self._canvas.frames[row].enabled = bool(checked)
             self._canvas.update()
-            self._save_source_state()
+            self._schedule_settings_save()
 
     def _open_frame_in_develop(self, idx: int) -> None:
         if 0 <= idx < len(self._canvas.frames):
             fidx = self._canvas.frames[idx].index
-            if fidx in self._scanned_frames:
+            if fidx in self._scanned_frames or self._disk_queue.get(fidx) is not None:
                 self._develop_panel._refresh_combo(select_idx=fidx)
                 with QSignalBlocker(self._tabs):
                     self._tabs.setCurrentIndex(1)
@@ -830,14 +1143,11 @@ class EpsonMainWindow(QMainWindow):
                 event.ignore()
                 return
         self._close_timer.stop()
-        self._save_source_state()
-        opt = str(self._active_option_unit or self._combo_source.currentData() or "tpu").strip().lower()
-        self._settings.setValue("flatbed/option_unit", opt)
-        self._settings.setValue("flatbed/landscape", bool(self._btn_landscape.isChecked()))
-        self._settings.setValue(
-            "flatbed/auto_fit_after_overview",
-            bool(self._chk_auto_fit_after_overview.isChecked()),
-        )
+        self._flush_flatbed_settings()
         self._controls.export_group.save_settings()
         teardown_window_workers(self._worker, self._develop_panel, self._export_worker, self.real_scanner, self._usb_lock)
+        try:
+            self._disk_queue.cleanup_session()
+        except Exception:
+            pass
         super().closeEvent(event)

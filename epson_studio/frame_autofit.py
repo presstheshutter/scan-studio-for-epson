@@ -9,7 +9,7 @@ from typing import Iterable, Optional
 import cv2
 import numpy as np
 
-from .frame_geometry import clamp_rotated_move_mm, frame_center_mm, frame_corners_mm
+from .frame_geometry import MIN_FRAME_SIZE_MM, clamp_rotated_move_mm, frame_center_mm, frame_corners_mm
 from .models import FrameBox
 
 
@@ -72,7 +72,7 @@ def _gaussian_1d(arr: np.ndarray, sigma: float) -> np.ndarray:
 
 def _morph_1d_close_open(mask: np.ndarray, ksize: int) -> np.ndarray:
     """Apply light 1D morphological closing then opening to a boolean mask."""
-    k = max(1, min(3, int(ksize)))
+    k = max(1, min(11, int(ksize)))
     if k <= 1 or mask.size < 3:
         return mask.copy()
     u8 = (mask.astype(np.uint8) * 255).reshape(1, -1)
@@ -307,7 +307,7 @@ def auto_fit_frame_box(
     h0 = float(orig.h_mm)
     bw = max(1.0, float(bed_w_mm))
     bh = max(1.0, float(bed_h_mm))
-    if w0 < 8.0 or h0 < 8.0:
+    if w0 < MIN_FRAME_SIZE_MM or h0 < MIN_FRAME_SIZE_MM:
         return AutoFitResult(box=orig, changed=False, reason="invalid_image")
 
     lum = _to_luminance_f32(overview_rgb)
@@ -433,7 +433,7 @@ def auto_fit_frame_box(
     b_mm = ((yb_px - center_y_px) / ppm_y - inset) if found_b else (h0 * 0.5)
 
     # Defensive clamping per axis.
-    min_w = max(8.0, w0 * float(min_scale))
+    min_w = max(MIN_FRAME_SIZE_MM, w0 * float(min_scale))
     max_w = min(bw, w0 * float(max_scale))
     new_w = r_mm - l_mm
     shift_lx = 0.5 * (l_mm + r_mm)
@@ -441,7 +441,7 @@ def auto_fit_frame_box(
         l_mm, r_mm = -w0 * 0.5, w0 * 0.5
         found_l = found_r = False
 
-    min_h = max(8.0, h0 * float(min_scale))
+    min_h = max(MIN_FRAME_SIZE_MM, h0 * float(min_scale))
     max_h = min(bh, h0 * float(max_scale))
     new_h = b_mm - t_mm
     shift_ly = 0.5 * (t_mm + b_mm)

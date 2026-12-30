@@ -7,18 +7,25 @@ from typing import Iterable, Optional
 
 import numpy as np
 from PyQt5.QtCore import QPointF, QRectF, Qt, pyqtSignal
-from PyQt5.QtGui import QImage, QPainter, QPixmap
-from PyQt5.QtWidgets import QScrollArea, QSizePolicy, QWidget
+from PyQt5.QtGui import QCursor, QImage, QPainter, QPixmap
+from PyQt5.QtWidgets import QMenu, QScrollArea, QSizePolicy, QWidget
 
 from ..frame_autofit import AutoFitResult, auto_fit_frames as run_auto_fit_frames
 from ..frame_geometry import (
+    MIN_FRAME_SIZE_MM,
     clamp_rotated_move_mm,
     compute_rotated_resize_box,
     normalize_angle_deg,
-    preview_base_rotation_deg,
 )
 from ..models import FrameBox
 from ..processing import apply_frame_orientation
+from ..view_transform import (
+    bed_box_to_disp_mm,
+    disp_delta_to_bed_delta_mm,
+    disp_point_to_bed_mm,
+    display_dims_mm,
+    normalize_view_rotation_deg,
+)
 from .flatbed_canvas_paint import paint_flatbed_canvas
 from .holder_presets import build_epson_holder_preset
 from .theme import MONO_FONT, UI_FONT
@@ -34,10 +41,11 @@ class FlatbedCanvasWidget(QWidget):
     frameDoubleClicked = pyqtSignal(int)
     framesChanged = pyqtSignal()
     deleteRequested = pyqtSignal()
+    renumberRequested = pyqtSignal()
     zoomChanged = pyqtSignal(float)
 
     _HANDLE_PX = 8.0
-    _MIN_SIZE_MM = 8.0
+    _MIN_SIZE_MM = MIN_FRAME_SIZE_MM
     _ROT_STEM_PX = 20.0
     _ROT_KNOB_R = 5.0
     _ROT_HIT_PX = 10.0
@@ -63,7 +71,7 @@ class FlatbedCanvasWidget(QWidget):
         self._sub_rect_mm: Optional[tuple[float, float]] = None
         self._optics_badge_text: str = ""
         self._optics_badge_accent: str = "#38bdf8"
-        self._landscape: bool = True
+        self._view_rotation_deg: int = 270
         self._flip_horizontal: bool = False
         self._raw_u8: Optional[np.ndarray] = None
         self._pixmap: Optional[QPixmap] = None
@@ -81,17 +89,36 @@ class FlatbedCanvasWidget(QWidget):
         self._new_box_anchor_mm: Optional[QPointF] = None
         self._new_box_curr_mm: Optional[QPointF] = None
 
-    def is_landscape(self) -> bool:
-        return self._landscape
+    def view_rotation_deg(self) -> int:
+        return self._view_rotation_deg
 
-    def set_landscape(self, enabled: bool) -> None:
-        val = bool(enabled)
-        if val == self._landscape:
+    def set_view_rotation_deg(self, deg: int) -> None:
+        val = normalize_view_rotation_deg(deg)
+        if val == self._view_rotation_deg:
             return
-        self._landscape = val
+        self._view_rotation_deg = val
         self._rebuild_pixmap()
         self._update_zoom_size()
         self.update()
+
+    def set_view_orientation(self, rot_deg: int, flip_horizontal: bool) -> None:
+        new_rot = normalize_view_rotation_deg(rot_deg)
+        new_flip = bool(flip_horizontal)
+        if new_rot == self._view_rotation_deg and new_flip == self._flip_horizontal:
+            return
+        rot_changed = new_rot != self._view_rotation_deg
+        self._view_rotation_deg = new_rot
+        self._flip_horizontal = new_flip
+        self._rebuild_pixmap()
+        if rot_changed:
+            self._update_zoom_size()
+        self.update()
+
+    def is_landscape(self) -> bool:
+        return self._view_rotation_deg in (90, 270)
+
+    def set_landscape(self, enabled: bool) -> None:
+        self.set_view_rotation_deg(270 if enabled else 0)
 
     def is_flip_horizontal(self) -> bool:
         return self._flip_horizontal
@@ -114,7 +141,7 @@ class FlatbedCanvasWidget(QWidget):
             return
         disp = apply_frame_orientation(
             self._raw_u8,
-            rotation_deg=preview_base_rotation_deg(self._landscape),
+            rotation_deg=self._view_rotation_deg,
             flip_horizontal=self._flip_horizontal,
         )
         img = np.ascontiguousarray(disp, dtype=np.uint8)
@@ -251,7 +278,7 @@ class FlatbedCanvasWidget(QWidget):
         return self._zoom
 
     def _disp_dims_mm(self) -> tuple[float, float]:
-        return (self.bed_height_mm, self.bed_width_mm) if self._landscape else (self.bed_width_mm, self.bed_height_mm)
+        return display_dims_mm(self.bed_width_mm, self.bed_height_mm, self._view_rotation_deg)
 
     def _update_zoom_size(self) -> None:
         if self._zoom <= 1.001:
@@ -267,14 +294,74 @@ class FlatbedCanvasWidget(QWidget):
             self.setMinimumSize(base_w, base_h)
             self.resize(base_w, base_h)
 
-    def set_zoom(self, zoom: float) -> None:
-        new_z = max(1.0, min(6.0, float(zoom)))
+    def _resolve_zoom_anchor_vp(
+        self,
+        scroll: Optional[QScrollArea],
+        anchor_viewport_pos: Optional[QPointF],
+    ) -> Optional[QPointF]:
+        if scroll is None:
+            return None
+        vp = scroll.viewport()
+        vp_rect = QRectF(vp.rect())
+        if anchor_viewport_pos is not None:
+            pt = QPointF(anchor_viewport_pos)
+            return pt if vp_rect.contains(pt) else None
+        if vp.isVisible() and (vp.underMouse() or self.underMouse()):
+            local = QPointF(vp.mapFromGlobal(QCursor.pos()))
+            return local if vp_rect.contains(local) else None
+        return None
+
+    def zoom_at(self, new_scale: float, anchor_viewport_pos: Optional[QPointF] = None) -> None:
+        new_z = max(1.0, min(6.0, float(new_scale)))
         if abs(new_z - self._zoom) < 1e-4:
             return
+        scroll = self._find_scroll_area()
+        anchor_vp = self._resolve_zoom_anchor_vp(scroll, anchor_viewport_pos)
+        old_bed = self._bed_rect()
+        u_frac = 0.0
+        v_frac = 0.0
+        target_vp_x = 0.0
+        target_vp_y = 0.0
+        if scroll is not None:
+            hbar = scroll.horizontalScrollBar()
+            vbar = scroll.verticalScrollBar()
+            old_hx, old_vy = float(hbar.value()), float(vbar.value())
+            if anchor_vp is not None:
+                old_cx = anchor_vp.x() + old_hx
+                old_cy = anchor_vp.y() + old_vy
+                u_frac = (old_cx - old_bed.left()) / max(1.0, old_bed.width())
+                v_frac = (old_cy - old_bed.top()) / max(1.0, old_bed.height())
+                target_vp_x, target_vp_y = anchor_vp.x(), anchor_vp.y()
+            else:
+                # Pointer outside viewport: anchor image top-left (0, 0).
+                u_frac, v_frac = 0.0, 0.0
+                target_vp_x = old_bed.left() - old_hx
+                target_vp_y = old_bed.top() - old_vy
+
         self._zoom = new_z
         self._update_zoom_size()
+        if scroll is not None:
+            hbar = scroll.horizontalScrollBar()
+            vbar = scroll.verticalScrollBar()
+            if new_z <= 1.001:
+                hbar.setValue(0)
+                vbar.setValue(0)
+            else:
+                new_bed = self._bed_rect()
+                new_cx = new_bed.left() + u_frac * new_bed.width()
+                new_cy = new_bed.top() + v_frac * new_bed.height()
+                new_hx = int(round(new_cx - target_vp_x))
+                new_vy = int(round(new_cy - target_vp_y))
+                hbar.setValue(max(hbar.minimum(), min(hbar.maximum(), new_hx)))
+                vbar.setValue(max(vbar.minimum(), min(vbar.maximum(), new_vy)))
         self.update()
         self.zoomChanged.emit(self._zoom)
+
+    def zoom_by(self, factor: float, anchor_viewport_pos: Optional[QPointF] = None) -> None:
+        self.zoom_at(self._zoom * float(factor), anchor_viewport_pos=anchor_viewport_pos)
+
+    def set_zoom(self, zoom: float) -> None:
+        self.zoom_at(zoom, anchor_viewport_pos=None)
 
     def _find_scroll_area(self) -> Optional[QScrollArea]:
         w = self.parentWidget()
@@ -292,19 +379,13 @@ class FlatbedCanvasWidget(QWidget):
             if delta == 0:
                 event.accept()
                 return
-            old_z = self._zoom
-            new_z = max(1.0, min(6.0, old_z * (1.15 if delta > 0 else (1.0 / 1.15))))
-            if abs(new_z - old_z) < 1e-4:
-                event.accept()
-                return
             scroll = self._find_scroll_area()
-            rel_x = event.pos().x() / max(1.0, float(self.width()))
-            rel_y = event.pos().y() / max(1.0, float(self.height()))
-            vp_pos = self.mapTo(scroll.viewport(), event.pos()) if scroll is not None else None
-            self.set_zoom(new_z)
-            if scroll is not None and vp_pos is not None:
-                scroll.horizontalScrollBar().setValue(int(round(rel_x * self.width() - vp_pos.x())))
-                scroll.verticalScrollBar().setValue(int(round(rel_y * self.height() - vp_pos.y())))
+            vp_pos = (
+                QPointF(self.mapTo(scroll.viewport(), event.pos()))
+                if scroll is not None
+                else QPointF(event.pos())
+            )
+            self.zoom_by(1.15 if delta > 0 else (1.0 / 1.15), anchor_viewport_pos=vp_pos)
             event.accept()
             return
         super().wheelEvent(event)
@@ -322,22 +403,30 @@ class FlatbedCanvasWidget(QWidget):
         dw, dh = self._disp_dims_mm()
         su = bed.width() / max(1.0, dw)
         sv = bed.height() / max(1.0, dh)
-        if self._landscape:
-            u0, du = box.y_mm, box.h_mm
-            v0, dv = self.bed_width_mm - (box.x_mm + box.w_mm), box.w_mm
-        else:
-            u0, du = box.x_mm, box.w_mm
-            v0, dv = box.y_mm, box.h_mm
-        if self._flip_horizontal:
-            u0 = dw - (u0 + du)
+        u0, v0, du, dv = bed_box_to_disp_mm(
+            box.x_mm,
+            box.y_mm,
+            box.w_mm,
+            box.h_mm,
+            self.bed_width_mm,
+            self.bed_height_mm,
+            self._view_rotation_deg,
+            self._flip_horizontal,
+        )
         return QRectF(bed.left() + u0 * su, bed.top() + v0 * sv, du * su, dv * sv)
 
     def _px_to_mm(self, pt: QPointF, bed: QRectF) -> QPointF:
         dw, dh = self._disp_dims_mm()
         u_disp = (pt.x() - bed.left()) * dw / max(1.0, bed.width())
-        u_mm = (dw - u_disp) if self._flip_horizontal else u_disp
-        v_mm = (pt.y() - bed.top()) * dh / max(1.0, bed.height())
-        x_mm, y_mm = (self.bed_width_mm - v_mm, u_mm) if self._landscape else (u_mm, v_mm)
+        v_disp = (pt.y() - bed.top()) * dh / max(1.0, bed.height())
+        x_mm, y_mm = disp_point_to_bed_mm(
+            u_disp,
+            v_disp,
+            self.bed_width_mm,
+            self.bed_height_mm,
+            self._view_rotation_deg,
+            self._flip_horizontal,
+        )
         return QPointF(max(0.0, min(self.bed_width_mm, x_mm)), max(0.0, min(self.bed_height_mm, y_mm)))
 
     def _box_geom_px(self, box: FrameBox, bed: QRectF) -> tuple[QPointF, float, float]:
@@ -445,6 +534,11 @@ class FlatbedCanvasWidget(QWidget):
                     self.select_frame(idx)
                 self.framesChanged.emit()
                 self.update()
+            elif self.frames:
+                menu = QMenu(self)
+                act_renum = menu.addAction("현재 보기 기준으로 번호 다시 매기기 (좌→우, 위→아래)")
+                act_renum.triggered.connect(self.renumberRequested.emit)
+                menu.exec_(event.globalPos())
             return
         if event.button() != Qt.LeftButton:
             return
@@ -497,8 +591,9 @@ class FlatbedCanvasWidget(QWidget):
             du_screen_mm = (pos.x() - self._drag_start_px.x()) * dw / max(1.0, bed.width())
             du_mm = -du_screen_mm if self._flip_horizontal else du_screen_mm
             dv_mm = (pos.y() - self._drag_start_px.y()) * dh / max(1.0, bed.height())
-            dx_mm = -dv_mm if self._landscape else du_mm
-            dy_mm = du_mm if self._landscape else dv_mm
+            dx_mm, dy_mm = disp_delta_to_bed_delta_mm(
+                du_screen_mm, dv_mm, self._view_rotation_deg, self._flip_horizontal
+            )
             orig = self._drag_orig_box
             if self._drag_mode == "rotate":
                 center, _, _ = self._box_geom_px(orig, bed)
@@ -540,8 +635,9 @@ class FlatbedCanvasWidget(QWidget):
                 )
                 box = self.frames[self.selected_idx]
                 box.x_mm, box.y_mm, box.w_mm, box.h_mm = compute_rotated_resize_box(
-                    orig, resize_mode, du_mm, dv_mm, self._landscape,
+                    orig, resize_mode, du_mm, dv_mm, self.is_landscape(),
                     self.bed_width_mm, self.bed_height_mm, self._MIN_SIZE_MM,
+                    view_rotation_deg=self._view_rotation_deg,
                 )
                 self._drag_moved = True
             self.update()

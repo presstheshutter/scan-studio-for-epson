@@ -2561,9 +2561,17 @@ class TestEpsonStudioGui(unittest.TestCase):
                 self.assertEqual(frame_center_mm(canvas.frames[0]), c0_orig)
                 self.assertEqual(frame_center_mm(canvas.frames[1]), c1_orig)
 
-                # Border-only check: interior pixels of selected frame match blank canvas bed color (#222222)
-                pix_img = canvas.grab().toImage().convertToFormat(QImage.Format_RGB888)
-                px_col = pix_img.pixelColor(int(round(c0_px.x())), int(round(c0_px.y())))
+                # Border-only check: interior pixels of selected frame match blank canvas bed color (#222222).
+                # Recompute geometry after grab() because grab() activates parent window layout, and sample
+                # inside the frame's lower interior (clear of both the corner label pill and centered bed text).
+                pix = canvas.grab()
+                dpr = float(pix.devicePixelRatio() or 1.0)
+                pix_img = pix.toImage().convertToFormat(QImage.Format_RGB888)
+                bed_grab = canvas._bed_rect()
+                c0_grab, _, hh_grab = canvas._box_geom_px(canvas.frames[0], bed_grab)
+                sample_x = int(round(c0_grab.x() * dpr))
+                sample_y = int(round((c0_grab.y() + hh_grab * 0.45) * dpr))
+                px_col = pix_img.pixelColor(sample_x, sample_y)
                 self.assertEqual((px_col.red(), px_col.green(), px_col.blue()), (0x22, 0x22, 0x22))
 
                 # Grade bar 90 deg rotation applies to all selected frames

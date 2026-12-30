@@ -543,16 +543,16 @@ class DevelopPreviewWorker(QThread):
         super().__init__(parent)
         self._lock = threading.Lock()
         self._cond = threading.Condition(self._lock)
-        self._pending: Optional[tuple[int, int, np.ndarray, Optional[np.ndarray], int, RenderParams, str]] = None
+        self._pending: Optional[tuple[int, int, np.ndarray, Optional[np.ndarray], int, RenderParams, str, Any, bool]] = None
         self._stop = False
-        self._proxy_cache: dict[int, tuple[int, tuple[np.ndarray, Optional[np.ndarray], int]]] = {}
-        self._ir_cache: OrderedDict[tuple[int, int, str, int], dict[str, Any]] = OrderedDict()
+        self._proxy_cache: dict[int, tuple[Any, tuple[np.ndarray, Optional[np.ndarray], int]]] = {}
+        self._ir_cache: OrderedDict[tuple[int, Any, str, int], dict[str, Any]] = OrderedDict()
         self._before_cache: OrderedDict[tuple[Any, ...], np.ndarray] = OrderedDict()
 
     def _get_before_disp(
         self,
         frame_index: int,
-        rgb: np.ndarray,
+        identity_key: Any,
         p_rgb: np.ndarray,
         p_ir: Optional[np.ndarray],
         p_dpi: int,
@@ -568,7 +568,7 @@ class DevelopPreviewWorker(QThread):
         )
         key = (
             frame_index,
-            id(rgb),
+            identity_key,
             str(bp.film_type),
             use_ir,
             int(round(float(bp.ir_sensitivity) * 100)) if use_ir else 0,
@@ -598,27 +598,28 @@ class DevelopPreviewWorker(QThread):
     def _get_proxy(
         self,
         frame_index: int,
+        identity_key: Any,
         rgb: np.ndarray,
         ir: Optional[np.ndarray],
         dpi: int,
     ) -> tuple[np.ndarray, Optional[np.ndarray], int]:
         cached = self._proxy_cache.get(frame_index)
-        if cached is not None and cached[0] == id(rgb):
+        if cached is not None and cached[0] == identity_key:
             return cached[1]
         proxy = build_preview_proxy(rgb, ir, dpi, max_dim=2400)
-        self._proxy_cache[frame_index] = (id(rgb), proxy)
+        self._proxy_cache[frame_index] = (identity_key, proxy)
         return proxy
 
     def _get_ir_entry(
         self,
         frame_index: int,
-        rgb: np.ndarray,
+        identity_key: Any,
         p_rgb: np.ndarray,
         p_ir: np.ndarray,
         p_dpi: int,
         params: RenderParams,
     ) -> dict[str, Any]:
-        key = (frame_index, id(rgb), str(params.film_type), int(round(float(params.ir_sensitivity) * 100)))
+        key = (frame_index, identity_key, str(params.film_type), int(round(float(params.ir_sensitivity) * 100)))
         if key in self._ir_cache:
             self._ir_cache.move_to_end(key)
             return self._ir_cache[key]
@@ -637,9 +638,13 @@ class DevelopPreviewWorker(QThread):
         dpi: int,
         params: RenderParams,
         view_mode: str,
+        *,
+        cache_key: Optional[Any] = None,
+        is_proxy: bool = False,
     ) -> None:
+        id_key = cache_key if cache_key is not None else id(rgb)
         with self._lock:
-            self._pending = (gen, frame_index, rgb, ir, dpi, replace(params), view_mode)
+            self._pending = (gen, frame_index, rgb, ir, dpi, replace(params), view_mode, id_key, bool(is_proxy))
             self._cond.notify()
 
     def stop(self) -> None:
@@ -657,9 +662,12 @@ class DevelopPreviewWorker(QThread):
                     return
                 job = self._pending
                 self._pending = None
-            gen, frame_index, rgb, ir, dpi, params, view_mode = job
+            gen, frame_index, rgb, ir, dpi, params, view_mode, identity_key, is_proxy = job
             try:
-                p_rgb, p_ir, p_dpi = self._get_proxy(frame_index, rgb, ir, dpi)
+                if is_proxy:
+                    p_rgb, p_ir, p_dpi = rgb, ir, max(1, int(dpi))
+                else:
+                    p_rgb, p_ir, p_dpi = self._get_proxy(frame_index, identity_key, rgb, ir, dpi)
                 info: dict[str, Any] = {"proxy_dpi": p_dpi, "ir_label": None}
                 if view_mode == "negative":
                     disp = (p_rgb >> 8).astype(np.uint8) if p_rgb.dtype == np.uint16 else p_rgb.astype(np.uint8)
@@ -685,7 +693,7 @@ class DevelopPreviewWorker(QThread):
                         disp = np.stack([ir_u8, ir_u8, ir_u8], axis=-1)
                         info["ir_label"] = "IR 마스크: 흑백 네거티브는 IR 미지원"
                     else:
-                        entry = self._get_ir_entry(frame_index, rgb, p_rgb, p_ir, p_dpi, params)
+                        entry = self._get_ir_entry(frame_index, identity_key, p_rgb, p_ir, p_dpi, params)
                         ir_u8 = entry.get("ir_aligned_u8")
                         if ir_u8 is None:
                             ir_u8 = ir_to_u8(p_ir)
@@ -718,10 +726,10 @@ class DevelopPreviewWorker(QThread):
                         and str(params.film_type) != "bw_negative"
                     )
                     if use_ir:
-                        entry = self._get_ir_entry(frame_index, rgb, p_rgb, p_ir, p_dpi, params)
+                        entry = self._get_ir_entry(frame_index, identity_key, p_rgb, p_ir, p_dpi, params)
                         ir_state = entry.get("ir_state")
                         info["ir_label"] = format_ir_mask_label(entry.get("defect_mask"), entry.get("diag"))
-                    disp = self._get_before_disp(frame_index, rgb, p_rgb, p_ir, p_dpi, params, ir_state)
+                    disp = self._get_before_disp(frame_index, identity_key, p_rgb, p_ir, p_dpi, params, ir_state)
                     info["before_disp"] = disp
                 else:
                     ir_state = None
@@ -732,7 +740,7 @@ class DevelopPreviewWorker(QThread):
                         and str(params.film_type) != "bw_negative"
                     )
                     if use_ir:
-                        entry = self._get_ir_entry(frame_index, rgb, p_rgb, p_ir, p_dpi, params)
+                        entry = self._get_ir_entry(frame_index, identity_key, p_rgb, p_ir, p_dpi, params)
                         ir_state = entry.get("ir_state")
                         info["ir_label"] = format_ir_mask_label(entry.get("defect_mask"), entry.get("diag"))
                     disp = develop_film_frame(
@@ -744,7 +752,7 @@ class DevelopPreviewWorker(QThread):
                         ir_state=ir_state,
                     )
                     info["before_disp"] = self._get_before_disp(
-                        frame_index, rgb, p_rgb, p_ir, p_dpi, params, ir_state
+                        frame_index, identity_key, p_rgb, p_ir, p_dpi, params, ir_state
                     )
                 self.previewReady.emit(gen, frame_index, disp, None, info)
             except Exception as exc:
@@ -756,6 +764,8 @@ class ExportWorker(QThread):
 
     frameExported = pyqtSignal(int, str)
     exportFailed = pyqtSignal(int, str)
+    frameStaged = pyqtSignal(int, object)
+    stagingFailed = pyqtSignal(int, str)
 
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__(parent)
@@ -800,10 +810,45 @@ class ExportWorker(QThread):
                     self._idle_event.set()
                 return
             frame_idx = int(job["frame_index"])
+            mode = str(job.get("mode", "export") or "export")
             large_frame = False
+            if mode == "stage_to_queue":
+                try:
+                    dq = job["disk_queue"]
+                    res_in: ScanResult = job["result"]
+                    large_frame = True
+                    ref = dq.stage_frame(
+                        frame_idx,
+                        res_in,
+                        film_type=str(job.get("film_type", "color_negative")),
+                        view_rotation_deg=int(job.get("view_rotation_deg", 270)),
+                        view_flip_h=bool(job.get("view_flip_h", False)),
+                        locked_calibration=job.get("locked_calibration"),
+                    )
+                    self.frameStaged.emit(frame_idx, ref)
+                except Exception as exc:
+                    self.stagingFailed.emit(frame_idx, str(exc))
+                finally:
+                    job = None
+                    if "res_in" in locals():
+                        res_in = None  # type: ignore[assignment]
+                    if large_frame:
+                        gc.collect()
+                    with self._state_lock:
+                        self._pending_jobs = max(0, self._pending_jobs - 1)
+                        if self._pending_jobs == 0:
+                            self._idle_event.set()
+                continue
             try:
-                res: ScanResult = job["result"]
-                large_frame = int(getattr(res.rgb, "nbytes", 0) or 0) >= 50 * 1024 * 1024
+                queued_ref = job.get("queued_ref")
+                dq = job.get("disk_queue")
+                raw_res = job.get("result")
+                if raw_res is None and queued_ref is not None and dq is not None:
+                    res: ScanResult = dq.load_full_scan_result(queued_ref)
+                    large_frame = True
+                else:
+                    res = raw_res
+                    large_frame = int(getattr(res.rgb, "nbytes", 0) or 0) >= 50 * 1024 * 1024
                 params: RenderParams = job["params"]
                 out_dir: Path = Path(job["out_dir"])
                 out_dir.mkdir(parents=True, exist_ok=True)
@@ -929,6 +974,8 @@ class ExportWorker(QThread):
                     )
                     saved_paths.extend(str(dump_dir / name) for name in dumped)
 
+                if queued_ref is not None and dq is not None:
+                    dq.mark_saved(frame_idx, True)
                 self.frameExported.emit(frame_idx, ", ".join(saved_paths) + mem_note)
             except Exception as exc:
                 self.exportFailed.emit(frame_idx, str(exc))
