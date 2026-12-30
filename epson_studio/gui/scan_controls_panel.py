@@ -237,6 +237,10 @@ class FlatbedActionBarWidget(QWidget):
             btn.clicked.connect(lambda _=False, k=key: on_preset(k))
             self.preset_buttons[key] = btn
             row2.addWidget(btn)
+        self.btn_custom_grid = QPushButton("커스텀 격자...")
+        self.btn_custom_grid.setStyleSheet("padding: 3px 8px; font-size: 11px;")
+        self.btn_custom_grid.setToolTip("필름 규격과 열×행 수량을 지정해 커스텀 프레임 격자를 일괄 생성합니다.")
+        row2.addWidget(self.btn_custom_grid)
         self.chk_auto_fit_after_overview = QCheckBox("프리뷰 후 자동 맞춤")
         self.chk_auto_fit_after_overview.setChecked(False)
         self.chk_auto_fit_after_overview.setToolTip(
@@ -267,6 +271,7 @@ class FlatbedActionBarWidget(QWidget):
         self.btn_focus_cal.setEnabled((not self._busy) and self._focus_cal_supported)
         self.btn_auto_fit.setEnabled(not self._busy)
         self.spin_auto_fit_inset.setEnabled(not self._busy)
+        self.btn_custom_grid.setEnabled(not self._busy)
         self.chk_auto_fit_after_overview.setEnabled(not self._busy)
 
     def apply_source_optics(self, optics: EpsonOpticsInfo) -> None:

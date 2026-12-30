@@ -107,6 +107,8 @@ jobs:
             --hidden-import epson_studio.it8_calibration \
             --hidden-import epson_studio.gui.focus_cal_dialog \
             --hidden-import epson_studio.gui.focus_tutorial \
+            --hidden-import epson_studio.custom_grid \
+            --hidden-import epson_studio.gui.custom_grid_dialog \
             --exclude-module matplotlib \
             --exclude-module tkinter \
             --exclude-module pytest \

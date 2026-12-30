@@ -166,3 +166,37 @@ def save_flatbed_session_settings(settings: Optional[Any], state: dict[str, Any]
     settings.setValue("flatbed/include_ir", bool(state.get("include_ir", True)))
     settings.setValue("flatbed/auto_fit_inset", inset)
     settings.setValue("flatbed/overview_dev", bool(state.get("overview_dev", True)))
+
+
+def load_custom_grid_settings(settings: Optional[Any]) -> dict[str, Any]:
+    """Load last-used custom grid dialog values from QSettings safely."""
+    valid_presets = ("35mm", "120_645", "120_6x6", "120_6x7", "120_6x9", "120_6x10", "4x5", "custom")
+    return {
+        "preset_key": read_settings_choice(settings, "custom_grid/preset_key", valid_presets, "35mm"),
+        "frame_w_mm": read_settings_float(settings, "custom_grid/frame_w_mm", 36.0, min_val=2.0, max_val=295.0),
+        "frame_h_mm": read_settings_float(settings, "custom_grid/frame_h_mm", 24.0, min_val=2.0, max_val=295.0),
+        "gap_x_mm": read_settings_float(settings, "custom_grid/gap_x_mm", 2.5, min_val=0.0, max_val=50.0),
+        "gap_y_mm": read_settings_float(settings, "custom_grid/gap_y_mm", 6.0, min_val=0.0, max_val=50.0),
+        "cols": read_settings_int(settings, "custom_grid/cols", 6, min_val=1, max_val=12),
+        "rows": read_settings_int(settings, "custom_grid/rows", 2, min_val=1, max_val=12),
+        "order_by_view": read_settings_bool(settings, "custom_grid/order_by_view", True),
+        "overflow_mode": read_settings_choice(
+            settings, "custom_grid/overflow_mode", ("auto_fit", "clip_outside"), "auto_fit"
+        ),
+    }
+
+
+def save_custom_grid_settings(settings: Optional[Any], state: dict[str, Any]) -> None:
+    """Persist custom grid dialog inputs into QSettings."""
+    if settings is None:
+        return
+    settings.setValue("custom_grid/preset_key", str(state.get("preset_key", "35mm")))
+    settings.setValue("custom_grid/frame_w_mm", round(float(state.get("frame_w_mm", 36.0)), 2))
+    settings.setValue("custom_grid/frame_h_mm", round(float(state.get("frame_h_mm", 24.0)), 2))
+    settings.setValue("custom_grid/gap_x_mm", round(float(state.get("gap_x_mm", 2.5)), 2))
+    settings.setValue("custom_grid/gap_y_mm", round(float(state.get("gap_y_mm", 6.0)), 2))
+    settings.setValue("custom_grid/cols", max(1, min(12, int(state.get("cols", 6)))))
+    settings.setValue("custom_grid/rows", max(1, min(12, int(state.get("rows", 2)))))
+    settings.setValue("custom_grid/order_by_view", bool(state.get("order_by_view", True)))
+    mode = "clip_outside" if str(state.get("overflow_mode", "auto_fit")) == "clip_outside" else "auto_fit"
+    settings.setValue("custom_grid/overflow_mode", mode)

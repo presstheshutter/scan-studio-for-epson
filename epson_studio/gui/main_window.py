@@ -9,7 +9,7 @@ from typing import Any, Optional
 import numpy as np
 from PyQt5.QtCore import QSettings, QSignalBlocker, Qt, QTimer
 from PyQt5.QtWidgets import (
-    QApplication, QFrame, QMainWindow, QMessageBox, QScrollArea,
+    QApplication, QDialog, QFrame, QMainWindow, QMessageBox, QScrollArea,
     QSizePolicy, QSplitter, QTabWidget, QVBoxLayout, QWidget,
 )
 
@@ -249,6 +249,7 @@ class EpsonMainWindow(QMainWindow):
         a.btn_rot_ccw.clicked.connect(lambda: self._apply_view_action("rot_ccw"))
         a.btn_rot_cw.clicked.connect(lambda: self._apply_view_action("rot_cw"))
         a.btn_flip_v.clicked.connect(lambda: self._apply_view_action("flip_v"))
+        a.btn_custom_grid.clicked.connect(self._open_custom_grid_dialog)
         self._btn_landscape.toggled.connect(self._on_landscape_toggled)
         self._btn_flip_h.toggled.connect(self._on_flip_h_toggled)
         self._chk_auto_fit_after_overview.toggled.connect(self._on_auto_fit_after_overview_toggled)
@@ -705,6 +706,37 @@ class EpsonMainWindow(QMainWindow):
     def _apply_preset(self, key: str) -> None:
         boxes = build_epson_holder_preset(key, self._canvas.bed_width_mm, self._canvas.bed_height_mm)
         self._canvas.set_frames(boxes, select_idx=0 if boxes else -1)
+
+    def _open_custom_grid_dialog(self) -> None:
+        if self._is_busy:
+            return
+        from .custom_grid_dialog import CustomGridDialog
+
+        dlg = CustomGridDialog(
+            bed_w_mm=self._canvas.bed_width_mm,
+            bed_h_mm=self._canvas.bed_height_mm,
+            view_rotation_deg=self._canvas.view_rotation_deg(),
+            flip_horizontal=self._canvas.is_flip_horizontal(),
+            option_unit=str(self._combo_source.currentData() or "tpu"),
+            settings=self._settings,
+            parent=self,
+        )
+        if dlg.exec_() == QDialog.Accepted and dlg.generated_plan and dlg.generated_plan.boxes:
+            plan = dlg.generated_plan
+            self._canvas.set_frames(plan.boxes, select_idx=0)
+            note = ""
+            if plan.overflowed:
+                note = (
+                    " (자동 맞춤 적용)"
+                    if plan.overflow_mode == "auto_fit"
+                    else f" (범위 밖 {plan.dropped_count}컷 제외)"
+                )
+            msg = (
+                f"[커스텀 격자] {plan.generated_cols}×{plan.generated_rows} "
+                f"({len(plan.boxes)}컷, {plan.effective_frame_w_mm:.1f}×{plan.effective_frame_h_mm:.1f}mm) 생성 완료{note}"
+            )
+            self._set_status_msg(msg)
+            self._log(msg)
 
     def _on_auto_fit_clicked(self) -> None:
         shift_held = bool(QApplication.keyboardModifiers() & Qt.ShiftModifier)
