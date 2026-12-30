@@ -255,6 +255,13 @@ class DevelopPanel(QWidget):
     def set_hold_before(self, active: bool) -> None:
         self._preview.set_hold_before(bool(active))
 
+    def cancel_straighten_if_active(self) -> bool:
+        """Cancel straighten mode and uncheck its toggle button if currently active."""
+        if getattr(self._preview, "_straighten_mode", False) or self._btn_straighten.isChecked():
+            self._exit_straighten_mode()
+            return True
+        return False
+
     def append_log_mirror(self, msg: str) -> None:
         self._log_mirror.append_log(msg)
 

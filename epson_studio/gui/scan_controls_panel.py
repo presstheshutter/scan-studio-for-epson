@@ -32,6 +32,7 @@ from ..processing import RenderParams, _is_positive_film, develop_overview_previ
 from ..view_transform import format_view_orientation_summary, normalize_view_rotation_deg
 from .export_controls import ExportSettingsGroup
 from .noritsu_pad import format_cmyd_compact
+from .session_settings import TAB1_LEFT_MIN_WIDTH
 from .studio_widgets import ElidedLabel, SegmentedButtonBar
 from .theme import (
     BG_PANEL,
@@ -44,7 +45,7 @@ from .theme import (
 
 
 class ScannerToolbarWidget(QFrame):
-    """Unified slim 36px top bar: scanner connection | 1/2 mode switcher | Zen/Connect/About."""
+    """Unified slim 36px top bar: scanner connection | 1/2 mode switcher | Zen/Connect/About/?."""
 
     def __init__(self, app_name: str, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
@@ -102,6 +103,13 @@ class ScannerToolbarWidget(QFrame):
         self.btn_about = QPushButton("정보")
         self.btn_about.setStyleSheet("padding: 3px 8px; font-size: 11px;")
         tb.addWidget(self.btn_about)
+
+        self.btn_help = QPushButton("?")
+        self.btn_help.setFixedWidth(26)
+        self.btn_help.setFocusPolicy(Qt.NoFocus)
+        self.btn_help.setToolTip("단축키 및 숨은 사용 팁 보기")
+        self.btn_help.setStyleSheet("padding: 3px 0px; font-size: 12px; font-weight: bold;")
+        tb.addWidget(self.btn_help)
 
     def set_busy(self, busy: bool) -> None:
         for w in (self.btn_connect, self.chk_sim, self.combo_scanner):
@@ -306,7 +314,7 @@ class ScanControlsPanel(QWidget):
 
     def _build_ui(self, initial_output_dir: str, settings: Optional[QSettings]) -> None:
         self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Expanding)
-        self.setMinimumWidth(220)
+        self.setMinimumWidth(TAB1_LEFT_MIN_WIDTH)
         self.setStyleSheet(f"ScanControlsPanel {{ background-color: {BG_PANEL}; }}")
         lay = QVBoxLayout(self)
         lay.setContentsMargins(6, 6, 6, 6)

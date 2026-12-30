@@ -28,6 +28,7 @@ Epson Perfection V700/V750/V800/V850 필름 스캐너용 데스크톱 스캔·�
 - `epson_studio/gui/frame_list_widget.py` — Tab 1 프레임 목록 패널(다중 선택 표시 및 `+`/`-` 버튼)
 - `epson_studio/gui/session_settings.py` — `QSettings` 세션 설정 안전 파싱·저장 헬퍼
 - `epson_studio/gui/custom_grid_dialog.py` — 필름 규격·열×행 커스텀 격자 생성 모달 다이얼로그
+- `epson_studio/gui/shortcuts_dialog.py` — 상단 `?` 버튼용 단축키·숨은 사용 팁 안내 다이얼로그
 - `epson_studio/gui/main_window.py` — 메인 윈도우
 - `tests/test_epson_studio.py` — 단위 및 헤드리스 GUI 테스트
 
@@ -82,3 +83,6 @@ Epson Perfection V700/V750/V800/V850 필름 스캐너용 데스크톱 스캔·�
 - [x] [Phase 2/4] 프리뷰 해상도 선택(`150/300/600 DPI`) + `2400px` 표시 프록시 캐싱, D4 8방향 회전/플립(`↺ 90°`/`↻ 90°`/`⇄ 좌우`/`⇅ 상하`, `view_transform.py`), 프레임 번호 유지 및 선택적 `[번호 정렬]`(빈 영역 우클릭/목록 버튼), 소스별 `view_rot/{opt}` 마이그레이션 — `feat/viewport-d4-grid-queue` (`036f0ce`, 123건 테스트 통과)
 - [x] [Phase 3/4] 필름 타입 + 가로×세로(열×행) 커스텀 격자 일괄 생성(`custom_grid.py`, `custom_grid_dialog.py`), D4 보기 방향 연동 중앙 배치·초과 시 자동 맞춤/제외, `QSettings` 기억 및 PyInstaller `--hidden-import` 동기화 — `feat/viewport-d4-grid-queue` (`5a84416`, 127건 테스트 통과)
 - [x] [Phase 4/4] `스캔 즉시 저장` vs `Tab 2 현상 후 저장` 2-way 토글 및 디스크 백킹 큐(`disk_queue.py`), `ExportWorker` 백그라운드 스테이징/스트리밍 Export(`_wait_export_and_settle` 직렬화 유지), `DevelopPreviewWorker` `cache_key`/`is_proxy`, Tab 2 `[현재 설정 전체 적용]`·`[대기열 비우기]`, 미저장 확인/여유 공간 경고/종료·스테일 클린업 — `feat/viewport-d4-grid-queue` (130건 테스트 통과)
+- [x] Windows/macOS 기본 저장 경로 통일(`~/Pictures/ScanStudioForEpson`) 및 쓰기 불가 레거시 경로(`/scans`, `.app` 내부, `AppTranslocation`, `Program Files`, `System32` 등) 자동 보정·열기 오류 가드, Tab 1 초기 스플리터 비율 상향(`360 : 750 : 330`, 창 `1440×880`, 최소 폭 `180/200px`, `QSettings` 기억·Zen 모드 보호), `저장 경로` 입력칸 전체 폭 2줄 배치·툴팁 동기화, Tab 1 캔버스 더블클릭 → Tab 2 자동 이동 제거 — `fix/default-save-dir-and-layout` (136건 테스트 통과)
+- [x] 전역 `QApplication` `eventFilter` 기반 단축키 전면 복구(`Tab` Zen 토글, `Space` 홀드 `BEFORE`/포커스 해제 안전 복구, `J` 클리핑, `Esc` 수평 보정 취소, `Delete`/`1~9`·`Shift+1~9` 읽기 전용 위젯 허용) 및 상단 `?` 버튼·`shortcuts_dialog.py` 단축키/팁 다이얼로그 추가, PyInstaller `--hidden-import` 동기화 — `fix/default-save-dir-and-layout` (140건 테스트 통과)
+- [x] `v0.6.0` 릴리즈 메타데이터·문서·CI 동기화(`epson_studio/__init__.py`, `ChangeLog.txt`, `README.md`, `release.yml`, `release-macos-intel.yml` `studio_widgets` 포함) — `fix/default-save-dir-and-layout`

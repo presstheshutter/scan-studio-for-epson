@@ -1,5 +1,36 @@
 # ChangeLog — Scan Studio for Epson
 
+## [v0.6.0] - 2026-12-30
+
+### 뉴트럴 그레이 플랫 UI 리디자인 · 단축키 전면 복구 · `?` 도움말
+- `epson_studio/gui/theme.py`, `epson_studio/gui/studio_widgets.py`, `epson_studio/gui/develop_panel.py`, `epson_studio/gui/noritsu_pad.py`, `epson_studio/gui/main_window.py`, `epson_studio/gui/shortcuts_dialog.py`
+  - Tab 1 풀 하이트 3단 레이아웃 및 Tab 2 안 C 제로스크롤 프로 랩(`AFTER | BEFORE | NEG | IR MASK`, `SPLIT` 커튼 비교, `Space` 홀드 `BEFORE`, `J` 클리핑 오버레이, 실시간 X/Y·RGB·L HUD, `Tab` Zen 모드) 적용.
+  - 전역 `QApplication` `eventFilter` 기반 단축키 전면 복구 및 `is_text_input_widget()` 정밀화로 읽기 전용 `QComboBox`/`QPlainTextEdit`/`QListWidget`/버튼 포커스에서도 `Tab`, `Space`, `J`, `Esc`(수평 보정 취소), `Delete`, `1~9`/`Shift+1~9` 노리츠 보정이 정상 동작하도록 개선(`WindowDeactivate` 시 hold 자동 해제).
+  - 상단 `정보` 오른쪽에 `?` 버튼 및 다크 테마 단축키·숨은 사용 팁 다이얼로그(`ShortcutsHelpDialog`) 추가.
+
+### 저장 경로 통일 · 초기 레이아웃 개선 · Tab 1 오이동 방지
+- `epson_studio/gui/session_settings.py`, `epson_studio/gui/export_controls.py`, `epson_studio/gui/scan_controls_panel.py`, `epson_studio/gui/flatbed_canvas.py`, `epson_studio/gui/main_window.py`
+  - Windows·macOS 기본 저장 경로를 `~/Pictures/ScanStudioForEpson`으로 통일하고, macOS `/scans`·`.app` 번들 내부·`AppTranslocation` 및 Windows `Program Files`·`System32` 등 쓰기 불가 레거시 경로를 자동 감지해 안전 경로로 복구. 폴더 열기 실패(`OSError`) 시 경고창 표시 가드 추가.
+  - `저장 경로` 입력칸을 전체 폭 2줄 배치로 변경하고 전체 경로 툴팁 자동 동기화.
+  - Tab 1 초기 창 크기(`1440×880`) 및 스플리터 비율 상향(`360 : 750 : 330`, 최소 폭 좌 `180px` / 우 `200px`, `QSettings` 기억·Zen 모드 덮어쓰기 방지).
+  - 프레임 미세 조정 중 오작동을 일으키던 Tab 1 캔버스 더블클릭 → Tab 2 자동 이동 제거(회전 손잡이 `0°` 초기화 유지, 나머지 빠른 클릭은 `mousePressEvent` 위임).
+
+### IR v4 먼지 복원 · 흑백 1채널 스캔 · TPU2 ANR 글래스 · 워크플로우 Phase 1~4
+- `epson_studio/processing.py`, `epson_studio/esci2.py`, `epson_studio/scanner.py`, `epson_studio/view_transform.py`, `epson_studio/custom_grid.py`, `epson_studio/disk_queue.py`, `epson_studio/gui/custom_grid_dialog.py`
+  - Coolscan IR v4 전방향(0~180°) 2스케일 리지 맵·점형 필터·동적 Telea 인페인팅 먼지/스크래치 복원 이식.
+  - 흑백 네거티브(`bw_negative`) 전용 16-bit 1채널(Grayscale) 스캔·전송량 1/3 절감 및 대용량 배치 USB 안정화(`DEFAULT_NON_IR_STRIP_BUDGET_BYTES=120 MiB`, `Stage 1` 짧은 응답 드레인/`ESC @` 복구).
+  - TPU2 + 8×10 ANR 글래스 워크플로우(`⇄ 좌우` 반전 통합, 광폭 2열 프리셋, `프리뷰 후 자동 맞춤`, `미스캔만` 일괄 체크).
+  - Phase 1~4: 통합 앵커 줌·`QSettings` 세션 캐시 확장·최소 프레임 `2.0 mm`, `150/300/600 DPI` 프리뷰 선택 + D4 8방향 보기·번호 재정렬, 필름 규격·열×행 커스텀 격자 생성, `Tab 2 현상 후 저장` 디스크 백킹 큐(`ExportWorker` 스트리밍·`현재 설정 전체 적용`·여유 공간 점검·스테일 정리).
+
+### 릴리즈 CI · 후원 안내 정비
+- `.github/workflows/release.yml`, `.github/workflows/release-macos-intel.yml`, `build_exe.bat`, `.github/FUNDING.yml`, `README.md`
+  - macOS Intel(`x86_64`) 독립 릴리즈 워크플로우(`macos-15-intel`) 및 Ko-fi 후원 링크 추가, `v0.6.0` 버전·다운로드 파일명·PyInstaller `--hidden-import`(`shortcuts_dialog`, `studio_widgets`) 동기화.
+
+### 회귀 테스트
+- `python -X faulthandler -m unittest discover -s tests -v`: **140건 전체 통과**.
+
+---
+
 ## [v0.5.2] - 2026-12-28
 
 ### 포커스 캘리브레이션 튜토리얼 모드(단계별 가이드) 및 안전 보강

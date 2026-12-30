@@ -677,21 +677,22 @@ class FlatbedCanvasWidget(QWidget):
         self.update()
 
     def mouseDoubleClickEvent(self, event) -> None:
-        idx, mode = self._hit_test(QPointF(event.pos()))
-        if idx >= 0 and mode == "rotate":
-            cur_sel = self.get_selected_indices()
-            if idx in cur_sel and len(cur_sel) > 1:
-                for i in cur_sel:
-                    self.frames[i].rotation_deg = 0.0
-            else:
-                self.frames[idx].rotation_deg = 0.0
-                self.select_frame(idx)
-            self.framesChanged.emit()
-            self.update()
-            return
-        if idx >= 0:
-            self.select_frame(idx)
-            self.frameDoubleClicked.emit(idx)
+        if event.button() == Qt.LeftButton and event.modifiers() == Qt.NoModifier:
+            idx, mode = self._hit_test(QPointF(event.pos()))
+            if idx >= 0 and mode == "rotate":
+                cur_sel = self.get_selected_indices()
+                if idx in cur_sel and len(cur_sel) > 1:
+                    for i in cur_sel:
+                        self.frames[i].rotation_deg = 0.0
+                else:
+                    self.frames[idx].rotation_deg = 0.0
+                    self.select_frame(idx)
+                self.framesChanged.emit()
+                self.update()
+                return
+        # Treat all other rapid clicks (resize handles, frame body, right-click toggle, Ctrl+click)
+        # as normal press events so frame adjustments never drop drags or jump to Tab 2.
+        self.mousePressEvent(event)
 
     def keyPressEvent(self, event) -> None:
         if event.key() in (Qt.Key_Delete, Qt.Key_Backspace) and self.get_selected_indices():

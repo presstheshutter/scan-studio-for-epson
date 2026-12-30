@@ -7,7 +7,7 @@ import threading
 from typing import Any, Optional
 
 import numpy as np
-from PyQt5.QtCore import QSettings, QSignalBlocker, Qt, QTimer
+from PyQt5.QtCore import QEvent, QSettings, QSignalBlocker, Qt, QTimer
 from PyQt5.QtWidgets import (
     QApplication, QDialog, QFrame, QMainWindow, QMessageBox, QScrollArea,
     QSizePolicy, QSplitter, QTabWidget, QVBoxLayout, QWidget,
@@ -36,7 +36,8 @@ from .holder_presets import (
     read_settings_bool,
     serialize_frame_boxes,
 )
-from .noritsu_pad import FlatbedGradeBarWidget, _TEXT_INPUT_TYPES, parse_noritsu_key_event
+from .noritsu_pad import FlatbedGradeBarWidget, is_text_input_widget, parse_noritsu_key_event
+from .shortcuts_dialog import show_shortcuts_dialog
 from .overview_grading import render_graded_overview
 from .scan_controls_panel import (
     FlatbedActionBarWidget, ScanControlsPanel, ScannerToolbarWidget,
@@ -45,9 +46,16 @@ from .scan_controls_panel import (
     populate_scanner_combo, render_base_overview_u8, show_about_dialog, teardown_window_workers,
 )
 from .session_settings import (
+    DEFAULT_TAB1_SPLITTER_SIZES,
+    TAB1_CENTER_MIN_WIDTH,
+    TAB1_RIGHT_MIN_WIDTH,
+    default_output_dir,
     load_flatbed_session_settings,
     load_source_view_rotation,
+    load_tab1_splitter_sizes,
+    resolve_safe_output_dir,
     save_flatbed_session_settings,
+    save_tab1_splitter_sizes,
 )
 from ..view_transform import (
     apply_view_action,
@@ -78,7 +86,7 @@ class EpsonMainWindow(QMainWindow):
     ):
         super().__init__(parent)
         self.setWindowTitle(f"{__app_name__} v{__version__} (V700 · V750 · V800 · V850)")
-        self.resize(1360, 860)
+        self.resize(1440, 880)
         self.setStyleSheet(DARK_STYLESHEET)
 
         self.real_scanner = EpsonScanner()
@@ -102,7 +110,7 @@ class EpsonMainWindow(QMainWindow):
         self._export_worker.stagingFailed.connect(self._on_staging_failed)
         self._export_worker.start()
 
-        self._output_dir = str(Path.cwd() / "scans")
+        self._output_dir = default_output_dir()
         self._scanned_frames: dict[int, ScanResult] = {}
         self._last_overview: Optional[ScanResult] = None
         self._display_overview_raw: Optional[np.ndarray] = None
@@ -121,11 +129,17 @@ class EpsonMainWindow(QMainWindow):
         self._settings_save_timer.timeout.connect(self._flush_flatbed_settings)
         self._close_timer = QTimer(self, singleShot=True)
         self._close_timer.timeout.connect(self._on_close_timeout)
+        self._app_filter_installed = False
 
         self._build_ui()
         self._restore_global_flatbed_settings()
         self._on_source_changed()
         self._refresh_scanner_list(bind=not initial_simulation)
+
+        app = QApplication.instance()
+        if app is not None:
+            app.installEventFilter(self)
+            self._app_filter_installed = True
 
         if initial_simulation:
             self._chk_sim.setChecked(True)
@@ -161,6 +175,7 @@ class EpsonMainWindow(QMainWindow):
         self._btn_connect.clicked.connect(self._on_connect_clicked)
         self._toolbar.btn_zen.toggled.connect(self._on_zen_toggled)
         self._toolbar.btn_about.clicked.connect(lambda: show_about_dialog(self, __app_name__, __version__))
+        self._toolbar.btn_help.clicked.connect(lambda: show_shortcuts_dialog(self))
         outer.addWidget(self._toolbar)
 
         self._tabs = QTabWidget()
@@ -239,7 +254,7 @@ class EpsonMainWindow(QMainWindow):
 
         # Center full-height flatbed TPU preview stage
         center = QWidget()
-        center.setMinimumWidth(420)
+        center.setMinimumWidth(TAB1_CENTER_MIN_WIDTH)
         center_lay = QVBoxLayout(center)
         center_lay.setContentsMargins(0, 0, 0, 0)
         center_lay.setSpacing(0)
@@ -284,7 +299,6 @@ class EpsonMainWindow(QMainWindow):
         self._canvas.framesChanged.connect(self._on_canvas_frames_changed)
         self._canvas.frameSelected.connect(lambda _idx: self._sync_grade_bar())
         self._canvas.selectionChanged.connect(self._on_canvas_selection_changed)
-        self._canvas.frameDoubleClicked.connect(self._open_frame_in_develop)
         self._canvas.deleteRequested.connect(self._delete_selected_frame)
         self._canvas.renumberRequested.connect(self._renumber_frames_by_view)
         self._canvas.zoomChanged.connect(lambda z: self._action_bar.btn_zoom_reset.setText(f"{int(round(z * 100))}%"))
@@ -297,7 +311,7 @@ class EpsonMainWindow(QMainWindow):
         # Right full-height rail: Gray+Underline Noritsu Pad + Tall Frame List
         self._tab1_right_rail = QFrame()
         self._tab1_right_rail.setObjectName("tab1RightRail")
-        self._tab1_right_rail.setMinimumWidth(248)
+        self._tab1_right_rail.setMinimumWidth(TAB1_RIGHT_MIN_WIDTH)
         self._tab1_right_rail.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Expanding)
         self._tab1_right_rail.setStyleSheet(
             f"QFrame#tab1RightRail {{ background-color: {BG_PANEL}; }}"
@@ -329,7 +343,8 @@ class EpsonMainWindow(QMainWindow):
         self._splitter.setStretchFactor(0, 0)
         self._splitter.setStretchFactor(1, 1)
         self._splitter.setStretchFactor(2, 0)
-        self._splitter.setSizes([256, 820, 276])
+        self._splitter.setSizes(list(DEFAULT_TAB1_SPLITTER_SIZES))
+        self._splitter.splitterMoved.connect(lambda *_: self._schedule_settings_save())
         return tab
 
     def _selected_frame_index(self) -> Optional[int]:
@@ -499,6 +514,11 @@ class EpsonMainWindow(QMainWindow):
                 self._chk_ir.setChecked(bool(cfg["include_ir"]))
 
             self._controls.workflow_mode_bar.set_value(str(cfg.get("workflow_mode", "immediate")), emit=False)
+            self._splitter.setSizes(load_tab1_splitter_sizes(self._settings))
+            if self._controls.export_group.replaced_dir_notice is not None:
+                old_dir, new_dir = self._controls.export_group.replaced_dir_notice
+                self._controls.export_group.replaced_dir_notice = None
+                self._log(f"[저장 경로 보정] 쓰기 불가 경로('{old_dir}')를 기본 경로('{new_dir}')로 자동 변경했습니다.")
         finally:
             self._restoring_source_state = False
 
@@ -528,6 +548,8 @@ class EpsonMainWindow(QMainWindow):
                 "workflow_mode": self._workflow_mode(),
             },
         )
+        if not self._zen_mode:
+            save_tab1_splitter_sizes(self._settings, self._splitter.sizes())
 
     def _save_source_state(self, option_unit: Optional[str] = None) -> None:
         if self._restoring_source_state:
@@ -746,9 +768,17 @@ class EpsonMainWindow(QMainWindow):
             eff_num = int(save_num)
         else:
             eff_num = eg.save_num_for(frame_idx)
+        out_dir, replaced = resolve_safe_output_dir(
+            self._edit_dir.text().strip() or self._output_dir,
+            fallback_dir=self._output_dir,
+        )
+        if replaced:
+            old_dir = self._edit_dir.text().strip()
+            self._edit_dir.setText(out_dir)
+            self._log(f"[저장 경로 보정] 쓰기 불가 경로('{old_dir}')를 기본 경로('{out_dir}')로 자동 변경했습니다.")
         self._export_worker.enqueue(build_export_job(
             frame_idx, eff_num, res, self._develop_panel.effective_params(frame_idx),
-            self._edit_dir.text().strip() or self._output_dir,
+            out_dir,
             self._edit_prefix.text().strip() or "epson_scan",
             str(self._combo_fmt.currentData() or "tif"),
             jpeg_quality=int(eg.spin_jpg_quality.value()),
@@ -1035,47 +1065,103 @@ class EpsonMainWindow(QMainWindow):
         self._sync_grade_bar()
         self._apply_overview_grading()
 
-    def keyPressEvent(self, event) -> None:
-        focus = QApplication.focusWidget()
-        is_text_focus = isinstance(focus, _TEXT_INPUT_TYPES)
-        if not is_text_focus and event.key() == Qt.Key_Tab and event.modifiers() == Qt.NoModifier:
-            self._toggle_zen_mode()
+    def eventFilter(self, obj, event) -> bool:
+        etype = event.type()
+        if etype in (QEvent.WindowDeactivate, QEvent.ApplicationDeactivate):
+            if obj is self or obj is QApplication.instance():
+                self._develop_panel.set_hold_before(False)
+            return False
+        if etype not in (QEvent.KeyPress, QEvent.KeyRelease):
+            return False
+        if not isinstance(obj, QWidget) or obj.window() is not self:
+            return False
+        if QApplication.activeModalWidget() is not None or QApplication.activePopupWidget() is not None:
+            return False
+        handled = (
+            self._handle_shortcut_key_press(event, target_widget=obj)
+            if etype == QEvent.KeyPress
+            else self._handle_shortcut_key_release(event, target_widget=obj)
+        )
+        if handled:
             event.accept()
-            return
-        if self._tabs.currentIndex() == 1 and not is_text_focus:
-            if event.key() == Qt.Key_Space and not event.isAutoRepeat():
-                self._develop_panel.set_hold_before(True)
-                event.accept()
-                return
-            if event.key() == Qt.Key_J and event.modifiers() == Qt.NoModifier:
-                self._develop_panel.toggle_clipping()
-                event.accept()
-                return
+            return True
+        return False
+
+    def _handle_shortcut_key_press(self, event, target_widget: Optional[QWidget] = None) -> bool:
+        focus = QApplication.focusWidget()
+        is_text = is_text_input_widget(focus) or is_text_input_widget(target_widget)
+        key = event.key()
+        mods = event.modifiers()
+
+        if not is_text and key == Qt.Key_Tab and mods == Qt.NoModifier:
+            if not event.isAutoRepeat():
+                self._toggle_zen_mode()
+            return True
+
+        if self._tabs.currentIndex() == 1:
+            if key == Qt.Key_Escape and self._develop_panel.cancel_straighten_if_active():
+                return True
+            if not is_text and key == Qt.Key_Space and mods == Qt.NoModifier:
+                if not event.isAutoRepeat():
+                    self._develop_panel.set_hold_before(True)
+                return True
+            if not is_text and key == Qt.Key_J and mods == Qt.NoModifier:
+                if not event.isAutoRepeat():
+                    self._develop_panel.toggle_clipping()
+                return True
+
         if (
             self._tabs.currentIndex() == 0
-            and not is_text_focus
+            and not is_text
             and (
-                event.key() == Qt.Key_Delete
-                or (event.key() == Qt.Key_Backspace and focus in (self._canvas, self._frame_list))
+                key == Qt.Key_Delete
+                or (
+                    key == Qt.Key_Backspace
+                    and (
+                        focus in (self._canvas, self._frame_list)
+                        or target_widget in (self._canvas, self._frame_list)
+                    )
+                )
             )
         ):
             if self._canvas.get_selected_indices():
                 self._delete_selected_frame()
-                event.accept()
-                return
-        parsed = parse_noritsu_key_event(event)
-        if parsed is not None:
-            axis, delta = parsed
-            target_fidx = self._develop_panel.current_frame_idx() if self._tabs.currentIndex() == 1 else self._selected_frame_index()
-            if target_fidx is not None:
-                self._develop_panel.reset_cmyd(target_fidx) if axis == "reset" else self._develop_panel.adjust_cmyd(target_fidx, axis, delta)
-                event.accept()
-                return
+                return True
+
+        if not is_text:
+            parsed = parse_noritsu_key_event(event, check_focus=False)
+            if parsed is not None:
+                axis, delta = parsed
+                target_fidx = (
+                    self._develop_panel.current_frame_idx()
+                    if self._tabs.currentIndex() == 1
+                    else self._selected_frame_index()
+                )
+                if target_fidx is not None:
+                    if axis == "reset":
+                        self._develop_panel.reset_cmyd(target_fidx)
+                    else:
+                        self._develop_panel.adjust_cmyd(target_fidx, axis, delta)
+                    return True
+        return False
+
+    def _handle_shortcut_key_release(self, event, target_widget: Optional[QWidget] = None) -> bool:
+        if self._tabs.currentIndex() == 1 and event.key() == Qt.Key_Space:
+            is_text = is_text_input_widget(QApplication.focusWidget()) or is_text_input_widget(target_widget)
+            if not is_text:
+                if not event.isAutoRepeat():
+                    self._develop_panel.set_hold_before(False)
+                return True
+        return False
+
+    def keyPressEvent(self, event) -> None:
+        if self._handle_shortcut_key_press(event):
+            event.accept()
+            return
         super().keyPressEvent(event)
 
     def keyReleaseEvent(self, event) -> None:
-        if self._tabs.currentIndex() == 1 and event.key() == Qt.Key_Space and not event.isAutoRepeat():
-            self._develop_panel.set_hold_before(False)
+        if self._handle_shortcut_key_release(event):
             event.accept()
             return
         super().keyReleaseEvent(event)
@@ -1143,6 +1229,11 @@ class EpsonMainWindow(QMainWindow):
                 event.ignore()
                 return
         self._close_timer.stop()
+        if self._app_filter_installed:
+            app = QApplication.instance()
+            if app is not None:
+                app.removeEventFilter(self)
+            self._app_filter_installed = False
         self._flush_flatbed_settings()
         self._controls.export_group.save_settings()
         teardown_window_workers(self._worker, self._develop_panel, self._export_worker, self.real_scanner, self._usb_lock)
