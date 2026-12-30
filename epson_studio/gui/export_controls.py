@@ -15,11 +15,14 @@ from PyQt5.QtWidgets import (
     QGroupBox,
     QHBoxLayout,
     QLineEdit,
+    QMessageBox,
     QPushButton,
     QSizePolicy,
     QSpinBox,
     QWidget,
 )
+
+from .session_settings import default_output_dir, resolve_safe_output_dir
 
 
 class ExportSettingsGroup(QGroupBox):
@@ -33,10 +36,12 @@ class ExportSettingsGroup(QGroupBox):
     ) -> None:
         super().__init__("저장 설정", parent)
         self._settings = settings
+        self._default_output_dir = str(initial_output_dir or default_output_dir())
+        self.replaced_dir_notice: Optional[tuple[str, str]] = None
         self._batch_start_num: Optional[int] = None
         self._batch_scanned_frames: list[int] = []
         self._batch_frame_order: dict[int, int] = {}
-        self._build_ui(initial_output_dir)
+        self._build_ui(self._default_output_dir)
         if self._settings is not None:
             self.load_settings()
 
@@ -76,18 +81,28 @@ class ExportSettingsGroup(QGroupBox):
         self.spin_start.valueChanged.connect(self._on_start_num_changed)
         f_out.addRow("시작 번호:", self.spin_start)
 
-        dir_row = QHBoxLayout()
+        dir_hdr = QHBoxLayout()
+        dir_hdr.setContentsMargins(0, 0, 0, 0)
+        dir_hdr.setSpacing(4)
+        dir_hdr.addStretch(1)
+        self.btn_dir = QPushButton("폴더")
+        self.btn_dir.setToolTip("스캔 파일 저장 폴더 변경")
+        self.btn_dir.clicked.connect(self._choose_dir)
+        self.btn_open_dir = QPushButton("열기")
+        self.btn_open_dir.setToolTip("현재 저장 폴더를 탐색기/Finder로 열기")
+        self.btn_open_dir.clicked.connect(self._open_dir)
+        dir_hdr.addWidget(self.btn_dir)
+        dir_hdr.addWidget(self.btn_open_dir)
+        f_out.addRow("저장 경로:", dir_hdr)
+
         self.edit_dir = QLineEdit(initial_output_dir)
         self.edit_dir.setMinimumWidth(0)
         self.edit_dir.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
-        self.btn_dir = QPushButton("폴더")
-        self.btn_dir.clicked.connect(self._choose_dir)
-        self.btn_open_dir = QPushButton("열기")
-        self.btn_open_dir.clicked.connect(self._open_dir)
-        dir_row.addWidget(self.edit_dir, stretch=1)
-        dir_row.addWidget(self.btn_dir)
-        dir_row.addWidget(self.btn_open_dir)
-        f_out.addRow("저장 경로:", dir_row)
+        self.edit_dir.setPlaceholderText("저장 폴더 경로")
+        self.edit_dir.textChanged.connect(self._sync_dir_tooltip)
+        self._sync_dir_tooltip(self.edit_dir.text())
+        self.edit_dir.setCursorPosition(len(self.edit_dir.text()))
+        f_out.addRow(self.edit_dir)
 
         self.chk_prevent_overwrite = QCheckBox("기존 파일 덮어쓰기 방지 (_2, _3 자동 부여)")
         self.chk_prevent_overwrite.setChecked(True)
@@ -110,14 +125,35 @@ class ExportSettingsGroup(QGroupBox):
         if self._settings is not None:
             self._settings.setValue("export/start_num", int(value))
 
+    def _sync_dir_tooltip(self, text: str) -> None:
+        self.edit_dir.setToolTip(str(text or "").strip() or self._default_output_dir)
+
     def _choose_dir(self) -> None:
-        chosen = QFileDialog.getExistingDirectory(self, "저장 폴더 선택", self.edit_dir.text())
+        start = Path(self.edit_dir.text().strip() or self._default_output_dir)
+        while not start.exists():
+            parent = start.parent
+            if parent == start:
+                start = Path.home()
+                break
+            start = parent
+        chosen = QFileDialog.getExistingDirectory(self, "저장 폴더 선택", str(start))
         if chosen:
             self.edit_dir.setText(chosen)
+            self.edit_dir.setCursorPosition(len(chosen))
+            if self._settings is not None:
+                self._settings.setValue("export/dir", chosen)
 
     def _open_dir(self) -> None:
-        target = Path(self.edit_dir.text().strip() or ".")
-        target.mkdir(parents=True, exist_ok=True)
+        target = Path(self.edit_dir.text().strip() or self._default_output_dir)
+        try:
+            target.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            QMessageBox.warning(
+                self,
+                "저장 폴더 열기 실패",
+                f"저장 폴더를 생성하거나 열 수 없습니다:\n{target}\n\n{exc}",
+            )
+            return
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(target.resolve())))
 
     def load_settings(self) -> None:
@@ -146,9 +182,13 @@ class ExportSettingsGroup(QGroupBox):
         finally:
             self.spin_start.blockSignals(False)
 
-        out_dir = str(self._settings.value("export/dir", "") or "").strip()
-        if out_dir:
-            self.edit_dir.setText(out_dir)
+        saved_dir = str(self._settings.value("export/dir", "") or "").strip()
+        resolved, replaced = resolve_safe_output_dir(saved_dir, fallback_dir=self._default_output_dir)
+        self.edit_dir.setText(resolved)
+        self.edit_dir.setCursorPosition(len(resolved))
+        if replaced:
+            self.replaced_dir_notice = (saved_dir, resolved)
+            self._settings.setValue("export/dir", resolved)
 
         prevent = self._settings.value("export/prevent_overwrite", True)
         if isinstance(prevent, str):

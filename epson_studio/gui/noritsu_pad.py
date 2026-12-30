@@ -8,9 +8,9 @@ from typing import Optional
 from PyQt5.QtCore import QSignalBlocker, Qt, pyqtSignal
 from PyQt5.QtGui import QFont
 from PyQt5.QtWidgets import (
-    QApplication, QComboBox, QDoubleSpinBox, QFrame, QGridLayout, QGroupBox,
-    QHBoxLayout, QLabel, QLineEdit, QPlainTextEdit, QPushButton, QSpinBox,
-    QVBoxLayout, QWidget,
+    QAbstractSpinBox, QApplication, QComboBox, QDoubleSpinBox, QFrame, QGridLayout,
+    QGroupBox, QHBoxLayout, QLabel, QLineEdit, QPlainTextEdit, QPushButton,
+    QSpinBox, QTextEdit, QVBoxLayout, QWidget,
 )
 
 from ..processing import RenderParams
@@ -125,12 +125,25 @@ def slider_summary_tooltip(params: RenderParams) -> str:
     return "슬라이더 보정 적용됨: " + " · ".join(items) if items else "슬라이더 보정 없음 (기본값)"
 
 
+def is_text_input_widget(widget: Optional[QWidget]) -> bool:
+    """Return True only when widget accepts live text/numeric editing (not read-only boxes or closed combos)."""
+    if widget is None:
+        return False
+    if isinstance(widget, (QLineEdit, QPlainTextEdit, QTextEdit)):
+        return not widget.isReadOnly()
+    if isinstance(widget, QAbstractSpinBox):
+        return not widget.isReadOnly()
+    if isinstance(widget, QComboBox):
+        return bool(widget.isEditable())
+    return False
+
+
 def parse_noritsu_key_event(event, check_focus: bool = True) -> Optional[tuple[str, int]]:
     """Map numeric keys 1..9 (+ Shift for 5-step jumps) to (axis, delta) or ('reset', 0)."""
     mods = event.modifiers()
     if mods & (Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier):
         return None
-    if check_focus and isinstance(QApplication.focusWidget(), _TEXT_INPUT_TYPES):
+    if check_focus and is_text_input_widget(QApplication.focusWidget()):
         return None
     key = event.key()
     is_shift = bool(mods & Qt.ShiftModifier)

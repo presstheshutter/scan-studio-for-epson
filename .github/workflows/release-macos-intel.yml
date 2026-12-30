@@ -109,6 +109,7 @@ jobs:
             --hidden-import epson_studio.gui.focus_tutorial \
             --hidden-import epson_studio.custom_grid \
             --hidden-import epson_studio.gui.custom_grid_dialog \
+            --hidden-import epson_studio.gui.shortcuts_dialog \
             --hidden-import epson_studio.disk_queue \
             --exclude-module matplotlib \
             --exclude-module tkinter \

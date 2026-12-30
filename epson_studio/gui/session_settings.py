@@ -3,10 +3,20 @@
 from __future__ import annotations
 
 import math
+import os
+from pathlib import Path, PurePosixPath, PureWindowsPath
+import sys
+import tempfile
 from typing import Any, Optional, Sequence
 
 from ..view_transform import VALID_VIEW_ROTATIONS, normalize_view_rotation_deg
 from .holder_presets import read_settings_bool
+
+DEFAULT_SCAN_FOLDER_NAME = "ScanStudioForEpson"
+TAB1_LEFT_MIN_WIDTH = 180
+TAB1_CENTER_MIN_WIDTH = 420
+TAB1_RIGHT_MIN_WIDTH = 200
+DEFAULT_TAB1_SPLITTER_SIZES: tuple[int, int, int] = (360, 750, 330)
 
 VALID_OPTION_UNITS: tuple[str, ...] = ("tpu", "tpu2", "flatbed")
 VALID_FILM_TYPES: tuple[str, ...] = ("color_negative", "bw_negative", "positive")
@@ -206,3 +216,121 @@ def save_custom_grid_settings(settings: Optional[Any], state: dict[str, Any]) ->
     settings.setValue("custom_grid/order_by_view", bool(state.get("order_by_view", True)))
     mode = "clip_outside" if str(state.get("overflow_mode", "auto_fit")) == "clip_outside" else "auto_fit"
     settings.setValue("custom_grid/overflow_mode", mode)
+
+
+def default_output_dir(*, platform: Optional[str] = None, home_dir: Optional[Path] = None) -> str:
+    """Return the cross-platform Option A default save directory (~/Pictures/ScanStudioForEpson)."""
+    _ = platform  # Kept for explicit API symmetry across OS tests.
+    try:
+        base_home = Path(home_dir) if home_dir is not None else Path.home()
+        return str(base_home / "Pictures" / DEFAULT_SCAN_FOLDER_NAME)
+    except (RuntimeError, OSError):
+        return str(Path(tempfile.gettempdir()) / DEFAULT_SCAN_FOLDER_NAME)
+
+
+def is_unusable_output_dir(path_str: str, *, platform: Optional[str] = None) -> bool:
+    """Return True if path_str is empty, relative, system/bundle-protected, or non-writable."""
+    raw = str(path_str or "").strip()
+    if not raw:
+        return True
+    plat = (platform if platform is not None else sys.platform).lower()
+    is_win = plat == "win32"
+    pure_path = PureWindowsPath(raw) if is_win else PurePosixPath(raw)
+    if not pure_path.is_absolute():
+        return True
+
+    parts_low = [p.lower() for p in pure_path.parts]
+    if is_win:
+        for i in range(len(parts_low) - 1):
+            if parts_low[i] == "windows" and parts_low[i + 1] in ("system32", "syswow64"):
+                return True
+        if any(p in ("program files", "program files (x86)") for p in parts_low):
+            return True
+    else:
+        if len(parts_low) <= 1:
+            return True
+        if len(parts_low) == 2 and parts_low[0] == "/" and parts_low[1] == "scans":
+            return True
+        if any(p.endswith(".app") for p in parts_low):
+            return True
+        if any(p == "apptranslocation" for p in parts_low):
+            return True
+
+    if platform is None or plat == sys.platform.lower():
+        p = Path(raw)
+        try:
+            if p.exists() and not p.is_dir():
+                return True
+            if sys.platform != "win32":
+                cur = p
+                while True:
+                    if cur.exists():
+                        if not os.access(cur, os.W_OK):
+                            return True
+                        break
+                    parent = cur.parent
+                    if parent == cur:
+                        break
+                    cur = parent
+        except OSError:
+            return True
+    return False
+
+
+def resolve_safe_output_dir(
+    saved_dir: str,
+    fallback_dir: Optional[str] = None,
+    *,
+    platform: Optional[str] = None,
+) -> tuple[str, bool]:
+    """Return (resolved_dir, was_replaced) after filtering empty or unwritable legacy paths."""
+    raw = str(saved_dir or "").strip()
+    fb = str(fallback_dir or "").strip() or default_output_dir(platform=platform)
+    if not raw:
+        return fb, False
+    if is_unusable_output_dir(raw, platform=platform):
+        return fb, True
+    return raw, False
+
+
+def load_tab1_splitter_sizes(settings: Optional[Any]) -> list[int]:
+    """Load validated Tab 1 horizontal splitter sizes from QSettings."""
+    if settings is None:
+        return list(DEFAULT_TAB1_SPLITTER_SIZES)
+    raw = settings.value("flatbed/splitter_sizes", "")
+    text = str(raw if raw is not None else "").strip()
+    if not text:
+        return list(DEFAULT_TAB1_SPLITTER_SIZES)
+    parts = [p.strip() for p in text.split(",")]
+    if len(parts) != 3:
+        return list(DEFAULT_TAB1_SPLITTER_SIZES)
+    try:
+        sizes = [int(p) for p in parts]
+    except (TypeError, ValueError):
+        return list(DEFAULT_TAB1_SPLITTER_SIZES)
+    if (
+        sizes[0] < TAB1_LEFT_MIN_WIDTH
+        or sizes[1] < TAB1_CENTER_MIN_WIDTH
+        or sizes[2] < TAB1_RIGHT_MIN_WIDTH
+        or sum(sizes) > 10000
+    ):
+        return list(DEFAULT_TAB1_SPLITTER_SIZES)
+    return sizes
+
+
+def save_tab1_splitter_sizes(settings: Optional[Any], sizes: Sequence[int]) -> None:
+    """Persist Tab 1 horizontal splitter sizes as a comma-separated string in QSettings."""
+    if settings is None or len(sizes) != 3:
+        return
+    try:
+        vals = [int(v) for v in sizes]
+    except (TypeError, ValueError):
+        return
+    if (
+        vals[0] < TAB1_LEFT_MIN_WIDTH
+        or vals[1] < TAB1_CENTER_MIN_WIDTH
+        or vals[2] < TAB1_RIGHT_MIN_WIDTH
+        or sum(vals) > 10000
+    ):
+        return
+    settings.setValue("flatbed/splitter_sizes", ",".join(str(v) for v in vals))
