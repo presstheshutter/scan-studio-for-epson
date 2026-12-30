@@ -14,7 +14,7 @@ from PyQt5.QtWidgets import (
 )
 
 from .. import __app_name__, __version__
-from ..esci2 import resolve_option_unit_optics
+from ..esci2 import mm_to_epson_px, resolve_option_unit_optics
 from ..models import EpsonDiagnostic, FrameBox, ScanResult
 from ..processing import _is_positive_film
 from ..scanner import EpsonScanner
@@ -38,6 +38,7 @@ from .scan_controls_panel import (
     open_focus_calibration_dialog, populate_scanner_combo,
     render_base_overview_u8, show_about_dialog, teardown_window_workers,
 )
+from .session_settings import load_flatbed_session_settings, save_flatbed_session_settings
 from .theme import (
     BG_PANEL,
     BORDER_HAIRLINE,
@@ -91,6 +92,9 @@ class EpsonMainWindow(QMainWindow):
         self._force_close_ready = False
         self._startup_timer = QTimer(self, singleShot=True)
         self._startup_timer.timeout.connect(self._on_connect_clicked)
+        self._settings_save_timer = QTimer(self, singleShot=True)
+        self._settings_save_timer.setInterval(300)
+        self._settings_save_timer.timeout.connect(self._flush_flatbed_settings)
         self._close_timer = QTimer(self, singleShot=True)
         self._close_timer.timeout.connect(self._on_close_timeout)
 
@@ -184,6 +188,8 @@ class EpsonMainWindow(QMainWindow):
 
         self._combo_source.currentIndexChanged.connect(self._on_source_changed)
         self._combo_film.currentIndexChanged.connect(self._on_film_type_changed)
+        self._combo_dpi.currentIndexChanged.connect(lambda _: self._schedule_settings_save())
+        self._chk_ir.toggled.connect(lambda _: self._schedule_settings_save())
         self._btn_scan_single.clicked.connect(self._on_scan_single_clicked)
         self._btn_scan_batch.clicked.connect(self._on_scan_batch_clicked)
         self._btn_cancel.clicked.connect(self._on_cancel_clicked)
@@ -231,10 +237,11 @@ class EpsonMainWindow(QMainWindow):
         self._btn_landscape.toggled.connect(self._on_landscape_toggled)
         self._btn_flip_h.toggled.connect(self._on_flip_h_toggled)
         self._chk_auto_fit_after_overview.toggled.connect(self._on_auto_fit_after_overview_toggled)
-        self._chk_overview_dev.toggled.connect(lambda _: self._rebuild_base_overview())
-        a.btn_zoom_out.clicked.connect(lambda: self._canvas.set_zoom(self._canvas.zoom_level() / 1.2))
-        a.btn_zoom_reset.clicked.connect(lambda: self._canvas.set_zoom(1.0))
-        a.btn_zoom_in.clicked.connect(lambda: self._canvas.set_zoom(self._canvas.zoom_level() * 1.2))
+        a.spin_auto_fit_inset.valueChanged.connect(lambda _: self._schedule_settings_save())
+        self._chk_overview_dev.toggled.connect(self._on_overview_dev_toggled)
+        a.btn_zoom_out.clicked.connect(lambda: self._canvas.zoom_by(1.0 / 1.2))
+        a.btn_zoom_reset.clicked.connect(lambda: self._canvas.zoom_at(1.0))
+        a.btn_zoom_in.clicked.connect(lambda: self._canvas.zoom_by(1.2))
         action_lay.addWidget(self._action_bar)
         center_lay.addWidget(action_wrap)
 
@@ -320,6 +327,15 @@ class EpsonMainWindow(QMainWindow):
             "film_type": str(self._combo_film.currentData()),
             "option_unit": str(self._combo_source.currentData() or "tpu"),
         }
+        if action == "scan_frames" and frames and cfg["include_ir"] and resolve_option_unit_optics(cfg["option_unit"]).supports_ir:
+            for box in frames:
+                w_px = mm_to_epson_px(box.w_mm, cfg["dpi"])
+                h_px = mm_to_epson_px(box.h_mm, cfg["dpi"])
+                if min(w_px, h_px) < 128:
+                    self._log(
+                        f"[IR 안내] F{box.index} 영역({w_px}×{h_px}px)이 128px 미만이어서 "
+                        "IR 정합은 기본 오프셋 폴백으로 진행됩니다."
+                    )
         self._worker = FlatbedScanWorker(
             self._active_scanner(),
             action,
@@ -355,22 +371,71 @@ class EpsonMainWindow(QMainWindow):
         self._on_source_changed()
 
     def _restore_global_flatbed_settings(self) -> None:
-        landscape = read_settings_bool(self._settings, "flatbed/landscape", True)
-        with QSignalBlocker(self._btn_landscape):
-            self._btn_landscape.setChecked(landscape)
-        self._btn_landscape.setText("가로 보기" if landscape else "세로 보기")
-        self._canvas.set_landscape(landscape)
-        self._develop_panel.set_preview_landscape(landscape)
+        cfg = load_flatbed_session_settings(self._settings)
+        self._restoring_source_state = True
+        try:
+            landscape = bool(cfg["landscape"])
+            with QSignalBlocker(self._btn_landscape):
+                self._btn_landscape.setChecked(landscape)
+            self._btn_landscape.setText("가로 보기" if landscape else "세로 보기")
+            self._canvas.set_landscape(landscape)
+            self._develop_panel.set_preview_landscape(landscape)
 
-        auto_fit_after = read_settings_bool(self._settings, "flatbed/auto_fit_after_overview", False)
-        with QSignalBlocker(self._chk_auto_fit_after_overview):
-            self._chk_auto_fit_after_overview.setChecked(auto_fit_after)
+            with QSignalBlocker(self._chk_auto_fit_after_overview):
+                self._chk_auto_fit_after_overview.setChecked(bool(cfg["auto_fit_after_overview"]))
 
-        saved_opt = str(self._settings.value("flatbed/option_unit", "tpu") or "tpu").strip().lower()
-        opt_idx = self._combo_source.findData(saved_opt)
-        if opt_idx >= 0:
-            with QSignalBlocker(self._combo_source):
-                self._combo_source.setCurrentIndex(opt_idx)
+            with QSignalBlocker(self._chk_overview_dev):
+                self._chk_overview_dev.setChecked(bool(cfg["overview_dev"]))
+
+            with QSignalBlocker(self._action_bar.spin_auto_fit_inset):
+                self._action_bar.spin_auto_fit_inset.setValue(float(cfg["auto_fit_inset"]))
+
+            opt_idx = self._combo_source.findData(cfg["option_unit"])
+            if opt_idx >= 0:
+                with QSignalBlocker(self._combo_source):
+                    self._combo_source.setCurrentIndex(opt_idx)
+
+            ft = str(cfg["film_type"])
+            ft_idx = self._combo_film.findData(ft)
+            if ft_idx >= 0:
+                with QSignalBlocker(self._combo_film):
+                    self._combo_film.setCurrentIndex(ft_idx)
+                self._develop_panel.set_default_film_type(ft)
+
+            dpi_idx = self._combo_dpi.findData(int(cfg["scan_dpi"]))
+            if dpi_idx >= 0:
+                with QSignalBlocker(self._combo_dpi):
+                    self._combo_dpi.setCurrentIndex(dpi_idx)
+
+            with QSignalBlocker(self._chk_ir):
+                self._chk_ir.setChecked(bool(cfg["include_ir"]))
+        finally:
+            self._restoring_source_state = False
+
+    def _schedule_settings_save(self) -> None:
+        if self._restoring_source_state:
+            return
+        self._settings_save_timer.start()
+
+    def _flush_flatbed_settings(self, option_unit: Optional[str] = None) -> None:
+        self._settings_save_timer.stop()
+        if self._restoring_source_state:
+            return
+        opt = str(option_unit or self._active_option_unit or self._combo_source.currentData() or "tpu").strip().lower()
+        self._save_source_state(opt)
+        save_flatbed_session_settings(
+            self._settings,
+            {
+                "option_unit": opt,
+                "landscape": bool(self._btn_landscape.isChecked()),
+                "auto_fit_after_overview": bool(self._chk_auto_fit_after_overview.isChecked()),
+                "film_type": str(self._combo_film.currentData() or "color_negative"),
+                "scan_dpi": int(self._combo_dpi.currentData() or 2400),
+                "include_ir": bool(self._chk_ir.isChecked()),
+                "auto_fit_inset": float(self._action_bar.spin_auto_fit_inset.value()),
+                "overview_dev": bool(self._chk_overview_dev.isChecked()),
+            },
+        )
 
     def _save_source_state(self, option_unit: Optional[str] = None) -> None:
         if self._restoring_source_state:
@@ -383,6 +448,7 @@ class EpsonMainWindow(QMainWindow):
         prev_opt = self._active_option_unit
         opt = str(self._combo_source.currentData() or "tpu").strip().lower()
         if prev_opt is not None and prev_opt != opt:
+            self._settings_save_timer.stop()
             self._save_source_state(prev_opt)
 
         optics = resolve_option_unit_optics(opt)
@@ -472,23 +538,26 @@ class EpsonMainWindow(QMainWindow):
             self._develop_panel.set_locked_calibration(None)
         self._sync_grade_bar()
         self._rebuild_base_overview()
+        self._schedule_settings_save()
+
+    def _on_overview_dev_toggled(self, _checked: bool) -> None:
+        self._rebuild_base_overview()
+        self._schedule_settings_save()
 
     def _on_landscape_toggled(self, checked: bool) -> None:
         self._canvas.set_landscape(checked)
         self._btn_landscape.setText("가로 보기" if checked else "세로 보기")
         self._develop_panel.set_preview_landscape(checked)
-        self._settings.setValue("flatbed/landscape", bool(checked))
+        self._schedule_settings_save()
 
     def _on_flip_h_toggled(self, checked: bool) -> None:
         val = bool(checked)
         self._canvas.set_flip_horizontal(val)
         self._develop_panel.set_preview_flip_horizontal(val)
-        if not self._restoring_source_state:
-            opt = str(self._active_option_unit or self._combo_source.currentData() or "tpu").strip().lower()
-            self._settings.setValue(f"flatbed/flip_h/{opt}", val)
+        self._schedule_settings_save()
 
-    def _on_auto_fit_after_overview_toggled(self, checked: bool) -> None:
-        self._settings.setValue("flatbed/auto_fit_after_overview", bool(checked))
+    def _on_auto_fit_after_overview_toggled(self, _checked: bool) -> None:
+        self._schedule_settings_save()
 
     def _rebuild_base_overview(self) -> None:
         ft = str(self._combo_film.currentData() or "color_negative")
@@ -666,7 +735,7 @@ class EpsonMainWindow(QMainWindow):
         self._refresh_frame_list()
         self._sync_grade_bar()
         self._apply_overview_grading()
-        self._save_source_state()
+        self._schedule_settings_save()
 
     def _check_unscanned_frames(self) -> None:
         if self._is_busy or not self._canvas.frames:
@@ -678,7 +747,7 @@ class EpsonMainWindow(QMainWindow):
                 unscanned += 1
         self._canvas.update()
         self._refresh_frame_list()
-        self._save_source_state()
+        self._schedule_settings_save()
         msg = f"[미스캔 선택] {len(self._canvas.frames)}개 중 미스캔 {unscanned}개 프레임 체크됨"
         self._set_status_msg(msg)
         self._log(msg)
@@ -781,7 +850,7 @@ class EpsonMainWindow(QMainWindow):
         if 0 <= row < len(self._canvas.frames):
             self._canvas.frames[row].enabled = bool(checked)
             self._canvas.update()
-            self._save_source_state()
+            self._schedule_settings_save()
 
     def _open_frame_in_develop(self, idx: int) -> None:
         if 0 <= idx < len(self._canvas.frames):
@@ -830,14 +899,7 @@ class EpsonMainWindow(QMainWindow):
                 event.ignore()
                 return
         self._close_timer.stop()
-        self._save_source_state()
-        opt = str(self._active_option_unit or self._combo_source.currentData() or "tpu").strip().lower()
-        self._settings.setValue("flatbed/option_unit", opt)
-        self._settings.setValue("flatbed/landscape", bool(self._btn_landscape.isChecked()))
-        self._settings.setValue(
-            "flatbed/auto_fit_after_overview",
-            bool(self._chk_auto_fit_after_overview.isChecked()),
-        )
+        self._flush_flatbed_settings()
         self._controls.export_group.save_settings()
         teardown_window_workers(self._worker, self._develop_panel, self._export_worker, self.real_scanner, self._usb_lock)
         super().closeEvent(event)

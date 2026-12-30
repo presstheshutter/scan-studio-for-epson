@@ -6,6 +6,7 @@ import json
 import math
 from typing import Any, Optional
 
+from ..frame_geometry import MIN_FRAME_SIZE_MM
 from ..models import FrameBox
 
 
@@ -114,15 +115,15 @@ def deserialize_frame_boxes(raw: object, bed_w_mm: float, bed_h_mm: float) -> li
             continue
         if not all(math.isfinite(v) for v in (x, y, w, h, rot)):
             continue
-        if w < 8.0 or h < 8.0 or idx <= 0:
+        if w < MIN_FRAME_SIZE_MM or h < MIN_FRAME_SIZE_MM or idx <= 0:
             continue
         if idx in seen_indices:
             idx = max(seen_indices) + 1
         seen_indices.add(idx)
-        x = max(0.0, min(bw - 8.0, x))
-        y = max(0.0, min(bh - 8.0, y))
-        w = max(8.0, min(bw - x, w))
-        h = max(8.0, min(bh - y, h))
+        x = max(0.0, min(bw - MIN_FRAME_SIZE_MM, x))
+        y = max(0.0, min(bh - MIN_FRAME_SIZE_MM, y))
+        w = max(MIN_FRAME_SIZE_MM, min(bw - x, w))
+        h = max(MIN_FRAME_SIZE_MM, min(bh - y, h))
         enabled = bool(item.get("enabled", True))
         out.append(FrameBox(idx, round(x, 2), round(y, 2), round(w, 2), round(h, 2), enabled, round(rot, 2)))
     return out
@@ -173,8 +174,8 @@ def build_next_frame_box(
     else:
         ref = FrameBox(0, 24.0, 10.0, 24.0, 36.0, True, 0.0)
 
-    fw = max(8.0, min(bw, float(ref.w_mm)))
-    fh = max(8.0, min(bh, float(ref.h_mm)))
+    fw = max(MIN_FRAME_SIZE_MM, min(bw, float(ref.w_mm)))
+    fh = max(MIN_FRAME_SIZE_MM, min(bh, float(ref.h_mm)))
     max_x = max(0.0, bw - fw)
     max_y = max(0.0, bh - fh)
 

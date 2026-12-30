@@ -17,6 +17,10 @@ class ScanCoordinateError(ValueError):
     """Raised when a requested scan window or rotated frame AABB violates hardware bounds."""
 
 
+MIN_FRAME_SIZE_MM: float = 2.0
+MIN_SCAN_WINDOW_PX: int = 16
+
+
 def validate_scan_window_mm(
     x_mm: float,
     y_mm: float,
@@ -83,18 +87,34 @@ def validate_rotated_frame_scan_window(
             f"({box.x_mm}, {box.y_mm}, {box.w_mm}, {box.h_mm}), unit={option_unit}, "
             f"bounds=({area_w_mm}, {area_h_mm})"
         )
+    if float(box.w_mm) < MIN_FRAME_SIZE_MM - 1e-4 or float(box.h_mm) < MIN_FRAME_SIZE_MM - 1e-4:
+        raise ScanCoordinateError(
+            f"F{box.index} 프레임 크기 최소 하한 미달: "
+            f"{box.w_mm:.2f}×{box.h_mm:.2f} mm < 최소 {MIN_FRAME_SIZE_MM:.1f}×{MIN_FRAME_SIZE_MM:.1f} mm"
+        )
+
+    def _check_min_px(win: tuple[float, float, float, float]) -> tuple[float, float, float, float]:
+        w_px = mm_to_epson_px(win[2], dpi)
+        h_px = mm_to_epson_px(win[3], dpi)
+        if w_px < MIN_SCAN_WINDOW_PX or h_px < MIN_SCAN_WINDOW_PX:
+            raise ScanCoordinateError(
+                f"F{box.index} 스캔 픽셀 크기 부족({w_px}×{h_px}px < 최소 {MIN_SCAN_WINDOW_PX}×{MIN_SCAN_WINDOW_PX}px, dpi={dpi})"
+            )
+        return win
 
     rot = float(getattr(box, "rotation_deg", 0.0) or 0.0)
     if abs(rot) < 1e-4:
-        return validate_scan_window_mm(
-            box.x_mm,
-            box.y_mm,
-            box.w_mm,
-            box.h_mm,
-            area_w_mm,
-            area_h_mm,
-            option_unit=option_unit,
-            edge_tol_mm=edge_tol_mm,
+        return _check_min_px(
+            validate_scan_window_mm(
+                box.x_mm,
+                box.y_mm,
+                box.w_mm,
+                box.h_mm,
+                area_w_mm,
+                area_h_mm,
+                option_unit=option_unit,
+                edge_tol_mm=edge_tol_mm,
+            )
         )
 
     tol = max(0.0, float(edge_tol_mm))
@@ -138,15 +158,17 @@ def validate_rotated_frame_scan_window(
             f"(면적비={aabb_area / max(1e-6, orig_area):.2f}x > 한도 {ratio_limit:.2f}x)"
         )
 
-    return validate_scan_window_mm(
-        ax,
-        ay,
-        aw,
-        ah,
-        area_w_mm,
-        area_h_mm,
-        option_unit=option_unit,
-        edge_tol_mm=edge_tol_mm,
+    return _check_min_px(
+        validate_scan_window_mm(
+            ax,
+            ay,
+            aw,
+            ah,
+            area_w_mm,
+            area_h_mm,
+            option_unit=option_unit,
+            edge_tol_mm=edge_tol_mm,
+        )
     )
 
 
@@ -353,7 +375,7 @@ def compute_rotated_resize_box(
     landscape: bool,
     bed_w_mm: float,
     bed_h_mm: float,
-    min_size_mm: float = 8.0,
+    min_size_mm: float = MIN_FRAME_SIZE_MM,
 ) -> tuple[float, float, float, float]:
     """Resize a (possibly rotated) FrameBox along its local screen axes while keeping the opposite edge fixed."""
     rot = float(getattr(orig, "rotation_deg", 0.0) or 0.0)

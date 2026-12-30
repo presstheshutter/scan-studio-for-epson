@@ -7,11 +7,12 @@ from typing import Iterable, Optional
 
 import numpy as np
 from PyQt5.QtCore import QPointF, QRectF, Qt, pyqtSignal
-from PyQt5.QtGui import QImage, QPainter, QPixmap
+from PyQt5.QtGui import QCursor, QImage, QPainter, QPixmap
 from PyQt5.QtWidgets import QScrollArea, QSizePolicy, QWidget
 
 from ..frame_autofit import AutoFitResult, auto_fit_frames as run_auto_fit_frames
 from ..frame_geometry import (
+    MIN_FRAME_SIZE_MM,
     clamp_rotated_move_mm,
     compute_rotated_resize_box,
     normalize_angle_deg,
@@ -37,7 +38,7 @@ class FlatbedCanvasWidget(QWidget):
     zoomChanged = pyqtSignal(float)
 
     _HANDLE_PX = 8.0
-    _MIN_SIZE_MM = 8.0
+    _MIN_SIZE_MM = MIN_FRAME_SIZE_MM
     _ROT_STEM_PX = 20.0
     _ROT_KNOB_R = 5.0
     _ROT_HIT_PX = 10.0
@@ -267,14 +268,74 @@ class FlatbedCanvasWidget(QWidget):
             self.setMinimumSize(base_w, base_h)
             self.resize(base_w, base_h)
 
-    def set_zoom(self, zoom: float) -> None:
-        new_z = max(1.0, min(6.0, float(zoom)))
+    def _resolve_zoom_anchor_vp(
+        self,
+        scroll: Optional[QScrollArea],
+        anchor_viewport_pos: Optional[QPointF],
+    ) -> Optional[QPointF]:
+        if scroll is None:
+            return None
+        vp = scroll.viewport()
+        vp_rect = QRectF(vp.rect())
+        if anchor_viewport_pos is not None:
+            pt = QPointF(anchor_viewport_pos)
+            return pt if vp_rect.contains(pt) else None
+        if vp.isVisible() and (vp.underMouse() or self.underMouse()):
+            local = QPointF(vp.mapFromGlobal(QCursor.pos()))
+            return local if vp_rect.contains(local) else None
+        return None
+
+    def zoom_at(self, new_scale: float, anchor_viewport_pos: Optional[QPointF] = None) -> None:
+        new_z = max(1.0, min(6.0, float(new_scale)))
         if abs(new_z - self._zoom) < 1e-4:
             return
+        scroll = self._find_scroll_area()
+        anchor_vp = self._resolve_zoom_anchor_vp(scroll, anchor_viewport_pos)
+        old_bed = self._bed_rect()
+        u_frac = 0.0
+        v_frac = 0.0
+        target_vp_x = 0.0
+        target_vp_y = 0.0
+        if scroll is not None:
+            hbar = scroll.horizontalScrollBar()
+            vbar = scroll.verticalScrollBar()
+            old_hx, old_vy = float(hbar.value()), float(vbar.value())
+            if anchor_vp is not None:
+                old_cx = anchor_vp.x() + old_hx
+                old_cy = anchor_vp.y() + old_vy
+                u_frac = (old_cx - old_bed.left()) / max(1.0, old_bed.width())
+                v_frac = (old_cy - old_bed.top()) / max(1.0, old_bed.height())
+                target_vp_x, target_vp_y = anchor_vp.x(), anchor_vp.y()
+            else:
+                # Pointer outside viewport: anchor image top-left (0, 0).
+                u_frac, v_frac = 0.0, 0.0
+                target_vp_x = old_bed.left() - old_hx
+                target_vp_y = old_bed.top() - old_vy
+
         self._zoom = new_z
         self._update_zoom_size()
+        if scroll is not None:
+            hbar = scroll.horizontalScrollBar()
+            vbar = scroll.verticalScrollBar()
+            if new_z <= 1.001:
+                hbar.setValue(0)
+                vbar.setValue(0)
+            else:
+                new_bed = self._bed_rect()
+                new_cx = new_bed.left() + u_frac * new_bed.width()
+                new_cy = new_bed.top() + v_frac * new_bed.height()
+                new_hx = int(round(new_cx - target_vp_x))
+                new_vy = int(round(new_cy - target_vp_y))
+                hbar.setValue(max(hbar.minimum(), min(hbar.maximum(), new_hx)))
+                vbar.setValue(max(vbar.minimum(), min(vbar.maximum(), new_vy)))
         self.update()
         self.zoomChanged.emit(self._zoom)
+
+    def zoom_by(self, factor: float, anchor_viewport_pos: Optional[QPointF] = None) -> None:
+        self.zoom_at(self._zoom * float(factor), anchor_viewport_pos=anchor_viewport_pos)
+
+    def set_zoom(self, zoom: float) -> None:
+        self.zoom_at(zoom, anchor_viewport_pos=None)
 
     def _find_scroll_area(self) -> Optional[QScrollArea]:
         w = self.parentWidget()
@@ -292,19 +353,13 @@ class FlatbedCanvasWidget(QWidget):
             if delta == 0:
                 event.accept()
                 return
-            old_z = self._zoom
-            new_z = max(1.0, min(6.0, old_z * (1.15 if delta > 0 else (1.0 / 1.15))))
-            if abs(new_z - old_z) < 1e-4:
-                event.accept()
-                return
             scroll = self._find_scroll_area()
-            rel_x = event.pos().x() / max(1.0, float(self.width()))
-            rel_y = event.pos().y() / max(1.0, float(self.height()))
-            vp_pos = self.mapTo(scroll.viewport(), event.pos()) if scroll is not None else None
-            self.set_zoom(new_z)
-            if scroll is not None and vp_pos is not None:
-                scroll.horizontalScrollBar().setValue(int(round(rel_x * self.width() - vp_pos.x())))
-                scroll.verticalScrollBar().setValue(int(round(rel_y * self.height() - vp_pos.y())))
+            vp_pos = (
+                QPointF(self.mapTo(scroll.viewport(), event.pos()))
+                if scroll is not None
+                else QPointF(event.pos())
+            )
+            self.zoom_by(1.15 if delta > 0 else (1.0 / 1.15), anchor_viewport_pos=vp_pos)
             event.accept()
             return
         super().wheelEvent(event)
