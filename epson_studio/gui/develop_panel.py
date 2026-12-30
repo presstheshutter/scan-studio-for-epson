@@ -16,6 +16,7 @@ from PyQt5.QtWidgets import (
 from ..frame_geometry import compute_effective_flip_horizontal, compute_effective_rotation_deg
 from ..models import ScanResult
 from ..processing import RenderParams
+from ..view_transform import normalize_view_rotation_deg
 from .develop_controls import (
     build_develop_group,
     build_orient_group,
@@ -69,7 +70,7 @@ class DevelopPanel(QWidget):
         self._default_params = RenderParams()
         self._preview_gen = 0
         self._updating = False
-        self._preview_landscape: bool = True
+        self._preview_rotation_deg: int = 270
         self._preview_flip_horizontal: bool = False
         self._zen_mode: bool = False
         self._last_view_mode: str = "result"
@@ -612,12 +613,24 @@ class DevelopPanel(QWidget):
         if self._frames:
             self.exportAllRequested.emit()
 
-    def set_preview_landscape(self, landscape: bool) -> None:
-        val = bool(landscape)
-        if val == self._preview_landscape:
+    def set_preview_rotation_deg(self, rot_deg: int) -> None:
+        val = normalize_view_rotation_deg(rot_deg)
+        if val == self._preview_rotation_deg:
             return
-        self._preview_landscape = val
+        self._preview_rotation_deg = val
         self.refresh_preview()
+
+    def set_preview_orientation(self, rot_deg: int, flip_horizontal: bool) -> None:
+        new_rot = normalize_view_rotation_deg(rot_deg)
+        new_flip = bool(flip_horizontal)
+        if new_rot == self._preview_rotation_deg and new_flip == self._preview_flip_horizontal:
+            return
+        self._preview_rotation_deg = new_rot
+        self._preview_flip_horizontal = new_flip
+        self.refresh_preview()
+
+    def set_preview_landscape(self, landscape: bool) -> None:
+        self.set_preview_rotation_deg(270 if landscape else 0)
 
     def set_preview_flip_horizontal(self, flip_horizontal: bool) -> None:
         val = bool(flip_horizontal)
@@ -626,13 +639,25 @@ class DevelopPanel(QWidget):
         self._preview_flip_horizontal = val
         self.refresh_preview()
 
+    def remap_frame_indices(self, old_to_new: dict[int, int]) -> None:
+        """Remap stored frames/params keys after explicit view-order renumbering."""
+        if not old_to_new:
+            return
+        prev_cur = self.current_frame_idx()
+        self._frames = {int(old_to_new.get(k, k)): v for k, v in self._frames.items()}
+        self._params = {int(old_to_new.get(k, k)): v for k, v in self._params.items()}
+        new_sel = int(old_to_new.get(prev_cur, prev_cur)) if prev_cur is not None else None
+        self._refresh_combo(select_idx=new_sel)
+        self.refresh_preview()
+
     def effective_params(self, frame_idx: int) -> RenderParams:
         """Return RenderParams with Tab 1 preview orientation & mirror folded in."""
         p = self.get_params(frame_idx)
         eff_rot = compute_effective_rotation_deg(
             p.rotation_deg,
-            self._preview_landscape,
+            self._preview_rotation_deg in (90, 270),
             self._preview_flip_horizontal,
+            base_rotation_deg=self._preview_rotation_deg,
         )
         eff_flip = compute_effective_flip_horizontal(p.flip_horizontal, self._preview_flip_horizontal)
         return replace(p, rotation_deg=eff_rot, flip_horizontal=eff_flip)

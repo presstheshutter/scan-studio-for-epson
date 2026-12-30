@@ -5,11 +5,13 @@ from __future__ import annotations
 import math
 from typing import Any, Optional, Sequence
 
+from ..view_transform import VALID_VIEW_ROTATIONS, normalize_view_rotation_deg
 from .holder_presets import read_settings_bool
 
 VALID_OPTION_UNITS: tuple[str, ...] = ("tpu", "tpu2", "flatbed")
 VALID_FILM_TYPES: tuple[str, ...] = ("color_negative", "bw_negative", "positive")
 VALID_SCAN_DPIS: tuple[int, ...] = (300, 600, 1200, 2400, 3200, 4800, 6400)
+VALID_OVERVIEW_DPIS: tuple[int, ...] = (150, 300, 600)
 
 
 def read_settings_int(
@@ -79,17 +81,40 @@ def read_settings_choice(
     return val if val in allowed_norm else str(default)
 
 
+def load_source_view_rotation(
+    settings: Optional[Any],
+    option_unit: str,
+    legacy_landscape: bool = True,
+) -> int:
+    """Load per-source D4 view rotation (0/90/180/270), migrating legacy flatbed/landscape."""
+    fallback = 270 if legacy_landscape else 0
+    if settings is None:
+        return fallback
+    opt = str(option_unit or "tpu").strip().lower()
+    key = f"flatbed/view_rot/{opt}"
+    if not settings.contains(key):
+        return fallback
+    val = read_settings_int(settings, key, fallback)
+    if val not in VALID_VIEW_ROTATIONS:
+        return fallback
+    return normalize_view_rotation_deg(val)
+
+
 def load_flatbed_session_settings(settings: Optional[Any]) -> dict[str, Any]:
     """Load and sanitize global Tab 1 flatbed scan settings from QSettings."""
     scan_dpi = read_settings_int(settings, "flatbed/scan_dpi", 2400)
     if scan_dpi not in VALID_SCAN_DPIS:
         scan_dpi = 2400
+    overview_dpi = read_settings_int(settings, "flatbed/overview_dpi", 150)
+    if overview_dpi not in VALID_OVERVIEW_DPIS:
+        overview_dpi = 150
     return {
         "landscape": read_settings_bool(settings, "flatbed/landscape", True),
         "auto_fit_after_overview": read_settings_bool(settings, "flatbed/auto_fit_after_overview", False),
         "option_unit": read_settings_choice(settings, "flatbed/option_unit", VALID_OPTION_UNITS, "tpu"),
         "film_type": read_settings_choice(settings, "flatbed/film_type", VALID_FILM_TYPES, "color_negative"),
         "scan_dpi": scan_dpi,
+        "overview_dpi": overview_dpi,
         "include_ir": read_settings_bool(settings, "flatbed/include_ir", True),
         "auto_fit_inset": read_settings_float(
             settings,
@@ -119,6 +144,12 @@ def save_flatbed_session_settings(settings: Optional[Any], state: dict[str, Any]
     if dpi not in VALID_SCAN_DPIS:
         dpi = 2400
     try:
+        ov_dpi = int(state.get("overview_dpi", 150))
+    except (TypeError, ValueError):
+        ov_dpi = 150
+    if ov_dpi not in VALID_OVERVIEW_DPIS:
+        ov_dpi = 150
+    try:
         inset = float(state.get("auto_fit_inset", 0.4))
     except (TypeError, ValueError):
         inset = 0.4
@@ -131,6 +162,7 @@ def save_flatbed_session_settings(settings: Optional[Any], state: dict[str, Any]
     settings.setValue("flatbed/auto_fit_after_overview", bool(state.get("auto_fit_after_overview", False)))
     settings.setValue("flatbed/film_type", ft)
     settings.setValue("flatbed/scan_dpi", dpi)
+    settings.setValue("flatbed/overview_dpi", ov_dpi)
     settings.setValue("flatbed/include_ir", bool(state.get("include_ir", True)))
     settings.setValue("flatbed/auto_fit_inset", inset)
     settings.setValue("flatbed/overview_dev", bool(state.get("overview_dev", True)))

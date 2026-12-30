@@ -49,13 +49,16 @@ def paint_flatbed_canvas(canvas, p: QPainter) -> None:
     p.setFont(QFont(MONO_FONT, 8))
     p.setPen(QColor("#8a8a8a"))
     dw, dh = canvas._disp_dims_mm()
+    vrot = canvas.view_rotation_deg()
     flip_h = canvas.is_flip_horizontal()
+    u_inverted = (vrot in (90, 180)) ^ flip_h
+    v_inverted = vrot in (180, 270)
     for mm in range(0, int(dw) + 1, 20):
-        rx = bed.left() + ((dw - mm) if flip_h else mm) * bed.width() / max(1.0, dw)
+        rx = bed.left() + ((dw - mm) if u_inverted else mm) * bed.width() / max(1.0, dw)
         p.drawLine(QPointF(rx, bed.top() - 4), QPointF(rx, bed.top()))
         p.drawText(QRectF(rx - 14, bed.top() - 18, 28, 14), Qt.AlignCenter, str(mm))
     for mm in range(0, int(dh) + 1, 20):
-        ry = bed.top() + mm * bed.height() / max(1.0, dh)
+        ry = bed.top() + ((dh - mm) if v_inverted else mm) * bed.height() / max(1.0, dh)
         p.drawLine(QPointF(bed.left() - 4, ry), QPointF(bed.left(), ry))
         p.drawText(QRectF(bed.left() - 34, ry - 7, 28, 14), Qt.AlignRight | Qt.AlignVCenter, str(mm))
 

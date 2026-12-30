@@ -34,11 +34,20 @@ from .noritsu_pad import FlatbedGradeBarWidget, _TEXT_INPUT_TYPES, parse_noritsu
 from .overview_grading import render_graded_overview
 from .scan_controls_panel import (
     FlatbedActionBarWidget, ScanControlsPanel, ScannerToolbarWidget,
-    bind_scanner_from_summary, build_export_job, extract_holder_calibration,
-    open_focus_calibration_dialog, populate_scanner_combo,
+    bind_scanner_from_summary, build_export_job, build_overview_display_raw,
+    extract_holder_calibration, open_focus_calibration_dialog, populate_scanner_combo,
     render_base_overview_u8, show_about_dialog, teardown_window_workers,
 )
-from .session_settings import load_flatbed_session_settings, save_flatbed_session_settings
+from .session_settings import (
+    load_flatbed_session_settings,
+    load_source_view_rotation,
+    save_flatbed_session_settings,
+)
+from ..view_transform import (
+    apply_view_action,
+    normalize_view_rotation_deg,
+    renumber_frames_by_view,
+)
 from .theme import (
     BG_PANEL,
     BORDER_HAIRLINE,
@@ -82,6 +91,7 @@ class EpsonMainWindow(QMainWindow):
         self._output_dir = str(Path.cwd() / "scans")
         self._scanned_frames: dict[int, ScanResult] = {}
         self._last_overview: Optional[ScanResult] = None
+        self._display_overview_raw: Optional[np.ndarray] = None
         self._base_overview_u8: Optional[np.ndarray] = None
         self._locked_calibration: Optional[dict[str, Any]] = None
         self._is_busy = False
@@ -229,11 +239,16 @@ class EpsonMainWindow(QMainWindow):
         self._btn_overview, self._btn_focus_cal, self._btn_landscape, self._chk_overview_dev = (
             a.btn_overview, a.btn_focus_cal, a.btn_landscape, a.chk_overview_dev,
         )
+        self._combo_overview_dpi = a.combo_overview_dpi
         self._btn_flip_h = a.btn_flip_h
         self._chk_auto_fit_after_overview = a.chk_auto_fit_after_overview
         self._btn_overview.clicked.connect(lambda: self._start_worker("overview"))
+        self._combo_overview_dpi.currentIndexChanged.connect(lambda _: self._schedule_settings_save())
         self._btn_focus_cal.clicked.connect(self._open_focus_calibration)
         a.btn_auto_fit.clicked.connect(self._on_auto_fit_clicked)
+        a.btn_rot_ccw.clicked.connect(lambda: self._apply_view_action("rot_ccw"))
+        a.btn_rot_cw.clicked.connect(lambda: self._apply_view_action("rot_cw"))
+        a.btn_flip_v.clicked.connect(lambda: self._apply_view_action("flip_v"))
         self._btn_landscape.toggled.connect(self._on_landscape_toggled)
         self._btn_flip_h.toggled.connect(self._on_flip_h_toggled)
         self._chk_auto_fit_after_overview.toggled.connect(self._on_auto_fit_after_overview_toggled)
@@ -251,6 +266,7 @@ class EpsonMainWindow(QMainWindow):
         self._canvas.selectionChanged.connect(self._on_canvas_selection_changed)
         self._canvas.frameDoubleClicked.connect(self._open_frame_in_develop)
         self._canvas.deleteRequested.connect(self._delete_selected_frame)
+        self._canvas.renumberRequested.connect(self._renumber_frames_by_view)
         self._canvas.zoomChanged.connect(lambda z: self._action_bar.btn_zoom_reset.setText(f"{int(round(z * 100))}%"))
 
         scroll = QScrollArea(widgetResizable=True, frameShape=QFrame.NoFrame)
@@ -284,6 +300,7 @@ class EpsonMainWindow(QMainWindow):
         self._frame_panel.addRequested.connect(self._add_frame)
         self._frame_panel.removeRequested.connect(self._delete_selected_frame)
         self._frame_panel.checkUnscannedRequested.connect(self._check_unscanned_frames)
+        self._frame_panel.renumberRequested.connect(self._renumber_frames_by_view)
         self._frame_panel.selectionIndicesChanged.connect(self._on_list_selection_changed)
         self._frame_panel.itemCheckToggled.connect(self._on_list_item_check_toggled)
         right_lay.addWidget(self._frame_panel, stretch=1)
@@ -321,7 +338,7 @@ class EpsonMainWindow(QMainWindow):
         self._set_busy(True)
         self._progress.setValue(0)
         cfg = {
-            "overview_dpi": 150,
+            "overview_dpi": int(self._combo_overview_dpi.currentData() or 150),
             "dpi": int(self._combo_dpi.currentData()),
             "include_ir": bool(self._chk_ir.isChecked()),
             "film_type": str(self._combo_film.currentData()),
@@ -375,11 +392,10 @@ class EpsonMainWindow(QMainWindow):
         self._restoring_source_state = True
         try:
             landscape = bool(cfg["landscape"])
-            with QSignalBlocker(self._btn_landscape):
-                self._btn_landscape.setChecked(landscape)
-            self._btn_landscape.setText("가로 보기" if landscape else "세로 보기")
-            self._canvas.set_landscape(landscape)
-            self._develop_panel.set_preview_landscape(landscape)
+            init_rot = 270 if landscape else 0
+            self._canvas.set_view_rotation_deg(init_rot)
+            self._develop_panel.set_preview_rotation_deg(init_rot)
+            self._action_bar.set_orientation_state(init_rot, self._canvas.is_flip_horizontal())
 
             with QSignalBlocker(self._chk_auto_fit_after_overview):
                 self._chk_auto_fit_after_overview.setChecked(bool(cfg["auto_fit_after_overview"]))
@@ -389,6 +405,11 @@ class EpsonMainWindow(QMainWindow):
 
             with QSignalBlocker(self._action_bar.spin_auto_fit_inset):
                 self._action_bar.spin_auto_fit_inset.setValue(float(cfg["auto_fit_inset"]))
+
+            ov_dpi_idx = self._combo_overview_dpi.findData(int(cfg["overview_dpi"]))
+            if ov_dpi_idx >= 0:
+                with QSignalBlocker(self._combo_overview_dpi):
+                    self._combo_overview_dpi.setCurrentIndex(ov_dpi_idx)
 
             opt_idx = self._combo_source.findData(cfg["option_unit"])
             if opt_idx >= 0:
@@ -427,10 +448,11 @@ class EpsonMainWindow(QMainWindow):
             self._settings,
             {
                 "option_unit": opt,
-                "landscape": bool(self._btn_landscape.isChecked()),
+                "landscape": bool(self._canvas.is_landscape()),
                 "auto_fit_after_overview": bool(self._chk_auto_fit_after_overview.isChecked()),
                 "film_type": str(self._combo_film.currentData() or "color_negative"),
                 "scan_dpi": int(self._combo_dpi.currentData() or 2400),
+                "overview_dpi": int(self._combo_overview_dpi.currentData() or 150),
                 "include_ir": bool(self._chk_ir.isChecked()),
                 "auto_fit_inset": float(self._action_bar.spin_auto_fit_inset.value()),
                 "overview_dev": bool(self._chk_overview_dev.isChecked()),
@@ -442,6 +464,7 @@ class EpsonMainWindow(QMainWindow):
             return
         opt = str(option_unit or self._active_option_unit or self._combo_source.currentData() or "tpu").strip().lower()
         self._settings.setValue(f"flatbed/frames/{opt}", serialize_frame_boxes(self._canvas.frames))
+        self._settings.setValue(f"flatbed/view_rot/{opt}", int(self._canvas.view_rotation_deg()))
         self._settings.setValue(f"flatbed/flip_h/{opt}", bool(self._canvas.is_flip_horizontal()))
 
     def _on_source_changed(self) -> None:
@@ -454,7 +477,7 @@ class EpsonMainWindow(QMainWindow):
         optics = resolve_option_unit_optics(opt)
         w_mm, h_mm = self._active_scanner().area_bounds_mm(opt)
         if self._last_overview is not None and getattr(self._last_overview, "option_unit", "tpu") != opt:
-            self._last_overview, self._base_overview_u8 = None, None
+            self._last_overview, self._display_overview_raw, self._base_overview_u8 = None, None, None
             self._canvas.set_bed_image(None, bed_width_mm=w_mm, bed_height_mm=h_mm)
             if self._locked_calibration is not None:
                 self._locked_calibration = None
@@ -473,11 +496,10 @@ class EpsonMainWindow(QMainWindow):
         if prev_opt != opt:
             self._restoring_source_state = True
             try:
+                legacy_land = read_settings_bool(self._settings, "flatbed/landscape", True)
+                view_rot = load_source_view_rotation(self._settings, opt, legacy_landscape=legacy_land)
                 flip_h = read_settings_bool(self._settings, f"flatbed/flip_h/{opt}", False)
-                with QSignalBlocker(self._btn_flip_h):
-                    self._btn_flip_h.setChecked(flip_h)
-                self._canvas.set_flip_horizontal(flip_h)
-                self._develop_panel.set_preview_flip_horizontal(flip_h)
+                self._set_view_orientation(view_rot, flip_h, save=False)
 
                 saved = deserialize_frame_boxes(self._settings.value(f"flatbed/frames/{opt}", ""), w_mm, h_mm)
                 if saved:
@@ -544,30 +566,69 @@ class EpsonMainWindow(QMainWindow):
         self._rebuild_base_overview()
         self._schedule_settings_save()
 
+    def _set_view_orientation(self, rot_deg: int, flip_h: bool, *, save: bool = True) -> None:
+        rot = normalize_view_rotation_deg(rot_deg)
+        fh = bool(flip_h)
+        self._canvas.set_view_orientation(rot, fh)
+        self._develop_panel.set_preview_orientation(rot, fh)
+        self._action_bar.set_orientation_state(rot, fh)
+        if save:
+            self._schedule_settings_save()
+
+    def _apply_view_action(self, action: str) -> None:
+        new_rot, new_fh = apply_view_action(
+            self._canvas.view_rotation_deg(),
+            self._canvas.is_flip_horizontal(),
+            action,
+        )
+        self._set_view_orientation(new_rot, new_fh, save=True)
+
+    def _renumber_frames_by_view(self) -> None:
+        if self._is_busy or not self._canvas.frames:
+            return
+        renumbered, old_to_new = renumber_frames_by_view(
+            self._canvas.frames,
+            self._canvas.bed_width_mm,
+            self._canvas.bed_height_mm,
+            self._canvas.view_rotation_deg(),
+            self._canvas.is_flip_horizontal(),
+        )
+        if self._scanned_frames and old_to_new:
+            self._scanned_frames = {int(old_to_new.get(k, k)): v for k, v in self._scanned_frames.items()}
+            self._develop_panel.remap_frame_indices(old_to_new)
+        self._canvas.set_frames(renumbered, select_idx=0 if renumbered else -1)
+        msg = f"[번호 재정렬] 현재 보기 기준(좌→우, 위→아래)으로 {len(renumbered)}개 프레임 번호를 다시 매겼습니다."
+        self._set_status_msg(msg)
+        self._log(msg)
+
     def _on_landscape_toggled(self, checked: bool) -> None:
-        self._canvas.set_landscape(checked)
-        self._btn_landscape.setText("가로 보기" if checked else "세로 보기")
-        self._develop_panel.set_preview_landscape(checked)
-        self._schedule_settings_save()
+        self._set_view_orientation(270 if checked else 0, self._canvas.is_flip_horizontal(), save=True)
 
     def _on_flip_h_toggled(self, checked: bool) -> None:
-        val = bool(checked)
-        self._canvas.set_flip_horizontal(val)
-        self._develop_panel.set_preview_flip_horizontal(val)
-        self._schedule_settings_save()
+        self._set_view_orientation(self._canvas.view_rotation_deg(), bool(checked), save=True)
 
     def _on_auto_fit_after_overview_toggled(self, _checked: bool) -> None:
         self._schedule_settings_save()
 
     def _rebuild_base_overview(self) -> None:
         ft = str(self._combo_film.currentData() or "color_negative")
-        self._base_overview_u8 = render_base_overview_u8(self._last_overview, ft, self._chk_overview_dev.isChecked())
+        self._display_overview_raw = build_overview_display_raw(self._last_overview, max_dim=2400)
+        self._base_overview_u8 = render_base_overview_u8(
+            self._last_overview,
+            ft,
+            self._chk_overview_dev.isChecked(),
+            display_raw=self._display_overview_raw,
+        )
         self._apply_overview_grading()
 
     def _apply_overview_grading(self) -> None:
         ft = str(self._combo_film.currentData() or "color_negative")
         res = self._last_overview
-        raw_ov = res.rgb if (res is not None and self._chk_overview_dev.isChecked()) else None
+        raw_ov = (
+            self._display_overview_raw
+            if (res is not None and self._chk_overview_dev.isChecked())
+            else None
+        )
         w_mm = res.w_mm if res is not None else self._canvas.bed_width_mm
         h_mm = res.h_mm if res is not None else self._canvas.bed_height_mm
         graded, annotations = render_graded_overview(

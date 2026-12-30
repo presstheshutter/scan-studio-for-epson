@@ -72,7 +72,7 @@ def _gaussian_1d(arr: np.ndarray, sigma: float) -> np.ndarray:
 
 def _morph_1d_close_open(mask: np.ndarray, ksize: int) -> np.ndarray:
     """Apply light 1D morphological closing then opening to a boolean mask."""
-    k = max(1, min(3, int(ksize)))
+    k = max(1, min(11, int(ksize)))
     if k <= 1 or mask.size < 3:
         return mask.copy()
     u8 = (mask.astype(np.uint8) * 255).reshape(1, -1)

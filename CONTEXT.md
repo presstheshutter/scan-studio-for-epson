@@ -12,6 +12,7 @@ Epson Perfection V700/V750/V800/V850 필름 스캐너용 데스크톱 스캔·�
 - `epson_studio/focus.py` — 포커스 선명도 측정
 - `epson_studio/models.py` — 데이터 모델 (`FrameBox`, `ScanResult`, `EpsonDiagnostic`)
 - `epson_studio/frame_geometry.py` — 회전 프레임 AABB 계산, RGB/IR 자동 회전·크롭, 이동/리사이즈 기하 헬퍼
+- `epson_studio/view_transform.py` — D4 8방향(회전 4 × 반전 2) 정규형 좌표 변환 및 보기 기준 프레임 번호 재정렬
 - `epson_studio/frame_autofit.py` — 프리뷰 이미지 기반 프레임 경계(홀더/유리면/네거티브 여백) 자동 감지 및 스냅
 - `build_version_info.py` / `build_exe.bat` — Windows PE 버전 정보 생성기 및 로컬 EXE·포터블 ZIP 빌드 스크립트
 - `epson_studio/gui/theme.py` — 공용 뉴트럴 그레이 플랫 테마 토큰·QSS 및 크로스플랫폼 폰트
@@ -74,4 +75,5 @@ Epson Perfection V700/V750/V800/V850 필름 스캐너용 데스크톱 스캔·�
 - [x] 대용량 일괄 스캔 USB 안정화 및 Stage 1 `fsf=00` 복구 보완 (`DEFAULT_NON_IR_STRIP_BUDGET_BYTES=120 MiB` / `MAX_HEIGHT_MM=115 mm`로 비-IR 120 컷별 분리·35mm 병합 유지, `_probe_fs_status_ok` 선행 `0x00`/`0x06` 제거·분할 이어 읽기, Stage 1 비정상 짧은 응답 드레인/`ESC @` 복구, `epson_fsg_read_error` `rx_buf_len`/`req_size` 계측, `ExportWorker` 대용량 프레임 `gc.collect()`) — 미커밋
 - [x] TPU2 + 8×10 ANR 글래스(유제면 위) 워크플로우 개선 (Tab 1↔Tab 2↔저장 통합 `좌우 반전` 토글·$D_4$ 대칭 회전/반전 매핑·미러 캔버스 드래그/리사이즈/회전, TPU2 광폭 2열 프리셋 6종 및 동적 라벨, `프리뷰 후 자동 맞춤` 체크박스, `미스캔만` 일괄 체크 복구 버튼, 소스별 `flip_h`·프레임 배치 `QSettings` 자동 기억) — 미커밋
 - [x] Coolscan IR v4 먼지·스크래치 복원 알고리즘 이식 (등방 `2×2` 다운샘플 전방향 0~180° + 2스케일 Fine/Wide 리지 맵, 가로·세로 등방 점형 필터, 점/스크래치 분리 팽창 + `3×3` 끊김 보강 + 굴절 헤일로 흡수, 동적 Telea 인페인팅 반경 `최대 8.5×scale`·패딩 `20×scale`, Epson `v700_ir_mode` 근포화 보호 유지) — `6da528b`
-- [x] [Phase 1/4] Tab 1/Tab 2 통합 앵커 줌 엔진(`zoom_at` 포인터/좌상단 고정), `QSettings` 자동 캐시 확장(`film_type`/`scan_dpi`/`include_ir`/`auto_fit_inset`/`overview_dev`, 300ms 디바운스·손상값 폴백), 프레임 최소 크기 `2.0 mm` 단일 상수화(`MIN_FRAME_SIZE_MM`, `<16px` 인터록·IR `<128px` 폴백 안내) — `feat/viewport-d4-grid-queue` (118건 테스트 통과)
+- [x] [Phase 1/4] Tab 1/Tab 2 통합 앵커 줌 엔진(`zoom_at` 포인터/좌상단 고정), `QSettings` 자동 캐시 확장(`film_type`/`scan_dpi`/`include_ir`/`auto_fit_inset`/`overview_dev`, 300ms 디바운스·손상값 폴백), 프레임 최소 크기 `2.0 mm` 단일 상수화(`MIN_FRAME_SIZE_MM`, `<16px` 인터록·IR `<128px` 폴백 안내) — `feat/viewport-d4-grid-queue` (`367d2a5`, 118건 테스트 통과)
+- [x] [Phase 2/4] 프리뷰 해상도 선택(`150/300/600 DPI`) + `2400px` 표시 프록시 캐싱, D4 8방향 회전/플립(`↺ 90°`/`↻ 90°`/`⇄ 좌우`/`⇅ 상하`, `view_transform.py`), 프레임 번호 유지 및 선택적 `[번호 정렬]`(빈 영역 우클릭/목록 버튼), 소스별 `view_rot/{opt}` 마이그레이션 — `feat/viewport-d4-grid-queue` (123건 테스트 통과)
