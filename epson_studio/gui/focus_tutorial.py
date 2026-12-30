@@ -174,7 +174,7 @@ class FocusTutorialPromptDialog(QDialog):
         root.setSpacing(10)
 
         lbl_title = QLabel("튜토리얼 모드로 진행하시겠습니까?")
-        lbl_title.setStyleSheet("font-size: 14px; font-weight: bold; color: #f8fafc;")
+        lbl_title.setStyleSheet("font-size: 14px; font-weight: bold; color: #e0e0e0;")
         lbl_title.setWordWrap(True)
         root.addWidget(lbl_title)
 
@@ -182,7 +182,7 @@ class FocusTutorialPromptDialog(QDialog):
             "단계별 안내에 따라 홀더 높이를 바꿔가며 3~5회 측정하면 "
             "최적의 홀더 높이를 손쉽게 찾을 수 있습니다."
         )
-        lbl_desc.setStyleSheet("color: #cbd5e1;")
+        lbl_desc.setStyleSheet("color: #b4b4b4;")
         lbl_desc.setWordWrap(True)
         root.addWidget(lbl_desc)
 
@@ -267,7 +267,7 @@ class FocusTutorialBannerWidget(QFrame):
         self._lbl_badge = QLabel()
         self._lbl_badge.setAlignment(Qt.AlignCenter)
         self._lbl_title = QLabel()
-        self._lbl_title.setStyleSheet("font-weight: bold; font-size: 13px; color: #f8fafc; background: transparent; border: none;")
+        self._lbl_title.setStyleSheet("font-weight: bold; font-size: 13px; color: #e0e0e0; background: transparent; border: none;")
 
         self._btn_complete = QPushButton("튜토리얼 완료")
         self._btn_complete.setObjectName("primaryBtn")
@@ -290,7 +290,7 @@ class FocusTutorialBannerWidget(QFrame):
 
         self._lbl_body = QLabel()
         self._lbl_body.setWordWrap(True)
-        self._lbl_body.setStyleSheet("color: #dbeafe; background: transparent; border: none;")
+        self._lbl_body.setStyleSheet("color: #d4d4d4; background: transparent; border: none;")
         root.addWidget(self._lbl_body)
 
         self._lbl_best = QLabel()
@@ -325,15 +325,15 @@ class FocusTutorialBannerWidget(QFrame):
         state = compute_tutorial_state(measurements, current_height_mm=current_height_mm)
         self.current_state = state
 
-        accent = "#22c55e" if state.step == 3 else "#38bdf8"
-        bg = "#13221c" if state.step == 3 else "#162235"
-        badge_bg = "#166534" if state.step == 3 else "#0369a1"
+        accent = "#78c68a" if state.step == 3 else "#5c5c5c"
+        bg = "#1f2621" if state.step == 3 else "#242424"
+        badge_bg = "#2e5437" if state.step == 3 else "#3a3a3a"
         self.setStyleSheet(
-            f"QFrame#focusTutorialBanner {{ background-color: {bg}; border: 1px solid {accent}; border-radius: 6px; }}"
+            f"QFrame#focusTutorialBanner {{ background-color: {bg}; border: 1px solid {accent}; border-radius: 3px; }}"
         )
         self._lbl_badge.setText(state.progress_badge)
         self._lbl_badge.setStyleSheet(
-            f"background-color: {badge_bg}; color: #f8fafc; border: none; border-radius: 4px; "
+            f"background-color: {badge_bg}; color: #e0e0e0; border: none; border-radius: 3px; "
             "padding: 2px 8px; font-weight: bold; font-size: 11px;"
         )
         self._lbl_title.setText(state.title)

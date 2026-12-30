@@ -165,9 +165,23 @@ def preview_base_rotation_deg(landscape: bool) -> int:
     return 270 if bool(landscape) else 0
 
 
-def compute_effective_rotation_deg(user_rotation_deg: int, landscape: bool) -> int:
-    """Combine Tab 1 preview base rotation with user 90°/180°/270° frame rotation."""
-    return (preview_base_rotation_deg(landscape) + int(user_rotation_deg)) % 360
+def compute_effective_rotation_deg(
+    user_rotation_deg: int,
+    landscape: bool,
+    preview_flip_horizontal: bool = False,
+) -> int:
+    """Combine Tab 1 preview base rotation/mirror with user 90°/180°/270° frame rotation."""
+    base = preview_base_rotation_deg(landscape)
+    user = int(user_rotation_deg)
+    return ((base - user) if bool(preview_flip_horizontal) else (base + user)) % 360
+
+
+def compute_effective_flip_horizontal(
+    user_flip_horizontal: bool,
+    preview_flip_horizontal: bool = False,
+) -> bool:
+    """Combine Tab 1 base horizontal mirror with per-frame flip_horizontal via XOR."""
+    return bool(preview_flip_horizontal) ^ bool(user_flip_horizontal)
 
 
 def frame_center_mm(box: FrameBox) -> tuple[float, float]:
@@ -487,10 +501,11 @@ DEFAULT_RGB_BATCH_BUDGET_BYTES: int = 700 * 1024 * 1024  # 700 MiB
 DEFAULT_MAX_BATCH_CHUNK_FRAMES: int = 12
 
 
-def estimate_rgb_frame_bytes(w_mm: float, h_mm: float, dpi: int) -> int:
-    """Estimate raw 16-bit linear RGB frame size in bytes."""
+def estimate_rgb_frame_bytes(w_mm: float, h_mm: float, dpi: int, *, channels: int = 3) -> int:
+    """Estimate raw 16-bit linear frame size in bytes (3-channel RGB or 1-channel Grayscale)."""
     use_dpi = max(100, int(dpi))
-    return mm_to_epson_px(w_mm, use_dpi) * mm_to_epson_px(h_mm, use_dpi) * 3 * 2
+    ch = max(1, int(channels))
+    return mm_to_epson_px(w_mm, use_dpi) * mm_to_epson_px(h_mm, use_dpi) * ch * 2
 
 
 def plan_two_phase_ir_chunks(
@@ -499,6 +514,7 @@ def plan_two_phase_ir_chunks(
     *,
     budget_bytes: int = DEFAULT_RGB_BATCH_BUDGET_BYTES,
     max_chunk_frames: int = DEFAULT_MAX_BATCH_CHUNK_FRAMES,
+    channels: int = 3,
 ) -> list[list[int]]:
     """Pack consecutive frame indices into RAM-budgeted chunks for 2-phase (RGB->IR) scanning."""
     if not windows_mm:
@@ -509,7 +525,7 @@ def plan_two_phase_ir_chunks(
     cur: list[int] = []
     cur_bytes = 0
     for idx, (_x, _y, w_mm, h_mm) in enumerate(windows_mm):
-        f_bytes = estimate_rgb_frame_bytes(w_mm, h_mm, dpi)
+        f_bytes = estimate_rgb_frame_bytes(w_mm, h_mm, dpi, channels=channels)
         if cur and (len(cur) >= max_frames or cur_bytes + f_bytes > budget):
             chunks.append(cur)
             cur = []
@@ -522,6 +538,8 @@ def plan_two_phase_ir_chunks(
 
 
 DEFAULT_STRIP_ONESHOT_BUDGET_BYTES: int = 350 * 1024 * 1024  # 350 MiB
+DEFAULT_NON_IR_STRIP_BUDGET_BYTES: int = 120 * 1024 * 1024  # 120 MiB
+DEFAULT_NON_IR_STRIP_MAX_HEIGHT_MM: float = 115.0  # keep 120 6x6/6x7 non-IR frames per-cut while still grouping 35mm
 MAX_ESCI2_PASS_BYTES: int = 0xE000_0000
 DEFAULT_STRIP_MIN_FILL_RATIO: float = 0.60
 DEFAULT_STRIP_MIN_X_OVERLAP: float = 0.65
@@ -545,6 +563,8 @@ def plan_vertical_strip_groups(
     option_unit: str = "tpu",
     budget_bytes: int = DEFAULT_STRIP_ONESHOT_BUDGET_BYTES,
     min_fill_ratio: float = DEFAULT_STRIP_MIN_FILL_RATIO,
+    channels: int = 3,
+    max_height_mm: Optional[float] = None,
 ) -> list[StripScanGroup]:
     """Group X-aligned consecutive frames into RAM-budgeted vertical one-shot strip passes."""
     if not windows_mm:
@@ -599,11 +619,12 @@ def plan_vertical_strip_groups(
             uw = ux1 - ux0
             uh = uy1 - uy0
             union_area = max(1e-6, uw * uh)
-            est_bytes = estimate_rgb_frame_bytes(uw, uh, dpi)
+            est_bytes = estimate_rgb_frame_bytes(uw, uh, dpi, channels=channels)
             fill_ok = ((cur_area + f_area) / union_area) >= float(min_fill_ratio)
+            height_ok = (max_height_mm is None) or (uh <= float(max_height_mm))
 
             valid_win: Optional[tuple[float, float, float, float]] = None
-            if est_bytes <= eff_budget and fill_ok:
+            if est_bytes <= eff_budget and fill_ok and height_ok:
                 try:
                     valid_win = validate_scan_window_mm(
                         ux0, uy0, uw, uh, area_w_mm, area_h_mm, option_unit=option_unit

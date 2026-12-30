@@ -105,10 +105,14 @@ class EpsonTransportError(RuntimeError):
         disconnected: bool = False,
         aborted: bool = False,
         timeout: bool = False,
+        rx_buf_len: Optional[int] = None,
+        req_size: Optional[int] = None,
     ) -> None:
         super().__init__(message)
         self.winerror = winerror
         self.errno = errno
+        self.rx_buf_len = rx_buf_len
+        self.req_size = req_size
         self.is_disconnected = (
             bool(disconnected)
             or (winerror in _DISCONNECT_WIN_ERRORS)
@@ -563,8 +567,14 @@ class EpsonUsbScanTransport(EpsonTransport):
                     ok = self._k32.ReadFile(self._handle, buf, req, ctypes.byref(got), None)
                     if not ok:
                         err = ctypes.get_last_error()
+                        buffered_len = len(self._rx_buf)
                         self._invalidate_on_io_error(err)
-                        raise EpsonTransportError(f"Epson USB 읽기 실패 (WinError={err})", winerror=err)
+                        raise EpsonTransportError(
+                            f"Epson USB 읽기 실패 (WinError={err})",
+                            winerror=err,
+                            rx_buf_len=buffered_len,
+                            req_size=req,
+                        )
                     n = int(got.value)
                     if n > 0:
                         self._rx_buf.extend(buf.raw[:n])
@@ -580,8 +590,14 @@ class EpsonUsbScanTransport(EpsonTransport):
                 ok = self._k32.ReadFile(self._handle, buf, req, ctypes.byref(got), None)
                 if not ok:
                     err = ctypes.get_last_error()
+                    buffered_len = len(self._rx_buf)
                     self._invalidate_on_io_error(err)
-                    raise EpsonTransportError(f"Epson USB 읽기 실패 (WinError={err})", winerror=err)
+                    raise EpsonTransportError(
+                        f"Epson USB 읽기 실패 (WinError={err})",
+                        winerror=err,
+                        rx_buf_len=buffered_len,
+                        req_size=req,
+                    )
                 n = int(got.value)
                 if n == 0:
                     break

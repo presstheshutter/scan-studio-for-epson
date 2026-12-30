@@ -1,25 +1,25 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Painter routines for FlatbedCanvasWidget (border-only frames, no interior shading)."""
+"""Painter routines for FlatbedCanvasWidget (Neutral Grey, border-only frames, no interior shading)."""
 from __future__ import annotations
 
 from PyQt5.QtCore import QPointF, QRectF, Qt
 from PyQt5.QtGui import QColor, QFont, QFontMetricsF, QPainter, QPen
 
 from ..models import FrameBox
-from .theme import MONO_FONT, UI_FONT
+from .theme import BG_BED, BG_CANVAS, MONO_FONT, TEXT_DISABLED, TEXT_PRIMARY, TEXT_SECONDARY, UI_FONT
 
 
 def paint_flatbed_canvas(canvas, p: QPainter) -> None:
     """Render flatbed preview image, rulers, border-only frames, rotation handles, and badges."""
     p.setRenderHint(QPainter.Antialiasing, True)
-    p.fillRect(canvas.rect(), QColor("#12151c"))
+    p.fillRect(canvas.rect(), QColor(BG_CANVAS))
     bed = canvas._bed_rect()
 
-    p.fillRect(bed, QColor("#1c212b"))
+    p.fillRect(bed, QColor(BG_BED))
     if canvas._pixmap is not None:
         p.drawPixmap(bed.toRect(), canvas._pixmap)
     else:
-        p.setPen(QColor("#64748b"))
+        p.setPen(QColor("#787878"))
         p.setFont(QFont(UI_FONT, 10))
         p.drawText(
             bed,
@@ -29,7 +29,7 @@ def paint_flatbed_canvas(canvas, p: QPainter) -> None:
             "(빈 영역을 드래그해 새 프레임을 직접 추가할 수 있습니다.)",
         )
 
-    p.setPen(QPen(QColor("#334155"), 1.2))
+    p.setPen(QPen(QColor("#3a3a3a"), 1.0))
     p.setBrush(Qt.NoBrush)
     p.drawRect(bed)
 
@@ -39,18 +39,19 @@ def paint_flatbed_canvas(canvas, p: QPainter) -> None:
             cw, ch = min(sw, canvas.bed_width_mm), min(sh, canvas.bed_height_mm)
             sx, sy = (canvas.bed_width_mm - cw) * 0.5, (canvas.bed_height_mm - ch) * 0.5
             sub_r = canvas._box_to_rect(FrameBox(0, sx, sy, cw, ch), bed)
-            p.setPen(QPen(QColor(56, 189, 248, 135), 1.2, Qt.DashLine))
+            p.setPen(QPen(QColor(224, 224, 224, 130), 1.1, Qt.DashLine))
             p.setBrush(Qt.NoBrush)
             p.drawRect(sub_r)
             p.setFont(QFont(MONO_FONT, 7))
-            p.setPen(QColor(125, 211, 252, 190))
+            p.setPen(QColor(224, 224, 224, 185))
             p.drawText(sub_r.adjusted(5, 3, -4, -3), Qt.AlignLeft | Qt.AlignBottom, f"TPU1 {cw:.0f}×{ch:.0f} mm")
 
     p.setFont(QFont(MONO_FONT, 8))
-    p.setPen(QColor("#94a3b8"))
+    p.setPen(QColor("#8a8a8a"))
     dw, dh = canvas._disp_dims_mm()
+    flip_h = canvas.is_flip_horizontal()
     for mm in range(0, int(dw) + 1, 20):
-        rx = bed.left() + mm * bed.width() / max(1.0, dw)
+        rx = bed.left() + ((dw - mm) if flip_h else mm) * bed.width() / max(1.0, dw)
         p.drawLine(QPointF(rx, bed.top() - 4), QPointF(rx, bed.top()))
         p.drawText(QRectF(rx - 14, bed.top() - 18, 28, 14), Qt.AlignCenter, str(mm))
     for mm in range(0, int(dh) + 1, 20):
@@ -64,11 +65,11 @@ def paint_flatbed_canvas(canvas, p: QPainter) -> None:
 
     for idx, box in enumerate(canvas.frames):
         center, hw, hh = canvas._box_geom_px(box, bed)
-        rot = float(box.rotation_deg)
+        rot = canvas._visual_rot_deg(box)
         is_primary = idx == canvas.selected_idx
         is_sel = idx in sel_set
-        border_col = QColor("#64748b") if not box.enabled else (QColor("#38bdf8") if is_sel else QColor("#22c55e"))
-        pen_w = 2.2 if is_primary else (2.0 if is_sel else 1.5)
+        border_col = QColor(TEXT_DISABLED) if not box.enabled else (QColor(TEXT_PRIMARY) if is_sel else QColor("#6ea87d"))
+        pen_w = 2.0 if is_primary else (1.7 if is_sel else 1.3)
         pen = QPen(border_col, pen_w)
         if not box.enabled:
             pen.setStyle(Qt.DashLine)
@@ -82,14 +83,14 @@ def paint_flatbed_canvas(canvas, p: QPainter) -> None:
         p.setPen(pen)
         p.drawRect(QRectF(-hw, -hh, hw * 2.0, hh * 2.0))
         if is_sel:
-            p.setBrush(QColor("#0f172a"))
+            p.setBrush(QColor("#1e1e1e"))
             p.setPen(QPen(border_col, 1.2))
             for cx_m, cy_m in ((-hw, -hh), (hw, -hh), (hw, hh), (-hw, hh)):
                 p.drawRect(QRectF(cx_m - 2.5, cy_m - 2.5, 5.0, 5.0))
-            p.setPen(QPen(border_col, 1.4))
+            p.setPen(QPen(border_col, 1.2))
             p.drawLine(QPointF(0.0, -hh), QPointF(0.0, -hh - canvas._ROT_STEM_PX))
             is_rotating = canvas._drag_mode == "rotate" and is_primary
-            p.setBrush(border_col if is_rotating else QColor("#0f172a"))
+            p.setBrush(border_col if is_rotating else QColor("#1e1e1e"))
             p.drawEllipse(QPointF(0.0, -hh - canvas._ROT_STEM_PX), canvas._ROT_KNOB_R, canvas._ROT_KNOB_R)
         p.restore()
 
@@ -104,8 +105,8 @@ def paint_flatbed_canvas(canvas, p: QPainter) -> None:
         lx_p = max(bed.left() + 1.0, min(bed.right() - tw - 1.0, tl.x() + 2.0))
         ly_p = max(bed.top() + 1.0, min(bed.bottom() - 17.0, tl.y() + 2.0))
         lbl_rect = QRectF(lx_p, ly_p, tw, 16.0)
-        p.fillRect(lbl_rect, QColor(15, 23, 42, 190))
-        p.setPen(QColor("#f8fafc") if box.enabled else QColor("#94a3b8"))
+        p.fillRect(lbl_rect, QColor(22, 22, 22, 215))
+        p.setPen(QColor(TEXT_PRIMARY) if box.enabled else QColor(TEXT_SECONDARY))
         p.drawText(lbl_rect.adjusted(3, 0, -2, 0), Qt.AlignVCenter | Qt.AlignLeft, tag)
 
         if is_primary and canvas._drag_mode == "rotate":
@@ -114,11 +115,11 @@ def paint_flatbed_canvas(canvas, p: QPainter) -> None:
             ang_txt = f"{rot:+.1f}° ({cnt}개)" if cnt > 1 else f"{rot:+.1f}°"
             aw = fm.horizontalAdvance(ang_txt) + 10.0
             ang_rect = QRectF(kp.x() + 10.0, kp.y() - 9.0, aw, 18.0)
-            p.fillRect(ang_rect, QColor(15, 23, 42, 225))
-            p.setPen(QPen(QColor("#38bdf8"), 1.0))
+            p.fillRect(ang_rect, QColor(22, 22, 22, 230))
+            p.setPen(QPen(QColor(TEXT_PRIMARY), 1.0))
             p.setBrush(Qt.NoBrush)
             p.drawRect(ang_rect)
-            p.setPen(QColor("#f8fafc"))
+            p.setPen(QColor("#ffffff"))
             p.drawText(ang_rect, Qt.AlignCenter, ang_txt)
 
     if canvas._drag_mode == "new" and canvas._new_box_anchor_mm and canvas._new_box_curr_mm:
@@ -127,7 +128,7 @@ def paint_flatbed_canvas(canvas, p: QPainter) -> None:
         y0 = min(canvas._new_box_anchor_mm.y(), canvas._new_box_curr_mm.y())
         y1 = max(canvas._new_box_anchor_mm.y(), canvas._new_box_curr_mm.y())
         p.setBrush(Qt.NoBrush)
-        p.setPen(QPen(QColor("#facc15"), 1.6, Qt.DashLine))
+        p.setPen(QPen(QColor("#facc15"), 1.5, Qt.DashLine))
         p.drawRect(canvas._box_to_rect(FrameBox(0, x0, y0, max(0.5, x1 - x0), max(0.5, y1 - y0)), bed))
 
     if canvas._optics_badge_text:
@@ -137,14 +138,14 @@ def paint_flatbed_canvas(canvas, p: QPainter) -> None:
         ph = max(20.0, fm.height() + 6.0)
         pill = QRectF(bed.right() - pw - 8.0, bed.top() + 8.0, pw, ph)
         acc = QColor(canvas._optics_badge_accent)
-        acc = acc if acc.isValid() else QColor("#38bdf8")
-        p.setBrush(QColor(15, 23, 42, 215))
-        p.setPen(QPen(QColor(acc.red(), acc.green(), acc.blue(), 195), 1.1))
-        p.drawRoundedRect(pill, ph * 0.5, ph * 0.5)
+        acc = acc if acc.isValid() else QColor(TEXT_PRIMARY)
+        p.setBrush(QColor(22, 22, 22, 225))
+        p.setPen(QPen(QColor("#4a4a4a"), 1.0))
+        p.drawRoundedRect(pill, 3.0, 3.0)
         p.setBrush(acc)
         p.setPen(Qt.NoPen)
-        p.drawEllipse(QPointF(pill.left() + 10.0, pill.center().y()), 3.2, 3.2)
+        p.drawEllipse(QPointF(pill.left() + 10.0, pill.center().y()), 3.0, 3.0)
         p.setBrush(Qt.NoBrush)
-        p.setPen(QColor("#f8fafc"))
+        p.setPen(QColor(TEXT_PRIMARY))
         txt = fm.elidedText(canvas._optics_badge_text, Qt.ElideRight, max(12.0, pw - 26.0))
         p.drawText(pill.adjusted(18.0, 0.0, -8.0, 0.0), Qt.AlignVCenter | Qt.AlignLeft, txt)

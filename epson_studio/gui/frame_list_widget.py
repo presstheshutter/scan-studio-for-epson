@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Tab 1 frame list panel with multi-selection readout and manual add/remove buttons."""
+"""Tab 1 full-height right-rail frame list panel with multi-selection and + / - buttons."""
 from __future__ import annotations
 
 from typing import Optional
@@ -8,69 +8,78 @@ from PyQt5.QtCore import QItemSelectionModel, QSignalBlocker, Qt, pyqtSignal
 from PyQt5.QtGui import QFont
 from PyQt5.QtWidgets import (
     QAbstractItemView, QGroupBox, QHBoxLayout, QLabel, QListWidget,
-    QListWidgetItem, QPushButton, QVBoxLayout, QWidget,
+    QListWidgetItem, QPushButton, QSizePolicy, QVBoxLayout, QWidget,
 )
 
 from ..models import FrameBox
 from ..processing import RenderParams
 from .scan_controls_panel import format_frame_list_label
-from .theme import MONO_FONT
+from .theme import MONO_FONT, TEXT_SECONDARY
 
 
 class FrameListPanelWidget(QGroupBox):
-    """Frame list box with extended selection and side + / - frame management buttons."""
+    """Full-height Tab 1 frame list with extended selection and compact + / - header buttons."""
 
     addRequested = pyqtSignal()
     removeRequested = pyqtSignal()
+    checkUnscannedRequested = pyqtSignal()
     selectionIndicesChanged = pyqtSignal(object, int)
     itemCheckToggled = pyqtSignal(int, bool)
 
     def __init__(self, parent: Optional[QWidget] = None) -> None:
-        super().__init__(
-            "프레임 목록 (Ctrl+클릭 다중 선택 · 드래그로 새 박스 추가 · 우클릭 포함/제외 · Del 삭제 · 숫자 1~9 CMY·D 보정)",
-            parent,
+        super().__init__("프레임 목록", parent)
+        self.setToolTip(
+            "Ctrl+클릭 다중 선택 · 드래그로 새 박스 추가 · 우클릭 포함/제외 · Del 삭제 · 숫자 1~9 CMY·D 보정"
         )
         self._busy = False
         self._has_selection = False
         self._build_ui()
 
     def _build_ui(self) -> None:
-        row = QHBoxLayout(self)
-        row.setContentsMargins(8, 6, 8, 6)
-        row.setSpacing(6)
+        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Expanding)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(6, 6, 6, 6)
+        outer.setSpacing(5)
+
+        hdr = QHBoxLayout()
+        hdr.setContentsMargins(0, 0, 0, 0)
+        hdr.setSpacing(4)
+
+        self.btn_add_frame = QPushButton("+ 추가")
+        self.btn_add_frame.setToolTip("새 스캔 프레임을 수동 추가합니다.")
+        self.btn_add_frame.setStyleSheet("padding: 3px 7px; font-size: 11px;")
+        self.btn_add_frame.clicked.connect(self.addRequested.emit)
+        hdr.addWidget(self.btn_add_frame)
+
+        self.btn_remove_frame = QPushButton("− 제거")
+        self.btn_remove_frame.setToolTip("선택된 프레임(들)을 제거합니다 (Delete).")
+        self.btn_remove_frame.setStyleSheet("padding: 3px 7px; font-size: 11px;")
+        self.btn_remove_frame.setEnabled(False)
+        self.btn_remove_frame.clicked.connect(self.removeRequested.emit)
+        hdr.addWidget(self.btn_remove_frame)
+
+        self.btn_check_unscanned = QPushButton("미스캔만")
+        self.btn_check_unscanned.setToolTip("스캔 완료된 프레임은 체크 해제하고 미스캔 프레임만 체크합니다.")
+        self.btn_check_unscanned.setStyleSheet("padding: 3px 7px; font-size: 11px;")
+        self.btn_check_unscanned.clicked.connect(self.checkUnscannedRequested.emit)
+        hdr.addWidget(self.btn_check_unscanned)
+
+        hdr.addStretch(1)
+        self.lbl_selection = QLabel("선택: 0개")
+        self.lbl_selection.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.lbl_selection.setFont(QFont(MONO_FONT, 8))
+        self.lbl_selection.setStyleSheet(f"color: {TEXT_SECONDARY}; border: none; padding: 0 2px;")
+        hdr.addWidget(self.lbl_selection)
+        outer.addLayout(hdr)
 
         self.frame_list = QListWidget()
-        self.frame_list.setMaximumHeight(120)
+        self.frame_list.setFont(QFont(MONO_FONT, 8))
+        self.frame_list.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Expanding)
+        self.frame_list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.frame_list.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.frame_list.itemSelectionChanged.connect(self._on_list_selection_changed)
         self.frame_list.itemChanged.connect(self._on_list_item_changed)
-        row.addWidget(self.frame_list, stretch=1)
-
-        side = QVBoxLayout()
-        side.setContentsMargins(0, 0, 0, 0)
-        side.setSpacing(4)
-
-        self.btn_add_frame = QPushButton("+ 프레임 추가")
-        self.btn_add_frame.setToolTip("새 스캔 프레임을 수동 추가합니다.")
-        self.btn_add_frame.setMinimumWidth(112)
-        self.btn_add_frame.clicked.connect(self.addRequested.emit)
-        side.addWidget(self.btn_add_frame)
-
-        self.btn_remove_frame = QPushButton("- 프레임 제거")
-        self.btn_remove_frame.setToolTip("선택된 프레임(들)을 제거합니다 (Delete).")
-        self.btn_remove_frame.setMinimumWidth(112)
-        self.btn_remove_frame.setEnabled(False)
-        self.btn_remove_frame.clicked.connect(self.removeRequested.emit)
-        side.addWidget(self.btn_remove_frame)
-
-        self.lbl_selection = QLabel("선택: 0개")
-        self.lbl_selection.setAlignment(Qt.AlignCenter)
-        self.lbl_selection.setFont(QFont(MONO_FONT, 8))
-        self.lbl_selection.setStyleSheet("color: #94a3b8; border: none; padding: 2px 0;")
-        side.addWidget(self.lbl_selection)
-
-        side.addStretch(1)
-        row.addLayout(side)
+        outer.addWidget(self.frame_list, stretch=1)
 
     def _on_list_selection_changed(self) -> None:
         rows = sorted({idx.row() for idx in self.frame_list.selectedIndexes()})
@@ -91,17 +100,18 @@ class FrameListPanelWidget(QGroupBox):
         count = len(rows)
         self._has_selection = count > 0
         if count > 1:
-            self.lbl_selection.setText(f"선택: {count}개 (일괄 회전)")
-            self.lbl_selection.setStyleSheet("color: #38bdf8; border: none; padding: 2px 0; font-weight: bold;")
+            self.lbl_selection.setText(f"선택: {count}개 (일괄)")
+            self.lbl_selection.setStyleSheet("color: #ffffff; border: none; padding: 0 2px; font-weight: bold;")
         else:
             self.lbl_selection.setText(f"선택: {count}개")
-            self.lbl_selection.setStyleSheet("color: #94a3b8; border: none; padding: 2px 0;")
+            self.lbl_selection.setStyleSheet(f"color: {TEXT_SECONDARY}; border: none; padding: 0 2px;")
         self.btn_remove_frame.setEnabled((not self._busy) and self._has_selection)
 
     def set_busy(self, busy: bool) -> None:
         self._busy = bool(busy)
         self.btn_add_frame.setEnabled(not self._busy)
         self.btn_remove_frame.setEnabled((not self._busy) and self._has_selection)
+        self.btn_check_unscanned.setEnabled(not self._busy)
 
     def refresh(
         self,

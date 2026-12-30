@@ -35,6 +35,7 @@ from .esci2 import (
     parse_fs_status,
     repair_esci2_block_packet_rotation,
     resolve_option_unit_optics,
+    unpack_epson_16bit_gray,
     unpack_epson_16bit_ir,
     unpack_epson_16bit_rgb,
 )
@@ -322,8 +323,26 @@ class EpsonScanner(EpsonScannerBase):
                 self.open()
             self.transport.set_timeouts(self.RECOVERY_PROBE_TIMEOUT_S, max(3, orig_w), 2)
             raw_st = self.transport.exchange(CMD_FS_STATUS, 32, exact=False)
-            if len(raw_st) > 16 and raw_st[0] == ACK:
+            while len(raw_st) > 16 and raw_st[0] in (0x00, ACK):
                 raw_st = raw_st[1:]
+            if 0 < len(raw_st) < 16 and raw_st != bytes([NAK]) and self.transport.is_open:
+                self.transport.set_timeouts(2, 2, 2)
+                for _ in range(2):
+                    if not self.transport.is_open:
+                        break
+                    try:
+                        part = self.transport.read(32, exact=False)
+                    except EpsonTransportError as exc:
+                        if exc.is_timeout or exc.is_aborted:
+                            break
+                        raise
+                    if not part:
+                        break
+                    raw_st += part
+                    while len(raw_st) > 16 and raw_st[0] in (0x00, ACK):
+                        raw_st = raw_st[1:]
+                    if len(raw_st) >= 16:
+                        break
             return (len(raw_st) >= 16 and raw_st != bytes([NAK])), raw_st.hex(" ")
         except EpsonTransportError:
             return False, ""
@@ -379,11 +398,22 @@ class EpsonScanner(EpsonScannerBase):
                     drained_all.append(d1)
                 self._settle_delay(self.RECOVERY_STEP_SETTLE_S, cancel_event)
                 recovered, fsf_hex = self._probe_fs_status_ok()
-                if not recovered and fsf_hex == "15":
-                    # Still NAK after CAN: try ESC @ soft reset
+                if not recovered and fsf_hex and fsf_hex != "15":
+                    # Scanner replied with a stale/short byte (e.g., leftover 0x00 block_err or 0x06 ACK).
+                    if self.transport.is_open:
+                        d1b = self._drain_short_reply(max_chunks=4)
+                        if d1b:
+                            drained_all.append(d1b)
+                    self._settle_delay(self.RECOVERY_STEP_SETTLE_S, cancel_event)
+                    recovered, fsf_hex = self._probe_fs_status_ok()
+                if not recovered and fsf_hex:
+                    # Persistent NAK or stale/short reply after CAN: try ESC @ soft reset.
                     stage = "esc_reset"
+                    if not self.transport.is_open:
+                        self.open()
+                        self.transport.set_timeouts(2, 2, 2)
                     self.transport.write(CMD_ESC_RESET)
-                    d_rst = self._drain_short_reply(max_chunks=2)
+                    d_rst = self._drain_short_reply(max_chunks=4)
                     if d_rst:
                         drained_all.append(d_rst)
                     self._settle_delay(self.RECOVERY_STEP_SETTLE_S, cancel_event)
@@ -412,13 +442,20 @@ class EpsonScanner(EpsonScannerBase):
                     if d3:
                         drained_all.append(d3)
                     recovered, fsf_hex = self._probe_fs_status_ok()
-                    if not recovered and self.transport.is_open:
+                    if not recovered:
+                        if not self.transport.is_open:
+                            self.open()
+                            self.transport.set_timeouts(2, 2, 2)
                         self.transport.write(bytes([CAN]))
                         d4 = self._drain_short_reply(max_chunks=8)
                         if d4:
                             drained_all.append(d4)
                         self._settle_delay(self.RECOVERY_STEP_SETTLE_S, cancel_event)
                         recovered, fsf_hex = self._probe_fs_status_ok()
+                    if not recovered and not any(e.startswith("stage2:") for e in stage_errors):
+                        stage_errors.append(
+                            f"stage2:fsf={fsf_hex[:16]}" if fsf_hex else "stage2:probe_timeout"
+                        )
                 except EpsonTransportError as exc:
                     stage_errors.append(f"stage2:{_fmt_err(exc)}")
                     recovered = False
@@ -1450,6 +1487,8 @@ class EpsonScanner(EpsonScannerBase):
                     "elapsed_s": round(time.monotonic() - t_loop0, 3),
                     "winerror": exc.winerror,
                     "errno": exc.errno,
+                    "rx_buf_len": exc.rx_buf_len,
+                    "req_size": exc.req_size,
                     "error": str(exc),
                 },
             )
@@ -1643,6 +1682,13 @@ class EpsonScanner(EpsonScannerBase):
         h_px = mm_to_epson_px(bh, use_dpi)
         x_px, y_px, w_px, h_px = self._clamp_scan_rect_px(x_px, y_px, w_px, h_px, use_dpi, optics.option_unit)
 
+        is_bw_mono = str(film_type).strip().lower() == "bw_negative"
+        scan_color_mode = "gray" if is_bw_mono else "rgb"
+        pass_label = (
+            f"Epson 16-bit 선형 흑백(1ch) 스캔 ({use_dpi} DPI)"
+            if is_bw_mono
+            else f"Epson 16-bit 선형 RGB 스캔 ({use_dpi} DPI)"
+        )
         run_ir = bool(include_ir) and optics.supports_ir
         rgb_weight = 0.65 if run_ir else 1.0
         rgb_bytes = self._run_esci2_pass(
@@ -1651,16 +1697,16 @@ class EpsonScanner(EpsonScannerBase):
             w_px=w_px,
             h_px=h_px,
             dpi=use_dpi,
-            color_mode="rgb",
+            color_mode=scan_color_mode,
             film_type=film_type,
             cancel_event=cancel_event,
             progress_cb=(
                 (lambda f, m: progress_cb(f * rgb_weight, m)) if progress_cb is not None else None
             ),
-            label=f"Epson 16-bit 선형 RGB 스캔 ({use_dpi} DPI)",
+            label=pass_label,
             option_unit=optics.option_unit,
         )
-        rgb = unpack_epson_16bit_rgb(rgb_bytes, w_px, h_px)
+        rgb = unpack_epson_16bit_gray(rgb_bytes, w_px, h_px) if is_bw_mono else unpack_epson_16bit_rgb(rgb_bytes, w_px, h_px)
 
         ir: Optional[np.ndarray] = None
         if run_ir:
@@ -1725,6 +1771,8 @@ class EpsonScanner(EpsonScannerBase):
                 "h_mm": round(bh, 2),
                 "w_px": w_px,
                 "h_px": h_px,
+                "color_mode": scan_color_mode,
+                "channels": 1 if is_bw_mono else 3,
                 "include_ir": run_ir,
                 "elapsed_s": round(elapsed, 3),
             },

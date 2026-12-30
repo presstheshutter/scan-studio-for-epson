@@ -43,7 +43,9 @@
 | `RGB_PHASE_INTER_FRAME_SETTLE_S` | `0.35 s` | 2단계 배치 1단계(RGB 연속 스캔) 컷 간 대기 | `workers.py:50` |
 | `TWO_PHASE_RGB_BUDGET_BYTES` | `700 MiB` | 2단계 배치 묶음당 RGB 캐시 메모리 상한 | `frame_geometry.py:485` |
 | `TWO_PHASE_MAX_CHUNK_FRAMES` | `12 프레임` | 2단계 배치 묶음당 최대 프레임 수 | `frame_geometry.py:486` |
-| `DEFAULT_STRIP_ONESHOT_BUDGET_BYTES` | `350 MiB` | 세로 스트립(열) 원샷 스캔 패스당 RGB 메모리 상한 (`MAX_ESCI2_PASS_BYTES=0xE000_0000`) | `frame_geometry.py` |
+| `DEFAULT_STRIP_ONESHOT_BUDGET_BYTES` | `350 MiB` | IR ON 세로 스트립(열) 원샷 스캔 패스당 RGB 메모리 상한 (`MAX_ESCI2_PASS_BYTES=0xE000_0000`) | `frame_geometry.py` |
+| `DEFAULT_NON_IR_STRIP_BUDGET_BYTES` | `120 MiB` | IR OFF 비-IR 원샷 스트립 패스당 메모리 상한 (장시간 연속 Bulk 스트리밍·USB 교착 방지) | `frame_geometry.py` |
+| `DEFAULT_NON_IR_STRIP_MAX_HEIGHT_MM` | `115 mm` | IR OFF 원샷 스트립 최대 높이(120 6×6/6×7 컷별 분리, 35mm 3컷은 계속 병합) | `frame_geometry.py` |
 | `DEFAULT_STRIP_MIN_FILL_RATIO` | `0.60` | 원샷 스트립 병합 시 최소 유효 면적 비율(드문 컷 사이 빈 여백 과다 스캔 방지) | `frame_geometry.py` |
 | `DEFAULT_STRIP_MIN_X_OVERLAP` | `0.65` | 동일 세로 열 판정 최소 X 겹침 비율 (`폭 증가 상한 1.25`) | `frame_geometry.py` |
 
@@ -126,6 +128,10 @@ flowchart TD
   - `buf[32] = 0x01`, `buf[33] = 0x00`
   - `block_lines = 254` (단, `MAX_FS_BLOCK_BUFFER_BYTES = 256 KiB` 버퍼 상한 내로 클램핑; 3200 DPI 6×6에서 `508 KiB` → `~250 KiB`로 버스트 완화)
   - `dpi >= 2400`일 때 고속 IR **`1200 DPI`**로 캡처한 뒤 RGB `(h_px, w_px)` 크기로 리사이즈 (`scanner.py:1430, 1577`).
+- **흑백 네거티브(`bw_negative`) 16-bit 1채널(`color_mode="gray"`) 규격**:
+  - `scan_window(..., film_type="bw_negative")`에서만 `color_mode="gray"`를 사용해 `buf[24]=0x00`, `buf[25]=16`, `opt_byte=0x00(flatbed)/0x01(tpu)/0x05(tpu2)`, `buf[32]=0x00`, `buf[33]=0x80`, `buf[37]=0x00`으로 전송하고 `unpack_epson_16bit_gray()`로 2D `(H, W)` `uint16` 배열을 반환합니다.
+  - USB Bulk 전송량·블록 수(`ACK` 횟수)·메모리·무보정 원본 덤프가 RGB 대비 **1/3**로 줄어듭니다(예: `TPU2` `4800 DPI` 6×7 기준 `868 MB` → `289 MB`, `3,418`블록 → 약 `1,139`블록).
+  - `scan_overview()`는 프리뷰 후 필름 종류 변경 가능성을 고려해 기존 `color_mode="rgb"`(150 DPI)를 유지합니다.
 - **선형 모드 고정**: `linear_gamma=True`일 때 `gamma_byte=0x00`, `color_corr_byte=0x00`, `film_byte=0x00`으로 유지해 펌웨어 자체 반전 및 USB 행(hang)을 방지합니다.
 - **잠금 해제 타이밍**: `0.5s` 선행 대기(`IR_MODE_PRE_UNLOCK_DELAY_S`) → `enable_infrared()` → `0.1s` 후행 대기(`IR_MODE_POST_UNLOCK_DELAY_S`) → `FS W`.
 
@@ -142,11 +148,11 @@ flowchart TD
 - **`status=146` 잔여 바이트 배출**: macOS `libusb`처럼 `FS G` `status=146` 응답 뒤에 잔여 `0x06` ACK가 같은 15바이트 패킷으로 수신된 경우(`02 92 ... 00 06`), `flush_rx_buffer()`로 즉시 배출하고 `epson_fsg_trailing_bytes_flushed` 로그를 남긴 뒤 `FS F`를 조회합니다.
 - **복구 순서 (엄격히 Stage 0 → 1 → 2 → 3 → 3b)**:
   1. **Stage 0**: Bulk-IN 선드레인 (소프트웨어 `_rx_buf` 배출 + 최대 1 MiB, `1s/2s`) — 미수신 512 KiB 블록 FIFO 배출.
-  2. **Stage 1**: 비파괴 `CAN(0x18)` + 드레인 + `FS F` 확인. 여전히 `NAK(0x15)`면 `ESC @` 소프트 리셋 + `FS F`.
+  2. **Stage 1**: 비파괴 `CAN(0x18)` + 드레인 + `FS F` 확인(`_probe_fs_status_ok()`는 선행 `0x00`/`0x06` 잔여 바이트 제거 및 최대 2회 분할 이어 읽기 수행). 잔여/단편 응답(`fsf != "15"`)이면 추가 드레인 후 재조회하고, 여전히 `NAK(0x15)` 또는 비정상 짧은 응답이면 `ESC @` 소프트 리셋 + `FS F`.
   3. **Stage 2**: 비파괴 `transport.reopen(delay_s=1.5)` (강제 취소 → `close` → `1.5s` 대기 → `open`) + 드레인 + `FS F` (+ 미복구 시 `CAN` + `FS F`).
   4. **Stage 3**: 최후 수단 `IOCTL_RESET_PIPE(PIPE_RESET_ALL=3)` / `libusb clear_halt` → `0.3s` → 즉시 `CAN` 선전송 → 드레인 → `FS F` (미복구 시 `ESC @` + `FS F`). 빈 FIFO 읽기 타임아웃으로 리셋 직후 핸들이 닫히는 현상을 방지합니다.
   5. **Stage 3b (`libusb` 전용)**: `reset_device()` (`dev.reset()`) + `1.5s` 대기 + `open()` + 드레인 + `FS F`. (Windows는 `reset_device()`가 `False` 반환하여 미실행)
-- **블록 내 정밀 진단 및 Windows 절전 방지**: `epson_fsg_read_error`에 `block_size`/`block_bytes_read`/`block_remaining`/`block_elapsed_s`를, `epson_can_session_recovery`에 `stage_errors`를 기록합니다. Windows 실기기 프리뷰/본스캔 중에는 `SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED)`를 유지하고 종료 시 복원합니다.
+- **블록 내 정밀 진단 및 Windows 절전 방지**: `epson_fsg_read_error`에 `block_size`/`block_bytes_read`/`block_remaining`/`block_elapsed_s`/`rx_buf_len`/`req_size`를, `epson_can_session_recovery`에 `stage_errors`를 기록합니다. Windows 실기기 프리뷰/본스캔 중에는 `SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED)`를 유지하고 종료 시 복원합니다.
 - **블록 경계 취소 원칙**: `FS G` 블록 수신 도중 취소 신호가 와도 현재 블록의 `cur_data_len + 1B`를 끝까지 읽은 뒤 **블록 경계에서만 `CAN(0x18)`**을 전송합니다 (`scanner.py:995-1020`).
 
 ---
