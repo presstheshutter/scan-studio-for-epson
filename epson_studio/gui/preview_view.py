@@ -10,6 +10,7 @@ from PyQt5.QtCore import QPointF, QRectF, Qt, pyqtSignal
 from PyQt5.QtGui import QColor, QCursor, QFont, QFontMetricsF, QImage, QPainter, QPen, QPixmap
 from PyQt5.QtWidgets import QHBoxLayout, QLabel, QPushButton, QSizePolicy, QWidget
 
+from ..i18n import tr
 from .theme import BG_CANVAS, MONO_FONT, TEXT_SECONDARY, UI_FONT
 
 _MIN_DRAG_PX = 8.0
@@ -73,20 +74,20 @@ class PreviewZoomBar(QWidget):
         row.setContentsMargins(0, 0, 0, 0)
         row.setSpacing(3)
 
-        self.btn_fit = QPushButton("맞춤")
-        self.btn_fit.setToolTip("화면에 맞추기 (더블클릭)")
+        self.btn_fit = QPushButton(tr("preview.fit"))
+        self.btn_fit.setToolTip(tr("preview.fit_tip"))
         self.btn_fit.setStyleSheet("padding: 3px 7px; font-size: 11px;")
         self.btn_out = QPushButton("−")
         self.btn_out.setFixedWidth(24)
         self.btn_out.setStyleSheet("padding: 3px 0; font-size: 11px;")
-        self.btn_out.setToolTip("축소 (마우스 휠)")
+        self.btn_out.setToolTip(tr("preview.zoom_out_tip"))
         self.btn_in = QPushButton("+")
         self.btn_in.setFixedWidth(24)
         self.btn_in.setStyleSheet("padding: 3px 0; font-size: 11px;")
-        self.btn_in.setToolTip("확대 (마우스 휠)")
+        self.btn_in.setToolTip(tr("preview.zoom_in_tip"))
         self.btn_1to1 = QPushButton("1:1")
         self.btn_1to1.setStyleSheet("padding: 3px 6px; font-size: 11px;")
-        self.btn_1to1.setToolTip("원본 픽셀 1:1 보기")
+        self.btn_1to1.setToolTip(tr("preview.one_to_one_tip"))
         self.lbl_zoom = QLabel("100%")
         self.lbl_zoom.setFixedWidth(40)
         self.lbl_zoom.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
@@ -96,6 +97,13 @@ class PreviewZoomBar(QWidget):
 
         for w in (self.btn_fit, self.btn_out, self.btn_in, self.btn_1to1, self.lbl_zoom):
             row.addWidget(w)
+
+    def retranslate_ui(self) -> None:
+        self.btn_fit.setText(tr("preview.fit"))
+        self.btn_fit.setToolTip(tr("preview.fit_tip"))
+        self.btn_out.setToolTip(tr("preview.zoom_out_tip"))
+        self.btn_in.setToolTip(tr("preview.zoom_in_tip"))
+        self.btn_1to1.setToolTip(tr("preview.one_to_one_tip"))
 
     def set_zoom_label(self, zoom: float) -> None:
         self.lbl_zoom.setText(f"{int(round(float(zoom) * 100.0))}%")
@@ -389,7 +397,7 @@ class DevelopPreviewCanvas(QWidget):
             p.drawPixmap(dst, self._before_pixmap)
             self._draw_pill(
                 p,
-                "BEFORE (Space 홀드 중)",
+                tr("preview.hold_before"),
                 QPointF(float(self.width()) - 96.0, 20.0),
                 QColor("#141414"),
                 bg=QColor(224, 224, 224, 235),
@@ -451,7 +459,7 @@ class DevelopPreviewCanvas(QWidget):
             else:
                 self._draw_pill(
                     p,
-                    "수평/수직 기준선을 드래그하세요 (Esc 취소)",
+                    tr("preview.straighten_hint"),
                     QPointF(img_rect.center().x(), img_rect.top() + 18.0),
                     QColor("#e0e0e0"),
                 )

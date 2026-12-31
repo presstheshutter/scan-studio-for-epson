@@ -17,6 +17,7 @@ from ..frame_geometry import (
     compute_rotated_resize_box,
     normalize_angle_deg,
 )
+from ..i18n import tr
 from ..models import FrameBox
 from ..processing import apply_frame_orientation
 from ..view_transform import (
@@ -67,7 +68,8 @@ class FlatbedCanvasWidget(QWidget):
 
         self.bed_width_mm: float = 149.0
         self.bed_height_mm: float = 246.0
-        self._area_label: str = "Epson TPU 평판 영역"
+        self._has_custom_area_label: bool = False
+        self._area_label: str = tr("canvas.default_area_label")
         self._sub_rect_mm: Optional[tuple[float, float]] = None
         self._optics_badge_text: str = ""
         self._optics_badge_accent: str = "#38bdf8"
@@ -223,7 +225,9 @@ class FlatbedCanvasWidget(QWidget):
     def set_bed_area(
         self, area_label: str, w_mm: float, h_mm: float, sub_rect_mm: Optional[tuple[float, float]] = None
     ) -> None:
-        self._area_label = str(area_label or "Epson TPU 평판 영역").strip() or "Epson TPU 평판 영역"
+        raw_lbl = str(area_label or "").strip()
+        self._has_custom_area_label = bool(raw_lbl)
+        self._area_label = raw_lbl or tr("canvas.default_area_label")
         self.bed_width_mm, self.bed_height_mm = max(20.0, float(w_mm)), max(20.0, float(h_mm))
         self._sub_rect_mm = (
             (float(sub_rect_mm[0]), float(sub_rect_mm[1]))
@@ -231,6 +235,11 @@ class FlatbedCanvasWidget(QWidget):
             else None
         )
         self._update_zoom_size()
+        self.update()
+
+    def retranslate_ui(self) -> None:
+        if not self._has_custom_area_label:
+            self._area_label = tr("canvas.default_area_label")
         self.update()
 
     def get_selected_indices(self) -> list[int]:
@@ -536,7 +545,7 @@ class FlatbedCanvasWidget(QWidget):
                 self.update()
             elif self.frames:
                 menu = QMenu(self)
-                act_renum = menu.addAction("현재 보기 기준으로 번호 다시 매기기 (좌→우, 위→아래)")
+                act_renum = menu.addAction(tr("canvas.menu_renumber"))
                 act_renum.triggered.connect(self.renumberRequested.emit)
                 menu.exec_(event.globalPos())
             return

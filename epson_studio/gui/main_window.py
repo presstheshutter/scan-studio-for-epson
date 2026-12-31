@@ -21,6 +21,7 @@ from ..disk_queue import (
     estimate_queue_batch_bytes,
 )
 from ..esci2 import mm_to_epson_px, resolve_option_unit_optics
+from ..i18n import get_language, get_language_notifier, init_language, retranslate_value, set_language, tr
 from ..models import EpsonDiagnostic, FrameBox, ScanResult
 from ..processing import _is_positive_film
 from ..scanner import EpsonScanner
@@ -94,6 +95,14 @@ class EpsonMainWindow(QMainWindow):
         self._simulation_mode = initial_simulation
         self._auto_connect = auto_connect
         self._settings = settings if settings is not None else QSettings("ScanStudioForEpson", "ScanStudioForEpson")
+        init_language(self._settings)
+        self._conn_status_kind: str = "disconnected"
+        self._last_diag_status_key: str = ""
+        self._last_diag_status_text: str = ""
+        self._last_status_entry: Optional[str] = None
+        self._log_entries: list[str] = []
+        self._last_optics: Optional[Any] = None
+        self._last_optics_accent: str = TEXT_PRIMARY
         self._usb_lock = threading.Lock()
         self._frame_export_enqueued = threading.Event()
         self._disk_queue = DiskBackedScanQueue()
@@ -104,8 +113,8 @@ class EpsonMainWindow(QMainWindow):
         self._active_batch_workflow_mode = "immediate"
         self._worker: Optional[FlatbedScanWorker] = None
         self._export_worker = ExportWorker(parent=self)
-        self._export_worker.frameExported.connect(lambda idx, p: self._log(f"[저장 완료] F{idx} → {p}"))
-        self._export_worker.exportFailed.connect(lambda idx, err: self._log(f"[저장 실패] F{idx}: {err}"))
+        self._export_worker.frameExported.connect(lambda idx, p: self._log(tr("mw.export_ok", idx=idx, path=p)))
+        self._export_worker.exportFailed.connect(lambda idx, err: self._log(tr("mw.export_fail", idx=idx, err=err)))
         self._export_worker.frameStaged.connect(self._on_frame_staged)
         self._export_worker.stagingFailed.connect(self._on_staging_failed)
         self._export_worker.start()
@@ -136,6 +145,9 @@ class EpsonMainWindow(QMainWindow):
         self._on_source_changed()
         self._refresh_scanner_list(bind=not initial_simulation)
 
+        self._lang_notifier = get_language_notifier()
+        self._lang_notifier.languageChanged.connect(self._on_external_language_changed)
+
         app = QApplication.instance()
         if app is not None:
             app.installEventFilter(self)
@@ -150,12 +162,18 @@ class EpsonMainWindow(QMainWindow):
         return self.sim_scanner if self._simulation_mode else self.real_scanner
 
     def _log(self, msg: str) -> None:
-        self._log_box.appendPlainText(msg)
-        self._develop_panel.append_log_mirror(msg)
+        self._log_entries.append(msg)
+        if len(self._log_entries) > 1000:
+            self._log_entries = self._log_entries[-1000:]
+        text = str(msg)
+        self._log_box.appendPlainText(text)
+        self._develop_panel.append_log_mirror(text)
 
     def _set_status_msg(self, msg: str) -> None:
-        self._lbl_prog.setText(msg)
-        self._develop_panel.set_status_mirror(msg)
+        self._last_status_entry = msg
+        text = str(msg)
+        self._controls.set_status_text(text)
+        self._develop_panel.set_status_mirror(text)
 
     def _build_ui(self) -> None:
         root = QWidget()
@@ -176,6 +194,8 @@ class EpsonMainWindow(QMainWindow):
         self._toolbar.btn_zen.toggled.connect(self._on_zen_toggled)
         self._toolbar.btn_about.clicked.connect(lambda: show_about_dialog(self, __app_name__, __version__))
         self._toolbar.btn_help.clicked.connect(lambda: show_shortcuts_dialog(self))
+        self._toolbar.set_language_value(get_language())
+        self._toolbar.lang_toggle.valueChanged.connect(self._on_language_toggled)
         outer.addWidget(self._toolbar)
 
         self._tabs = QTabWidget()
@@ -190,16 +210,83 @@ class EpsonMainWindow(QMainWindow):
         self._develop_panel.colorLockToggled.connect(self._on_color_lock_toggled)
         self._develop_panel.clearQueueRequested.connect(self._on_clear_queue_requested)
         self._develop_panel.applyAllCompleted.connect(
-            lambda src, cnt: self._log(f"[일괄 적용] F{src} 현상 설정을 다른 {cnt}개 프레임에 적용했습니다.")
+            lambda src, cnt: self._log(tr("mw.apply_all_log", src=src, cnt=cnt))
         )
 
-        self._tabs.addTab(self._build_flatbed_tab(), "1. 평판 TPU 프리뷰 && 프레임 지정")
-        self._tabs.addTab(self._develop_panel, "2. 프레임 현상 && IR 먼지 확인")
+        self._tabs.addTab(self._build_flatbed_tab(), tr("toolbar.tab1_full"))
+        self._tabs.addTab(self._develop_panel, tr("toolbar.tab2_full"))
         self._develop_panel.set_preview_landscape(self._canvas.is_landscape())
         self._develop_panel.set_preview_flip_horizontal(self._canvas.is_flip_horizontal())
 
         self._toolbar.tab_switcher.valueChanged.connect(self._on_toolbar_tab_changed)
         self._tabs.currentChanged.connect(self._on_tab_index_changed)
+
+    def _on_language_toggled(self, lang: str) -> None:
+        prev = get_language()
+        new_lang = set_language(lang, settings=self._settings, notify=True)
+        self._toolbar.set_language_value(new_lang)
+        if new_lang == prev:
+            return
+        lang_label = tr("lang.name_ko" if new_lang == "ko" else "lang.name_en")
+        self._log(tr("mw.lang_switched", lang=lang_label))
+
+    def _on_external_language_changed(self, lang: str) -> None:
+        self._toolbar.set_language_value(lang)
+        self.retranslate_ui()
+
+    def _update_conn_status_label(self) -> None:
+        if self._conn_status_kind == "simulation":
+            self._lbl_status.setText(tr("toolbar.status_simulation"))
+            self._lbl_status.setStyleSheet(
+                f"color: {STATUS_OK}; border: none; font-weight: bold; font-size: 11px;"
+            )
+        elif self._conn_status_kind == "connected":
+            st = (
+                tr(self._last_diag_status_key)
+                if self._last_diag_status_key
+                else retranslate_value(self._last_diag_status_text)
+            )
+            self._lbl_status.setText(tr("toolbar.status_connected", status=st))
+            self._lbl_status.setStyleSheet(
+                f"color: {STATUS_OK}; border: none; font-weight: bold; font-size: 11px;"
+            )
+        else:
+            self._lbl_status.setText(tr("toolbar.status_disconnected"))
+            self._lbl_status.setStyleSheet(
+                f"color: {TEXT_SECONDARY}; border: none; font-weight: bold; font-size: 11px;"
+            )
+
+    def retranslate_ui(self) -> None:
+        self._toolbar.retranslate_ui()
+        self._update_conn_status_label()
+        if self._combo_scanner.count() == 1 and self._combo_scanner.itemData(0) is None:
+            self._combo_scanner.setItemText(0, tr("toolbar.no_scanner"))
+        self._tabs.setTabText(0, tr("toolbar.tab1_full"))
+        self._tabs.setTabText(1, tr("toolbar.tab2_full"))
+        self._controls.retranslate_ui()
+        self._action_bar.retranslate_ui()
+        self._grade_bar.retranslate_ui()
+        self._frame_panel.retranslate_ui()
+        self._develop_panel.retranslate_ui()
+        if self._last_optics is not None:
+            self._canvas.set_optics_badge(
+                tr("common.ir_badge_focus", lens=self._last_optics.active_lens, focus_mm=self._last_optics.focus_plane_mm),
+                accent=self._last_optics_accent,
+            )
+        self._canvas.retranslate_ui()
+        self._refresh_frame_list()
+        self._sync_grade_bar()
+        if self._last_status_entry is not None:
+            rendered_st = str(retranslate_value(self._last_status_entry))
+            self._controls.set_status_text(rendered_st)
+            self._develop_panel.set_status_mirror(rendered_st)
+        if self._log_entries:
+            rendered_logs = [str(retranslate_value(e)) for e in self._log_entries]
+            self._log_box.setPlainText("\n".join(rendered_logs))
+            sb = self._log_box.verticalScrollBar()
+            if sb is not None:
+                sb.setValue(sb.maximum())
+            self._develop_panel.set_log_mirror_lines(rendered_logs)
 
     def _on_toolbar_tab_changed(self, value: str) -> None:
         idx = int(value) if value in ("0", "1") else 0
@@ -265,7 +352,7 @@ class EpsonMainWindow(QMainWindow):
             f"QFrame#flatbedActionWrap {{ background-color: {BG_PANEL}; border-bottom: 1px solid {BORDER_HAIRLINE}; }}"
         )
         action_lay = QVBoxLayout(action_wrap)
-        action_lay.setContentsMargins(8, 6, 8, 6)
+        action_lay.setContentsMargins(6, 5, 6, 5)
         action_lay.setSpacing(0)
 
         self._action_bar = FlatbedActionBarWidget(self._apply_preset, parent=action_wrap)
@@ -376,11 +463,11 @@ class EpsonMainWindow(QMainWindow):
             unsaved = self._disk_queue.unsaved_count()
             box = QMessageBox(self)
             box.setIcon(QMessageBox.Question)
-            box.setWindowTitle("미저장 대기열 확인")
-            box.setText(f"Tab 2 대기열에 미저장 프레임 {unsaved}컷이 남아 있습니다.\n어떻게 진행할까요?")
-            btn_append = box.addButton("기존 목록에 추가", QMessageBox.AcceptRole)
-            btn_clear = box.addButton("기존 목록 비우고 새로 시작", QMessageBox.DestructiveRole)
-            btn_cancel = box.addButton("취소", QMessageBox.RejectRole)
+            box.setWindowTitle(tr("mw.unsaved_title"))
+            box.setText(tr("mw.unsaved_body", unsaved=unsaved))
+            btn_append = box.addButton(tr("mw.unsaved_append"), QMessageBox.AcceptRole)
+            btn_clear = box.addButton(tr("mw.unsaved_clear"), QMessageBox.DestructiveRole)
+            btn_cancel = box.addButton(tr("common.cancel"), QMessageBox.RejectRole)
             box.setDefaultButton(btn_append)
             box.exec_()
             clicked = box.clickedButton()
@@ -400,9 +487,8 @@ class EpsonMainWindow(QMainWindow):
             if not ok:
                 ans = QMessageBox.warning(
                     self,
-                    "임시 저장 공간 부족 경고",
-                    f"Tab 2 디스크 큐 예상 필요 용량({req_b / (1024**3):.2f} GB)이 "
-                    f"임시 폴더 여유 공간({free_b / (1024**3):.2f} GB)보다 큽니다.\n계속 진행할까요?",
+                    tr("mw.low_space_title"),
+                    tr("mw.low_space_body", req_gb=req_b / (1024**3), free_gb=free_b / (1024**3)),
                     QMessageBox.Yes | QMessageBox.No,
                     QMessageBox.No,
                 )
@@ -431,10 +517,7 @@ class EpsonMainWindow(QMainWindow):
                 w_px = mm_to_epson_px(box.w_mm, cfg["dpi"])
                 h_px = mm_to_epson_px(box.h_mm, cfg["dpi"])
                 if min(w_px, h_px) < 128:
-                    self._log(
-                        f"[IR 안내] F{box.index} 영역({w_px}×{h_px}px)이 128px 미만이어서 "
-                        "IR 정합은 기본 오프셋 폴백으로 진행됩니다."
-                    )
+                    self._log(tr("mw.ir_small_area", idx=box.index, w=w_px, h=h_px))
         self._worker = FlatbedScanWorker(
             self._active_scanner(),
             action,
@@ -462,11 +545,9 @@ class EpsonMainWindow(QMainWindow):
 
     def _on_sim_toggled(self, checked: bool) -> None:
         self._simulation_mode = bool(checked)
-        self._lbl_status.setText("● 시뮬레이션" if checked else "● 미연결")
-        self._lbl_status.setStyleSheet(
-            f"color: {STATUS_OK if checked else TEXT_SECONDARY}; border: none; font-weight: bold; font-size: 11px;"
-        )
-        self._log("[모드] Epson V700 시뮬레이터 활성화" if checked else "[모드] 실기기 USB 모드")
+        self._conn_status_kind = "simulation" if checked else "disconnected"
+        self._update_conn_status_label()
+        self._log(tr("mw.mode_sim") if checked else tr("mw.mode_usb"))
         self._on_source_changed()
 
     def _restore_global_flatbed_settings(self) -> None:
@@ -518,7 +599,7 @@ class EpsonMainWindow(QMainWindow):
             if self._controls.export_group.replaced_dir_notice is not None:
                 old_dir, new_dir = self._controls.export_group.replaced_dir_notice
                 self._controls.export_group.replaced_dir_notice = None
-                self._log(f"[저장 경로 보정] 쓰기 불가 경로('{old_dir}')를 기본 경로('{new_dir}')로 자동 변경했습니다.")
+                self._log(tr("mw.dir_replaced", old=old_dir, new=new_dir))
         finally:
             self._restoring_source_state = False
 
@@ -576,9 +657,11 @@ class EpsonMainWindow(QMainWindow):
                 self._develop_panel.set_locked_calibration(None)
                 self._sync_grade_bar()
         self._canvas.set_bed_area(optics.active_lens, w_mm, h_mm, sub_rect_mm=(149.86, 246.38) if opt != "tpu" else None)
+        self._last_optics = optics
+        self._last_optics_accent = TEXT_PRIMARY if opt == "tpu" else STATUS_WARN
         self._canvas.set_optics_badge(
-            f"{optics.active_lens} · 초점 {optics.focus_plane_mm:.1f}mm",
-            accent=TEXT_PRIMARY if opt == "tpu" else STATUS_WARN,
+            tr("common.ir_badge_focus", lens=optics.active_lens, focus_mm=optics.focus_plane_mm),
+            accent=self._last_optics_accent,
         )
         self._controls.apply_source_optics(optics)
         self._action_bar.apply_source_optics(optics)
@@ -615,7 +698,7 @@ class EpsonMainWindow(QMainWindow):
             if self._prepare_scan_frames(targets):
                 self._start_worker("scan_frames", frames=targets)
         else:
-            QMessageBox.information(self, "프레임 선택", "스캔할 프레임을 선택하세요.")
+            QMessageBox.information(self, tr("mw.select_frame_title"), tr("mw.select_frame_body"))
 
     def _on_scan_batch_clicked(self) -> None:
         targets = [f for f in self._canvas.frames if f.enabled]
@@ -623,7 +706,7 @@ class EpsonMainWindow(QMainWindow):
             if self._prepare_scan_frames(targets):
                 self._start_worker("scan_frames", frames=targets)
         else:
-            QMessageBox.information(self, "프레임 없음", "체크된 프레임이 없습니다.")
+            QMessageBox.information(self, tr("mw.no_checked_title"), tr("mw.no_checked_body"))
 
     def _on_cancel_clicked(self) -> None:
         if self._worker and self._worker.isRunning():
@@ -631,14 +714,29 @@ class EpsonMainWindow(QMainWindow):
 
     def _on_progress(self, pct: int, msg: str) -> None:
         self._progress.setValue(pct)
-        self._set_status_msg(msg)
+        entry = (
+            self._worker.last_progress_entry
+            if (self._worker is not None and self._worker.last_progress_entry == msg)
+            else msg
+        )
+        self._set_status_msg(entry)
 
     def _on_diagnostics_ready(self, diag: EpsonDiagnostic) -> None:
-        self._lbl_status.setText(f"● {diag.status_text}")
-        self._lbl_status.setStyleSheet(f"color: {STATUS_OK}; border: none; font-weight: bold; font-size: 11px;")
+        self._conn_status_kind = "connected"
+        self._last_diag_status_key = str(getattr(diag, "status_key", "") or "")
+        self._last_diag_status_text = diag.status_text
+        status_entry = tr(self._last_diag_status_key) if self._last_diag_status_key else diag.status_text
+        self._update_conn_status_label()
         self._log(
-            f"[진단] {diag.model_name} ({diag.device_path}) | 광학 {diag.optical_dpi} DPI | "
-            f"{diag.active_lens} (초점 {diag.focus_plane_mm:.1f}mm) | {diag.status_text}"
+            tr(
+                "mw.diag_log",
+                model=diag.model_name,
+                path=diag.device_path,
+                dpi=diag.optical_dpi,
+                lens=diag.active_lens,
+                focus_mm=diag.focus_plane_mm,
+                status=status_entry,
+            )
         )
 
     def _on_film_type_changed(self) -> None:
@@ -646,10 +744,7 @@ class EpsonMainWindow(QMainWindow):
         self._develop_panel.set_default_film_type(ft)
         if ft == "bw_negative" and self._chk_ir.isChecked():
             self._chk_ir.setChecked(False)
-            self._log(
-                "[IR 안내] 전통 은염 흑백 필름은 적외선을 차단하므로 IR을 자동 해제했습니다. "
-                "(Ilford XP2 등 C-41 흑백은 수동 체크 가능)"
-            )
+            self._log(tr("mw.ir_bw_auto_off"))
         if self._locked_calibration is not None:
             self._locked_calibration = None
             self._develop_panel.set_locked_calibration(None)
@@ -693,7 +788,7 @@ class EpsonMainWindow(QMainWindow):
             self._disk_queue.remap_indices(old_to_new)
             self._develop_panel.remap_frame_indices(old_to_new)
         self._canvas.set_frames(renumbered, select_idx=0 if renumbered else -1)
-        msg = f"[번호 재정렬] 현재 보기 기준(좌→우, 위→아래)으로 {len(renumbered)}개 프레임 번호를 다시 매겼습니다."
+        msg = tr("mw.renumber_done", count=len(renumbered))
         self._set_status_msg(msg)
         self._log(msg)
 
@@ -746,11 +841,11 @@ class EpsonMainWindow(QMainWindow):
             if cal is not None:
                 self._locked_calibration = cal
                 self._develop_panel.set_locked_calibration(cal)
-                self._log(f"[컬러 잠금] 새 프리뷰 기준 갱신됨 ({count}컷 기준)")
+                self._log(tr("mw.color_lock_ov_updated", count=count))
             else:
                 self._locked_calibration = None
                 self._develop_panel.set_locked_calibration(None)
-                self._log("[컬러 잠금] 새 프리뷰에서 유효 필름을 찾지 못해 잠금을 해제했습니다.")
+                self._log(tr("mw.color_lock_ov_cleared"))
             self._sync_grade_bar()
             self._apply_overview_grading()
 
@@ -758,7 +853,7 @@ class EpsonMainWindow(QMainWindow):
         res = self._scanned_frames.get(frame_idx)
         qref = self._disk_queue.get(frame_idx) if res is None else None
         if res is None and qref is None:
-            self._log(f"[저장 안내] F{frame_idx} 스캔 데이터가 없습니다.")
+            self._log(tr("mw.export_no_data", idx=frame_idx))
             return
         eg = self._controls.export_group
         if save_num is None and qref is not None:
@@ -775,7 +870,7 @@ class EpsonMainWindow(QMainWindow):
         if replaced:
             old_dir = self._edit_dir.text().strip()
             self._edit_dir.setText(out_dir)
-            self._log(f"[저장 경로 보정] 쓰기 불가 경로('{old_dir}')를 기본 경로('{out_dir}')로 자동 변경했습니다.")
+            self._log(tr("mw.dir_replaced", old=old_dir, new=out_dir))
         self._export_worker.enqueue(build_export_job(
             frame_idx, eff_num, res, self._develop_panel.effective_params(frame_idx),
             out_dir,
@@ -815,10 +910,10 @@ class EpsonMainWindow(QMainWindow):
     def _on_frame_staged(self, frame_idx: int, ref: Any) -> None:
         self._develop_panel.set_queued_frame(frame_idx, ref, self._disk_queue)
         self._refresh_frame_list()
-        self._log(f"[대기열 등록] F{frame_idx} ({ref.width_px}×{ref.height_px}px, {ref.dpi} DPI)")
+        self._log(tr("mw.queue_staged", idx=frame_idx, w=ref.width_px, h=ref.height_px, dpi=ref.dpi))
 
     def _on_staging_failed(self, frame_idx: int, err: str) -> None:
-        self._log(f"[대기열 오류] F{frame_idx}: {err}")
+        self._log(tr("mw.queue_stage_fail", idx=frame_idx, err=err))
 
     def _clear_all_queue_and_results(self) -> None:
         self._scanned_frames.clear()
@@ -833,20 +928,20 @@ class EpsonMainWindow(QMainWindow):
             unsaved = self._disk_queue.unsaved_count()
             ans = QMessageBox.question(
                 self,
-                "대기열 비우기",
-                f"미저장 프레임 {unsaved}컷의 임시 디스크 파일을 삭제합니다.\n계속할까요?",
+                tr("mw.clear_queue_title"),
+                tr("mw.clear_queue_body", unsaved=unsaved),
                 QMessageBox.Yes | QMessageBox.No,
                 QMessageBox.No,
             )
             if ans != QMessageBox.Yes:
                 return
         self._clear_all_queue_and_results()
-        self._log("[대기열] 작업 대기열 및 임시 캐시 파일을 비웠습니다.")
+        self._log(tr("mw.clear_queue_done"))
 
     def _on_export_all_requested(self) -> None:
         all_ids = sorted(set(self._scanned_frames.keys()) | set(self._disk_queue.all_refs().keys()))
         if not all_ids:
-            self._log("[저장 안내] 저장할 스캔 프레임이 없습니다.")
+            self._log(tr("mw.export_all_no_data"))
             return
         has_queued = bool(self._disk_queue.all_refs())
         if has_queued:
@@ -869,15 +964,20 @@ class EpsonMainWindow(QMainWindow):
             self._finish_close_when_idle()
             return
         self._set_busy(False)
-        self._set_status_msg(msg)
-        self._log(msg)
+        entry = (
+            self._worker.last_finished_entry
+            if (self._worker is not None and self._worker.last_finished_entry == msg)
+            else msg
+        )
+        self._set_status_msg(entry)
+        self._log(entry)
         if (
             action == "scan_frames"
             and ok
             and self._active_batch_workflow_mode == "develop_first"
             and self._disk_queue.all_refs()
         ):
-            self._log("[Tab 2 대기열] 스캔 완료 — Tab 2에서 현상 후 저장하세요.")
+            self._log(tr("mw.queue_ready_tab2"))
             with QSignalBlocker(self._tabs):
                 self._tabs.setCurrentIndex(1)
             self._toolbar.tab_switcher.set_value("1", emit=False)
@@ -906,13 +1006,18 @@ class EpsonMainWindow(QMainWindow):
             note = ""
             if plan.overflowed:
                 note = (
-                    " (자동 맞춤 적용)"
+                    tr("mw.grid_note_auto")
                     if plan.overflow_mode == "auto_fit"
-                    else f" (범위 밖 {plan.dropped_count}컷 제외)"
+                    else tr("mw.grid_note_clip", dropped=plan.dropped_count)
                 )
-            msg = (
-                f"[커스텀 격자] {plan.generated_cols}×{plan.generated_rows} "
-                f"({len(plan.boxes)}컷, {plan.effective_frame_w_mm:.1f}×{plan.effective_frame_h_mm:.1f}mm) 생성 완료{note}"
+            msg = tr(
+                "mw.grid_done",
+                cols=plan.generated_cols,
+                rows=plan.generated_rows,
+                count=len(plan.boxes),
+                fw=plan.effective_frame_w_mm,
+                fh=plan.effective_frame_h_mm,
+                note=note,
             )
             self._set_status_msg(msg)
             self._log(msg)
@@ -931,12 +1036,12 @@ class EpsonMainWindow(QMainWindow):
         if self._is_busy and not allow_while_busy:
             return []
         if self._last_overview is None or self._last_overview.rgb is None or self._last_overview.rgb.size == 0:
-            msg = "[자동 맞춤] 먼저 평판 전체 프리뷰 스캔을 실행하세요."
+            msg = tr("mw.autofit_need_preview")
             self._set_status_msg(msg)
             self._log(msg)
             return []
         if not self._canvas.frames:
-            msg = "[자동 맞춤] 보정할 프레임이 없습니다."
+            msg = tr("mw.autofit_no_frames")
             self._set_status_msg(msg)
             self._log(msg)
             return []
@@ -965,11 +1070,11 @@ class EpsonMainWindow(QMainWindow):
             if cal is not None:
                 self._locked_calibration = cal
                 self._develop_panel.set_locked_calibration(cal)
-                self._log(f"[컬러 잠금] 자동 맞춤 후 기준 갱신됨 ({count}컷 기준)")
+                self._log(tr("mw.color_lock_autofit_updated", count=count))
             self._sync_grade_bar()
             self._apply_overview_grading()
 
-        summary = f"[자동 맞춤] {n_target}개 대상 중 {n_changed}개 프레임 경계 보정 (안쪽 여백 {inset_mm:.1f}mm)"
+        summary = tr("mw.autofit_done", target=n_target, changed=n_changed, inset=inset_mm)
         self._set_status_msg(summary)
         self._log(summary)
         return results
@@ -1021,7 +1126,7 @@ class EpsonMainWindow(QMainWindow):
         self._canvas.update()
         self._refresh_frame_list()
         self._schedule_settings_save()
-        msg = f"[미스캔 선택] {len(self._canvas.frames)}개 중 미스캔 {unscanned}개 프레임 체크됨"
+        msg = tr("mw.check_unscanned_done", total=len(self._canvas.frames), unscanned=unscanned)
         self._set_status_msg(msg)
         self._log(msg)
 
@@ -1047,21 +1152,21 @@ class EpsonMainWindow(QMainWindow):
         if not checked:
             self._locked_calibration = None
             self._develop_panel.set_locked_calibration(None)
-            self._set_status_msg("홀더 컬러·노출 잠금 OFF (개별 컷 자동 보정)")
-            self._log("[컬러 잠금] 해제됨")
+            self._set_status_msg(tr("mw.color_lock_off_status"))
+            self._log(tr("mw.color_lock_off_log"))
         else:
             ft = str(self._combo_film.currentData() or "color_negative")
             cal, count = extract_holder_calibration(self._last_overview, self._scanned_frames, self._canvas.frames, ft)
             if cal is None:
                 self._locked_calibration = None
                 self._develop_panel.set_color_lock_checked(False)
-                self._set_status_msg("컬러 잠금 안내: 먼저 평판 프리뷰 또는 프레임 스캔을 실행하세요.")
-                self._log("[컬러 잠금] 먼저 평판 프리뷰 또는 프레임 스캔을 수행하세요.")
+                self._set_status_msg(tr("mw.color_lock_need_scan_status"))
+                self._log(tr("mw.color_lock_need_scan_log"))
             else:
                 self._locked_calibration = cal
                 self._develop_panel.set_locked_calibration(cal)
-                self._set_status_msg(f"홀더 컬러·노출 잠금 ON ({count}컷 기준)")
-                self._log(f"[컬러 잠금] {count}개 프레임 기준 컬러·노출 잠금 적용")
+                self._set_status_msg(tr("mw.color_lock_on_status", count=count))
+                self._log(tr("mw.color_lock_on_log", count=count))
         self._sync_grade_bar()
         self._apply_overview_grading()
 
@@ -1220,7 +1325,7 @@ class EpsonMainWindow(QMainWindow):
             if not self._worker.wait(250):
                 self._close_pending = True
                 self._set_busy(True)
-                self._set_status_msg("안전 종료 중: 진행 중인 USB 작업을 중단하고 있습니다...")
+                self._set_status_msg(tr("mw.safe_close_status"))
                 try:
                     self._worker.finished.connect(self._finish_close_when_idle, Qt.UniqueConnection)
                 except TypeError:
@@ -1229,6 +1334,10 @@ class EpsonMainWindow(QMainWindow):
                 event.ignore()
                 return
         self._close_timer.stop()
+        try:
+            self._lang_notifier.languageChanged.disconnect(self._on_external_language_changed)
+        except Exception:
+            pass
         if self._app_filter_installed:
             app = QApplication.instance()
             if app is not None:

@@ -6,6 +6,7 @@ from dataclasses import dataclass
 import math
 
 from .frame_geometry import MIN_FRAME_SIZE_MM, validate_scan_window_mm
+from .i18n import tr
 from .models import FrameBox
 from .view_transform import disp_point_to_bed_mm, display_dims_mm
 
@@ -43,6 +44,13 @@ def get_film_grid_preset(key: str) -> FilmGridPreset:
         if p.key == norm:
             return p
     return FILM_GRID_PRESETS[0]
+
+
+def get_film_grid_preset_label(preset: FilmGridPreset) -> str:
+    """Return localized display label for a FilmGridPreset."""
+    if preset.key == "custom":
+        return tr("custom_grid.preset.custom")
+    return preset.label
 
 
 @dataclass(frozen=True)

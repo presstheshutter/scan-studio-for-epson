@@ -1,0 +1,163 @@
+name: Release macOS Apple Silicon (arm64)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Release tag to build & publish (e.g. v0.7.0)"
+        required: false
+        default: "v0.7.0"
+      update_notes:
+        description: "Overwrite release title/notes even if release already exists"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-publish-macos-arm64:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.release_tag != '' && github.event.inputs.release_tag || github.sha }}
+
+      - name: Verify Apple Silicon (arm64) runner architecture
+        run: |
+          ARCH="$(uname -m)"
+          echo "Runner architecture: ${ARCH}"
+          if [[ "${ARCH}" != "arm64" ]]; then
+            echo "::error::Expected arm64 runner, got ${ARCH}"
+            exit 1
+          fi
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install libusb via Homebrew
+        run: brew install libusb
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+
+      - name: Resolve and validate release version
+        id: meta
+        env:
+          INPUT_TAG: ${{ github.event.inputs.release_tag }}
+        run: |
+          APP_VER="$(python -c 'import epson_studio; print(epson_studio.__version__)')"
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+          elif [[ -n "${INPUT_TAG}" ]]; then
+            TAG="${INPUT_TAG}"
+          else
+            TAG="v${APP_VER}"
+          fi
+          echo "app_ver=${APP_VER}" >> "${GITHUB_OUTPUT}"
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+          if [[ "${TAG}" != "v${APP_VER}" ]]; then
+            echo "::error::Tag ${TAG} does not match epson_studio.__version__ (${APP_VER})"
+            exit 1
+          fi
+
+      - name: Run unit & headless GUI tests
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: python -X faulthandler -m unittest discover -s tests -v
+
+      - name: Build ScanStudioForEpson.app with PyInstaller
+        run: |
+          LIBUSB_PREFIX="$(brew --prefix libusb)"
+          LIBUSB_DYLIB="${LIBUSB_PREFIX}/lib/libusb-1.0.dylib"
+          if [[ ! -f "${LIBUSB_DYLIB}" ]]; then
+            echo "::error::libusb-1.0.dylib not found at ${LIBUSB_DYLIB}"
+            exit 1
+          fi
+          pyinstaller --noconfirm --clean --windowed --onedir \
+            --name ScanStudioForEpson \
+            --osx-bundle-identifier "org.scanstudio.epson" \
+            --add-binary "${LIBUSB_DYLIB}:." \
+            --hidden-import usb.backend.libusb1 \
+            --hidden-import usb.core \
+            --hidden-import usb.util \
+            --hidden-import epson_studio.it8_calibration \
+            --hidden-import epson_studio.gui.focus_cal_dialog \
+            --hidden-import epson_studio.gui.focus_tutorial \
+            --hidden-import epson_studio.gui.studio_widgets \
+            --hidden-import epson_studio.custom_grid \
+            --hidden-import epson_studio.gui.custom_grid_dialog \
+            --hidden-import epson_studio.gui.shortcuts_dialog \
+            --hidden-import epson_studio.disk_queue \
+            --hidden-import epson_studio.i18n \
+            --hidden-import epson_studio.locales.ko \
+            --hidden-import epson_studio.locales.en \
+            --exclude-module matplotlib \
+            --exclude-module tkinter \
+            --exclude-module pytest \
+            --exclude-module scipy \
+            main.py
+          cp LICENSE NOTICE THIRD_PARTY_LICENSES.md README.md README_EN.md ChangeLog.txt dist/ScanStudioForEpson.app/Contents/Resources/ || true
+          codesign --force --deep --sign - dist/ScanStudioForEpson.app
+
+      - name: Smoke-test .app launch
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          dist/ScanStudioForEpson.app/Contents/MacOS/ScanStudioForEpson &
+          APP_PID=$!
+          sleep 3
+          if ! kill -0 "${APP_PID}" 2>/dev/null; then
+            echo "::error::ScanStudioForEpson.app exited prematurely during smoke test"
+            exit 1
+          fi
+          kill "${APP_PID}" 2>/dev/null || true
+          wait "${APP_PID}" 2>/dev/null || true
+
+      - name: Package zip and SHA-256 checksum
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          ZIP_NAME="ScanStudioForEpson_${TAG}_macos_arm64.zip"
+          ditto -c -k --keepParent dist/ScanStudioForEpson.app "dist/${ZIP_NAME}"
+          (cd dist && shasum -a 256 "${ZIP_NAME}" > "${ZIP_NAME}.sha256")
+          ls -lh "dist/${ZIP_NAME}" "dist/${ZIP_NAME}.sha256"
+          cat "dist/${ZIP_NAME}.sha256"
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: ScanStudioForEpson-${{ steps.meta.outputs.tag }}-macos-arm64
+          path: |
+            dist/ScanStudioForEpson_${{ steps.meta.outputs.tag }}_macos_arm64.zip
+            dist/ScanStudioForEpson_${{ steps.meta.outputs.tag }}_macos_arm64.zip.sha256
+
+      - name: Publish macOS arm64 assets to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          APP_VER: ${{ steps.meta.outputs.app_ver }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          UPDATE_NOTES: ${{ github.event.inputs.update_notes }}
+        run: |
+          ZIP_NAME="ScanStudioForEpson_${TAG}_macos_arm64.zip"
+          EXTRA_ARGS=()
+          if [[ "${UPDATE_NOTES}" == "true" ]]; then
+            EXTRA_ARGS+=(--update-notes)
+          fi
+          python scripts/publish_github_release.py \
+            --tag "${TAG}" \
+            --version "${APP_VER}" \
+            --template .github/release_notes_template.md \
+            "${EXTRA_ARGS[@]}" \
+            "dist/${ZIP_NAME}" \
+            "dist/${ZIP_NAME}.sha256"

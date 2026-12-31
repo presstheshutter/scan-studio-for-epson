@@ -11,6 +11,7 @@ from PyQt5.QtWidgets import (
     QListWidgetItem, QPushButton, QSizePolicy, QVBoxLayout, QWidget,
 )
 
+from ..i18n import tr
 from ..models import FrameBox
 from ..processing import RenderParams
 from .scan_controls_panel import format_frame_list_label
@@ -28,12 +29,11 @@ class FrameListPanelWidget(QGroupBox):
     itemCheckToggled = pyqtSignal(int, bool)
 
     def __init__(self, parent: Optional[QWidget] = None) -> None:
-        super().__init__("프레임 목록", parent)
-        self.setToolTip(
-            "Ctrl+클릭 다중 선택 · 드래그로 새 박스 추가 · 우클릭 포함/제외 · Del 삭제 · 숫자 1~9 CMY·D 보정"
-        )
+        super().__init__(tr("frame_list.group_title"), parent)
+        self.setToolTip(tr("frame_list.tooltip"))
         self._busy = False
         self._has_selection = False
+        self._last_selected_count = 0
         self._build_ui()
 
     def _build_ui(self) -> None:
@@ -46,33 +46,33 @@ class FrameListPanelWidget(QGroupBox):
         hdr.setContentsMargins(0, 0, 0, 0)
         hdr.setSpacing(4)
 
-        self.btn_add_frame = QPushButton("+ 추가")
-        self.btn_add_frame.setToolTip("새 스캔 프레임을 수동 추가합니다.")
+        self.btn_add_frame = QPushButton(tr("frame_list.btn_add"))
+        self.btn_add_frame.setToolTip(tr("frame_list.btn_add_tip"))
         self.btn_add_frame.setStyleSheet("padding: 3px 7px; font-size: 11px;")
         self.btn_add_frame.clicked.connect(self.addRequested.emit)
         hdr.addWidget(self.btn_add_frame)
 
-        self.btn_remove_frame = QPushButton("− 제거")
-        self.btn_remove_frame.setToolTip("선택된 프레임(들)을 제거합니다 (Delete).")
+        self.btn_remove_frame = QPushButton(tr("frame_list.btn_remove"))
+        self.btn_remove_frame.setToolTip(tr("frame_list.btn_remove_tip"))
         self.btn_remove_frame.setStyleSheet("padding: 3px 7px; font-size: 11px;")
         self.btn_remove_frame.setEnabled(False)
         self.btn_remove_frame.clicked.connect(self.removeRequested.emit)
         hdr.addWidget(self.btn_remove_frame)
 
-        self.btn_check_unscanned = QPushButton("미스캔만")
-        self.btn_check_unscanned.setToolTip("스캔 완료된 프레임은 체크 해제하고 미스캔 프레임만 체크합니다.")
+        self.btn_check_unscanned = QPushButton(tr("frame_list.btn_unscanned"))
+        self.btn_check_unscanned.setToolTip(tr("frame_list.btn_unscanned_tip"))
         self.btn_check_unscanned.setStyleSheet("padding: 3px 7px; font-size: 11px;")
         self.btn_check_unscanned.clicked.connect(self.checkUnscannedRequested.emit)
         hdr.addWidget(self.btn_check_unscanned)
 
-        self.btn_renumber = QPushButton("번호 정렬")
-        self.btn_renumber.setToolTip("현재 보기 기준(좌→우, 위→아래)으로 프레임 번호를 다시 매깁니다.")
+        self.btn_renumber = QPushButton(tr("frame_list.btn_renumber"))
+        self.btn_renumber.setToolTip(tr("frame_list.btn_renumber_tip"))
         self.btn_renumber.setStyleSheet("padding: 3px 6px; font-size: 11px;")
         self.btn_renumber.clicked.connect(self.renumberRequested.emit)
         hdr.addWidget(self.btn_renumber)
 
         hdr.addStretch(1)
-        self.lbl_selection = QLabel("선택: 0개")
+        self.lbl_selection = QLabel(tr("frame_list.selected_count", count=0))
         self.lbl_selection.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         self.lbl_selection.setFont(QFont(MONO_FONT, 8))
         self.lbl_selection.setStyleSheet(f"color: {TEXT_SECONDARY}; border: none; padding: 0 2px;")
@@ -105,14 +105,31 @@ class FrameListPanelWidget(QGroupBox):
 
     def _update_selection_meta(self, rows: list[int]) -> None:
         count = len(rows)
+        self._last_selected_count = count
         self._has_selection = count > 0
         if count > 1:
-            self.lbl_selection.setText(f"선택: {count}개 (일괄)")
+            self.lbl_selection.setText(tr("frame_list.selected_count_multi", count=count))
             self.lbl_selection.setStyleSheet("color: #ffffff; border: none; padding: 0 2px; font-weight: bold;")
         else:
-            self.lbl_selection.setText(f"선택: {count}개")
+            self.lbl_selection.setText(tr("frame_list.selected_count", count=count))
             self.lbl_selection.setStyleSheet(f"color: {TEXT_SECONDARY}; border: none; padding: 0 2px;")
         self.btn_remove_frame.setEnabled((not self._busy) and self._has_selection)
+
+    def retranslate_ui(self) -> None:
+        self.setTitle(tr("frame_list.group_title"))
+        self.setToolTip(tr("frame_list.tooltip"))
+        self.btn_add_frame.setText(tr("frame_list.btn_add"))
+        self.btn_add_frame.setToolTip(tr("frame_list.btn_add_tip"))
+        self.btn_remove_frame.setText(tr("frame_list.btn_remove"))
+        self.btn_remove_frame.setToolTip(tr("frame_list.btn_remove_tip"))
+        self.btn_check_unscanned.setText(tr("frame_list.btn_unscanned"))
+        self.btn_check_unscanned.setToolTip(tr("frame_list.btn_unscanned_tip"))
+        self.btn_renumber.setText(tr("frame_list.btn_renumber"))
+        self.btn_renumber.setToolTip(tr("frame_list.btn_renumber_tip"))
+        if self._last_selected_count > 1:
+            self.lbl_selection.setText(tr("frame_list.selected_count_multi", count=self._last_selected_count))
+        else:
+            self.lbl_selection.setText(tr("frame_list.selected_count", count=self._last_selected_count))
 
     def set_busy(self, busy: bool) -> None:
         self._busy = bool(busy)

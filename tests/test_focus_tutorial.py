@@ -30,7 +30,21 @@ from epson_studio.gui.focus_tutorial import (
     should_skip_tutorial_prompt,
 )
 from epson_studio.gui.scan_controls_panel import FlatbedActionBarWidget, open_focus_calibration_dialog
+from epson_studio.i18n import get_language, set_language
 from epson_studio.simulator import SimulatedEpsonScanner
+
+
+_PREV_LANG: str = "ko"
+
+
+def setUpModule() -> None:
+    global _PREV_LANG
+    _PREV_LANG = get_language()
+    set_language("ko", notify=False)
+
+
+def tearDownModule() -> None:
+    set_language(_PREV_LANG, notify=False)
 
 
 def _ensure_qapp() -> QApplication:

@@ -11,6 +11,7 @@ from typing import Callable, Optional, TypeVar
 import numpy as np
 
 from . import __version__
+from .i18n import tr
 
 from .esci2 import (
     ACK,
@@ -227,7 +228,7 @@ class EpsonScanner(EpsonScannerBase):
             return
         if cancel_event is not None:
             if cancel_event.wait(dur):
-                raise InterruptedError("사용자 요청으로 Epson 스캔이 중단되었습니다.")
+                raise InterruptedError(tr("scanner.cancelled"))
         else:
             time.sleep(dur)
 
@@ -594,7 +595,7 @@ class EpsonScanner(EpsonScannerBase):
                     else:
                         err_tag = ""
                     raise EpsonTransportError(
-                        f"스캐너 USB 펌웨어가 응답하지 않습니다. 스캐너 전원을 껐다 켠 뒤 '연결 / 진단'을 눌러주세요.{err_tag}",
+                        tr("scanner.fw_unresponsive", err_tag=err_tag),
                         winerror=last_exc.winerror,
                         errno=last_exc.errno,
                         disconnected=last_exc.is_disconnected,
@@ -621,7 +622,7 @@ class EpsonScanner(EpsonScannerBase):
                 else:
                     err_tag = ""
                 raise EpsonTransportError(
-                    f"스캐너 USB 펌웨어가 응답하지 않습니다. 스캐너 전원을 껐다 켠 뒤 '연결 / 진단'을 눌러주세요.{err_tag}",
+                    tr("scanner.fw_unresponsive", err_tag=err_tag),
                     winerror=exc.winerror,
                     errno=exc.errno,
                     disconnected=exc.is_disconnected,
@@ -631,8 +632,7 @@ class EpsonScanner(EpsonScannerBase):
         if raw == bytes([NAK]) or len(raw) < 16:
             self.close()
             raise EpsonTransportError(
-                f"ESC/I-2 {op_name} 응답 비정상(len={len(raw)}, hex={raw.hex(' ')}) — "
-                "스캐너 전원을 껐다 켠 뒤 '연결 / 진단'을 눌러주세요."
+                tr("scanner.bad_reply", op=op_name, length=len(raw), hex_str=raw.hex(" "))
             )
         return raw
 
@@ -752,15 +752,15 @@ class EpsonScanner(EpsonScannerBase):
         t0 = time.monotonic()
         if initial_delay and poll_interval_s > 0.0:
             if cancel_event is not None and cancel_event.is_set():
-                raise InterruptedError("사용자 요청으로 Epson 예열 대기가 중단되었습니다.")
+                raise InterruptedError(tr("scanner.warmup_cancelled"))
             if progress_cb is not None:
-                progress_cb(0.0, "Epson 램프 예열 중... (0s)")
+                progress_cb(0.0, tr("scanner.warmup_progress", sec=0))
             self._settle_delay(poll_interval_s, cancel_event)
         consecutive_transient = 0
         consecutive_io_errors = 0
         while True:
             if cancel_event is not None and cancel_event.is_set():
-                raise InterruptedError("사용자 요청으로 Epson 예열 대기가 중단되었습니다.")
+                raise InterruptedError(tr("scanner.warmup_cancelled"))
             st, transient_reason, transient_winerror = self._query_status_nondestructive()
             if st is None:
                 consecutive_transient += 1
@@ -784,7 +784,7 @@ class EpsonScanner(EpsonScannerBase):
                     or consecutive_io_errors >= self.WARMUP_MAX_CONSECUTIVE_IO_ERRORS
                 ):
                     raise EpsonTransportError(
-                        f"Epson 램프 예열 상태 조회 실패({transient_reason}, {elapsed:.0f}s)",
+                        tr("scanner.warmup_poll_fail", reason=transient_reason, sec=elapsed),
                         winerror=transient_winerror,
                         timeout=(
                             transient_winerror == 121
@@ -807,15 +807,15 @@ class EpsonScanner(EpsonScannerBase):
             consecutive_transient = 0
             consecutive_io_errors = 0
             if st.fatal_error:
-                raise EpsonTransportError(f"Epson 예열 중 하드웨어 오류(FS F={st.raw.hex(' ')})")
+                raise EpsonTransportError(tr("scanner.warmup_hw_err", hex_str=st.raw.hex(" ")))
             if not st.warming_up:
                 self._settle_delay(min(0.4, max(0.0, poll_interval_s)), cancel_event)
                 return st
             elapsed = time.monotonic() - t0
             if elapsed > timeout_s:
-                raise EpsonTransportError(f"Epson 램프 예열 시간 초과({timeout_s:.0f}s)")
+                raise EpsonTransportError(tr("scanner.warmup_timeout", timeout=timeout_s))
             if progress_cb is not None:
-                progress_cb(0.0, f"Epson 램프 예열 중... ({int(elapsed)}s)")
+                progress_cb(0.0, tr("scanner.warmup_progress", sec=int(elapsed)))
             if cancel_event is not None:
                 cancel_event.wait(poll_interval_s)
             else:
@@ -827,10 +827,7 @@ class EpsonScanner(EpsonScannerBase):
         except EpsonTransportError as exc:
             self.close()
             raise EpsonTransportError(
-                f"{exc}\n\n"
-                "[Epson V-Series 드라이버 안내]\n"
-                "• Windows: Epson Perfection V700/V850 공식 USB 드라이버(usbscan.sys)가 설치되어 있고 스캐너 전원이 켜져 있는지 확인하세요.\n"
-                "• macOS: Homebrew libusb(brew install libusb) 및 pyusb 환경에서 Epson USB 연결을 확인하세요.",
+                f"{exc}\n\n" + tr("scanner.driver_guide"),
                 winerror=exc.winerror,
                 disconnected=exc.is_disconnected,
                 aborted=exc.is_aborted,
@@ -883,13 +880,14 @@ class EpsonScanner(EpsonScannerBase):
             },
         )
         if status.fatal_error:
-            st_txt = "스캐너 하드웨어 오류"
+            st_key = "scanner.st_hw_err"
         elif status.tpu_cover_open:
-            st_txt = "TPU 덮개 열림"
+            st_key = "scanner.st_cover_open"
         elif status.tpu_installed:
-            st_txt = "TPU 준비됨"
+            st_key = "scanner.st_tpu_ready"
         else:
-            st_txt = "평판 반사 원고 모드"
+            st_key = "scanner.st_flatbed_mode"
+        st_txt = tr(st_key)
 
         return EpsonDiagnostic(
             device_path=dev_summary.device_path,
@@ -909,6 +907,7 @@ class EpsonScanner(EpsonScannerBase):
             tpu_area_mm=tpu_area,
             tpu2_area_mm=tpu2_area,
             flatbed_area_mm=fb_area,
+            status_key=st_key,
         )
 
     def enable_infrared(self) -> bool:
@@ -925,7 +924,7 @@ class EpsonScanner(EpsonScannerBase):
                 {"ok": False, "stage": "cmd", "reply": ack1.hex()},
             )
             if not ack1:
-                raise EpsonTransportError("ESC/I-2 IR 활성화(ESC #) 응답 없음", disconnected=True)
+                raise EpsonTransportError(tr("scanner.ir_no_reply"), disconnected=True)
             return False
 
         self.transport.write(payload)
@@ -936,7 +935,7 @@ class EpsonScanner(EpsonScannerBase):
                 {"ok": False, "stage": "payload", "reply": ack2.hex()},
             )
             if not ack2:
-                raise EpsonTransportError("ESC/I-2 IR 활성화 페이로드 응답 없음", disconnected=True)
+                raise EpsonTransportError(tr("scanner.ir_payload_no_reply"), disconnected=True)
             return False
 
         append_scan_debug_log(
@@ -977,7 +976,7 @@ class EpsonScanner(EpsonScannerBase):
                 )
             except EpsonTransportError as exc:
                 if cancel_event is not None and cancel_event.is_set():
-                    raise InterruptedError("사용자 요청으로 Epson 스캔이 중단되었습니다.") from exc
+                    raise InterruptedError(tr("scanner.cancelled")) from exc
                 if pass_attempt == 0 and (exc.is_timeout or exc.is_aborted or exc.needs_reopen):
                     recovered = (
                         self.recover_stuck_session(cancel_event=cancel_event)
@@ -990,16 +989,14 @@ class EpsonScanner(EpsonScannerBase):
                     )
                     if recovered:
                         if progress_cb is not None:
-                            progress_cb(0.0, f"{label} (USB 복구 후 재시도 중...)")
+                            progress_cb(0.0, tr("scanner.usb_retry", label=label))
                         self._settle_delay(self.POST_RECOVERY_RETRY_SETTLE_S, cancel_event)
                         continue
                     if exc.needs_reopen:
                         self.close()
-                    if "전원을 껐다 켠" not in str(exc):
+                    if not any(m in str(exc) for m in ("전원을 껐다 켠", "Power-cycle", "power-cycle")):
                         raise EpsonTransportError(
-                            f"{exc}\n"
-                            "스캐너 USB 통신이 복구되지 않았습니다. 스캐너 전원을 껐다 켠 뒤 '연결 / 진단'을 눌러주세요. "
-                            "(Windows: USB 허브·전면 포트 대신 메인보드 후면 직결 및 'USB 선택적 절전 모드' 해제 권장)",
+                            tr("scanner.usb_unrecovered", exc=exc),
                             winerror=exc.winerror,
                             errno=exc.errno,
                             disconnected=exc.is_disconnected,
@@ -1009,7 +1006,7 @@ class EpsonScanner(EpsonScannerBase):
                 if exc.needs_reopen:
                     self.close()
                 raise
-        raise EpsonTransportError(f"ESC/I-2 스캔 재시도 실패: {label}")
+        raise EpsonTransportError(tr("scanner.retry_failed", label=label))
 
     def _resync_after_desync_header(self, cancel_event: Optional[threading.Event] = None) -> None:
         """Drain stale Bulk-IN bytes, send non-destructive CAN (0x18), and settle after a desynced FS G header."""
@@ -1056,7 +1053,7 @@ class EpsonScanner(EpsonScannerBase):
             rem = self.POST_IR_COOLDOWN_DELAY_S - (time.monotonic() - self._last_ir_finished_mono)
             if rem > 0.0:
                 if progress_cb is not None:
-                    progress_cb(0.0, "이전 IR 패스 후 스캐너 안정화 대기 중...")
+                    progress_cb(0.0, tr("scanner.ir_cooldown"))
                 self._settle_delay(rem, cancel_event)
             self._last_ir_finished_mono = None
         params = build_fs_scan_params(
@@ -1087,7 +1084,7 @@ class EpsonScanner(EpsonScannerBase):
         attempt = 0
         while attempt < 4:
             if cancel_event is not None and cancel_event.is_set():
-                raise InterruptedError("사용자 요청으로 Epson 스캔이 중단되었습니다.")
+                raise InterruptedError(tr("scanner.cancelled"))
 
             hs_step = "init"
             t_hs0 = time.monotonic()
@@ -1122,7 +1119,7 @@ class EpsonScanner(EpsonScannerBase):
                     continue
                 if len(ack) != 1 or ack[0] != ACK:
                     raise EpsonTransportError(
-                        f"ESC/I-2 FS W 명령 거부(reply={ack.hex()}): {label}",
+                        tr("scanner.fsw_rejected", reply=ack.hex(), label=label),
                         disconnected=(not ack),
                     )
 
@@ -1133,7 +1130,7 @@ class EpsonScanner(EpsonScannerBase):
                 t_params_s = round(time.monotonic() - t_step, 3)
                 if len(ack2) != 1 or ack2[0] != ACK:
                     raise EpsonTransportError(
-                        f"ESC/I-2 스캔 파라미터 거부(reply={ack2.hex()}): {label}",
+                        tr("scanner.params_rejected", reply=ack2.hex(), label=label),
                         disconnected=(not ack2),
                     )
 
@@ -1158,9 +1155,9 @@ class EpsonScanner(EpsonScannerBase):
                         },
                     )
                 if not hdr_raw:
-                    raise EpsonTransportError(f"ESC/I-2 FS G 응답 없음: {label}", disconnected=True)
+                    raise EpsonTransportError(tr("scanner.fsg_no_reply", label=label), disconnected=True)
                 if hdr_raw[0] == NAK:
-                    raise EpsonTransportError(f"ESC/I-2 FS G 명령 거부(NAK): {label}")
+                    raise EpsonTransportError(tr("scanner.fsg_nak", label=label))
             except EpsonTransportError as exc:
                 append_scan_debug_log(
                     "epson_pass_handshake_error",
@@ -1179,7 +1176,7 @@ class EpsonScanner(EpsonScannerBase):
                 if exc.is_disconnected:
                     self.close()
                 if cancel_event is not None and cancel_event.is_set():
-                    raise InterruptedError("사용자 요청으로 Epson 스캔이 중단되었습니다.") from exc
+                    raise InterruptedError(tr("scanner.cancelled")) from exc
                 if exc.is_disconnected and not (exc.is_timeout or exc.is_aborted) and not recovered_handshake:
                     recovered_handshake = True
                     append_scan_debug_log(
@@ -1217,12 +1214,12 @@ class EpsonScanner(EpsonScannerBase):
                 )
                 if attempt < 3:
                     if progress_cb is not None:
-                        progress_cb(0.0, f"{label} (응답 동기화 재시도 중...)")
+                        progress_cb(0.0, tr("scanner.resync_retry", label=label))
                     self._resync_after_desync_header(cancel_event=cancel_event)
                     attempt += 1
                     continue
                 raise EpsonTransportError(
-                    f"ESC/I-2 FS G 짧은 응답 동기화 실패(len={len(hdr_raw)}, hex={hdr_raw.hex(' ')}): {label}"
+                    tr("scanner.fsg_short_reply_fail", length=len(hdr_raw), hex_str=hdr_raw.hex(" "), label=label)
                 )
 
             hdr = parse_fs_scan_header(hdr_raw)
@@ -1256,12 +1253,12 @@ class EpsonScanner(EpsonScannerBase):
                 )
                 if attempt < 3:
                     if progress_cb is not None:
-                        progress_cb(0.0, f"{label} (응답 동기화 재시도 중...)")
+                        progress_cb(0.0, tr("scanner.resync_retry", label=label))
                     self._resync_after_desync_header(cancel_event=cancel_event)
                     attempt += 1
                     continue
                 raise EpsonTransportError(
-                    f"ESC/I-2 FS G 잘못된 블록 헤더(STX=0x{hdr.stx:02x}, hex={hdr_raw.hex(' ')}): {label}"
+                    tr("scanner.fsg_bad_header", stx=hdr.stx, hex_str=hdr_raw.hex(" "), label=label)
                 )
             if hdr.is_empty_error:
                 trailing = self.transport.flush_rx_buffer()
@@ -1287,7 +1284,7 @@ class EpsonScanner(EpsonScannerBase):
                         {"label": label, "attempt": attempt, "status": hdr.status, "hex": hdr_raw.hex(" ")},
                     )
                     if attempt >= 3:
-                        raise EpsonTransportError(f"Epson 램프 예열 재시도 초과(status=0x{hdr.status:02x}): {label}")
+                        raise EpsonTransportError(tr("scanner.warmup_retry_exceeded", status=hdr.status, label=label))
                     self.wait_until_warm(
                         cancel_event=cancel_event,
                         progress_cb=progress_cb,
@@ -1312,17 +1309,17 @@ class EpsonScanner(EpsonScannerBase):
                     )
                     if attempt < 3:
                         if progress_cb is not None:
-                            progress_cb(0.0, f"{label} (스캐너 준비 대기 중...)")
+                            progress_cb(0.0, tr("scanner.wait_ready", label=label))
                         retry_delay = max(self.STATUS_146_RETRY_DELAY_S, self.IR_STATUS_146_RETRY_DELAY_S)
                         self._settle_delay(retry_delay, cancel_event)
                         attempt += 1
                         continue
                 raise EpsonTransportError(
-                    f"ESC/I-2 스캔 시작 오류(FS G status=0x{hdr.status:02x}, FS F={st.raw.hex(' ')}): {label}"
+                    tr("scanner.start_err", status=hdr.status, fsf=st.raw.hex(" "), label=label)
                 )
             if hdr.fatal_error:
                 raise EpsonTransportError(
-                    f"ESC/I-2 스캔 중 하드웨어 오류(status=0x{hdr.status:02x}, hex={hdr_raw.hex(' ')}): {label}"
+                    tr("scanner.hw_err_during_scan", status=hdr.status, hex_str=hdr_raw.hex(" "), label=label)
                 )
             is_desync_hdr = (
                 hdr.total_bytes < expected_bytes
@@ -1344,12 +1341,12 @@ class EpsonScanner(EpsonScannerBase):
                 )
                 if attempt < 3:
                     if progress_cb is not None:
-                        progress_cb(0.0, f"{label} (헤더 동기화 재시도 중...)")
+                        progress_cb(0.0, tr("scanner.hdr_resync_retry", label=label))
                     self._resync_after_desync_header(cancel_event=cancel_event)
                     attempt += 1
                     continue
                 raise EpsonTransportError(
-                    f"ESC/I-2 FS G 비정상 헤더(total={hdr.total_bytes} < expected={expected_bytes}, hex={hdr_raw.hex(' ')}): {label}"
+                    tr("scanner.fsg_abnormal_hdr", total=hdr.total_bytes, expected=expected_bytes, hex_str=hdr_raw.hex(" "), label=label)
                 )
             break
 
@@ -1398,12 +1395,12 @@ class EpsonScanner(EpsonScannerBase):
                         cancel_notified = True
                         if progress_cb is not None:
                             frac = min(1.0, bytes_received / total_bytes)
-                            progress_cb(frac, "스캔 중단 중 (현재 블록 마무리)...")
+                            progress_cb(frac, tr("scanner.aborting_block"))
                     part = self.transport.read(min(FS_G_READ_CHUNK_BYTES, remaining), exact=True)
                     if not part:
                         self.close()
                         raise EpsonTransportError(
-                            f"ESC/I-2 블록 데이터 수신 중단(남은 바이트={remaining}): {label}",
+                            tr("scanner.block_truncated", remaining=remaining, label=label),
                             disconnected=True,
                         )
                     block_parts.append(part)
@@ -1454,10 +1451,10 @@ class EpsonScanner(EpsonScannerBase):
                             },
                         )
                         time.sleep(self.RECOVERY_STEP_SETTLE_S)
-                    raise InterruptedError("사용자 요청으로 Epson 스캔이 중단되었습니다.")
+                    raise InterruptedError(tr("scanner.cancelled"))
 
                 if block_err != 0:
-                    raise EpsonTransportError(f"ESC/I-2 블록 {bi} 오류 코드(0x{block_err:02x}): {label}")
+                    raise EpsonTransportError(tr("scanner.block_err", bi=bi, err=block_err, label=label))
 
                 end_off = bytes_received + cur_data_len
                 if end_off <= len(raw_buf):
@@ -1495,7 +1492,7 @@ class EpsonScanner(EpsonScannerBase):
             if exc.is_disconnected:
                 self.close()
             if cancel_event is not None and cancel_event.is_set():
-                raise InterruptedError("사용자 요청으로 Epson 스캔이 중단되었습니다.") from exc
+                raise InterruptedError(tr("scanner.cancelled")) from exc
             raise
         finally:
             raw_view.release()
@@ -1590,7 +1587,7 @@ class EpsonScanner(EpsonScannerBase):
             film_type=film_type,
             cancel_event=cancel_event,
             progress_cb=progress_cb,
-            label=f"Epson 평판 전체 프리뷰 수신 중 ({use_dpi} DPI)",
+            label=tr("scanner.label_overview", dpi=use_dpi),
             option_unit=optics.option_unit,
         )
         rgb = unpack_epson_16bit_rgb(raw_bytes, w_px, h_px)
@@ -1685,9 +1682,9 @@ class EpsonScanner(EpsonScannerBase):
         is_bw_mono = str(film_type).strip().lower() == "bw_negative"
         scan_color_mode = "gray" if is_bw_mono else "rgb"
         pass_label = (
-            f"Epson 16-bit 선형 흑백(1ch) 스캔 ({use_dpi} DPI)"
+            tr("scanner.label_gray", dpi=use_dpi)
             if is_bw_mono
-            else f"Epson 16-bit 선형 RGB 스캔 ({use_dpi} DPI)"
+            else tr("scanner.label_rgb", dpi=use_dpi)
         )
         run_ir = bool(include_ir) and optics.supports_ir
         rgb_weight = 0.65 if run_ir else 1.0
@@ -1737,7 +1734,7 @@ class EpsonScanner(EpsonScannerBase):
                     if progress_cb is not None
                     else None
                 ),
-                label=f"Epson 적외선(IR) 먼지 채널 스캔 ({ir_dpi} DPI)",
+                label=tr("scanner.label_ir", dpi=ir_dpi),
                 option_unit=optics.option_unit,
             )
             ir = unpack_epson_16bit_ir(ir_bytes, iw_px, ih_px)
@@ -1815,7 +1812,7 @@ class EpsonScanner(EpsonScannerBase):
 
         optics = resolve_option_unit_optics(str(kwargs.get("option_unit", "tpu")))
         if not optics.supports_ir:
-            raise EpsonTransportError("현재 선택한 유닛은 적외선(IR) 스캔을 지원하지 않습니다.")
+            raise EpsonTransportError(tr("scanner.ir_unsupported"))
         area_w_mm, area_h_mm = self.area_bounds_mm(optics.option_unit)
 
         try:
@@ -1879,7 +1876,7 @@ class EpsonScanner(EpsonScannerBase):
             film_type=film_type,
             cancel_event=cancel_event,
             progress_cb=progress_cb,
-            label=f"Epson 적외선(IR) 먼지 채널 스캔 ({ir_dpi} DPI)",
+            label=tr("scanner.label_ir", dpi=ir_dpi),
             option_unit=optics.option_unit,
         )
         ir = unpack_epson_16bit_ir(ir_bytes, iw_px, ih_px)

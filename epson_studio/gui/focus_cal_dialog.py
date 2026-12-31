@@ -32,6 +32,7 @@ from ..focus import (
     compute_tenengrad_score,
     find_best_focus_measurement,
 )
+from ..i18n import tr
 from .focus_tutorial import FocusTutorialBannerWidget
 
 
@@ -58,7 +59,7 @@ class SharpnessChartWidget(QWidget):
 
         if not self._points:
             p.setPen(QColor("#9a9a9a"))
-            p.drawText(plot, Qt.AlignCenter, "홀더 높이를 변경하며 100% 크롭 스캔을 실행하면\n선예도 곡선이 여기에 표시됩니다.")
+            p.drawText(plot, Qt.AlignCenter, tr("focus_cal.chart_empty"))
             return
 
         xs = [pt.height_mm for pt in self._points]
@@ -107,11 +108,11 @@ class SharpnessChartWidget(QWidget):
                 p.drawText(
                     QRectF(px.x() - 40, max(2.0, px.y() - 20), 80, 16),
                     Qt.AlignCenter,
-                    f"최적 {pt.height_mm:.2f}mm",
+                    tr("focus_cal.chart_best", height=pt.height_mm),
                 )
 
         p.setPen(QColor("#9a9a9a"))
-        p.drawText(QRectF(plot.left(), self.height() - 18, plot.width(), 16), Qt.AlignCenter, "홀더 높이 (mm)")
+        p.drawText(QRectF(plot.left(), self.height() - 18, plot.width(), 16), Qt.AlignCenter, tr("focus_cal.chart_xaxis"))
 
 
 class _FocusScanWorker(QThread):
@@ -187,7 +188,7 @@ class FocusCalibrationDialog(QDialog):
         parent: Optional[QWidget] = None,
     ):
         super().__init__(parent)
-        self.setWindowTitle("Epson 포커스 캘리브레이션 도우미 (홀더 높이 최적화)")
+        self.setWindowTitle(tr("focus_cal.title"))
         self.resize(840, 660)
         self._scanner = scanner
         self._usb_lock = usb_lock
@@ -198,10 +199,7 @@ class FocusCalibrationDialog(QDialog):
         self._is_scanning = False
 
         root = QVBoxLayout(self)
-        info = QLabel(
-            "Epson V700/V800/V850은 고정 초점 렌즈이므로 필름 홀더 높이 조절기(또는 심)를 바꿔가며 "
-            "중앙 100% 등배 크롭의 라플라시안 분산 선예도 점수를 비교해 최적 높이를 찾습니다."
-        )
+        info = QLabel(tr("focus_cal.info"))
         info.setWordWrap(True)
         root.addWidget(info)
 
@@ -211,7 +209,7 @@ class FocusCalibrationDialog(QDialog):
         root.addWidget(self._tutorial_banner)
 
         ctrl_row = QHBoxLayout()
-        ctrl_row.addWidget(QLabel("현재 홀더 높이(mm):"))
+        ctrl_row.addWidget(QLabel(tr("focus_cal.lbl_height")))
         self._spin_height = QDoubleSpinBox()
         self._spin_height.setRange(0.0, 6.0)
         self._spin_height.setSingleStep(0.25)
@@ -219,14 +217,14 @@ class FocusCalibrationDialog(QDialog):
         self._spin_height.valueChanged.connect(self._sync_tutorial_banner)
         ctrl_row.addWidget(self._spin_height)
 
-        ctrl_row.addWidget(QLabel("중심 X(mm):"))
+        ctrl_row.addWidget(QLabel(tr("focus_cal.lbl_cx")))
         self._spin_cx = QDoubleSpinBox()
         max_x = max(10.0, float(getattr(scanner, "bed_width_mm", 149.0)) - 5.0)
         self._spin_cx.setRange(5.0, max_x)
         self._spin_cx.setValue(min(max_x, max(5.0, float(initial_center_mm[0]))))
         ctrl_row.addWidget(self._spin_cx)
 
-        ctrl_row.addWidget(QLabel("중심 Y(mm):"))
+        ctrl_row.addWidget(QLabel(tr("focus_cal.lbl_cy")))
         self._spin_cy = QDoubleSpinBox()
         max_y = max(10.0, float(getattr(scanner, "bed_height_mm", 246.0)) - 5.0)
         self._spin_cy.setRange(5.0, max_y)
@@ -240,11 +238,11 @@ class FocusCalibrationDialog(QDialog):
         self._combo_dpi.setCurrentIndex(0)
         ctrl_row.addWidget(self._combo_dpi)
 
-        self._btn_scan = QPushButton("100% 크롭 스캔 && 선예도 측정")
+        self._btn_scan = QPushButton(tr("focus_cal.btn_scan"))
         self._btn_scan.clicked.connect(self._on_scan_clicked)
         ctrl_row.addWidget(self._btn_scan)
 
-        self._btn_cancel = QPushButton("중단")
+        self._btn_cancel = QPushButton(tr("focus_cal.btn_cancel"))
         self._btn_cancel.setEnabled(False)
         self._btn_cancel.clicked.connect(self._on_cancel_clicked)
         ctrl_row.addWidget(self._btn_cancel)
@@ -254,7 +252,7 @@ class FocusCalibrationDialog(QDialog):
         self._progress = QProgressBar()
         self._progress.setMaximumHeight(14)
         self._progress.setValue(0)
-        self._lbl_status = QLabel("대기 중")
+        self._lbl_status = QLabel(tr("common.idle"))
         self._lbl_status.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self._lbl_status.setMinimumWidth(0)
         prog_row.addWidget(self._progress, stretch=1)
@@ -262,15 +260,15 @@ class FocusCalibrationDialog(QDialog):
         root.addLayout(prog_row)
 
         mid_row = QHBoxLayout()
-        crop_grp = QGroupBox("100% 등배 크롭 미리보기")
+        crop_grp = QGroupBox(tr("focus_cal.grp_crop"))
         crop_lay = QVBoxLayout(crop_grp)
-        self._lbl_crop = QLabel("측정 대기 중")
+        self._lbl_crop = QLabel(tr("focus_cal.crop_waiting"))
         self._lbl_crop.setMinimumSize(240, 240)
         self._lbl_crop.setAlignment(Qt.AlignCenter)
         crop_lay.addWidget(self._lbl_crop)
         mid_row.addWidget(crop_grp, stretch=1)
 
-        chart_grp = QGroupBox("홀더 높이별 선예도 그래프 (Laplacian Variance)")
+        chart_grp = QGroupBox(tr("focus_cal.grp_chart"))
         chart_lay = QVBoxLayout(chart_grp)
         self._chart = SharpnessChartWidget()
         chart_lay.addWidget(self._chart)
@@ -279,7 +277,12 @@ class FocusCalibrationDialog(QDialog):
 
         self._table = QTableWidget(0, 4)
         self._table.setMinimumHeight(120)
-        self._table.setHorizontalHeaderLabels(["홀더 높이 (mm)", "라플라시안 선예도", "Tenengrad", "비고"])
+        self._table.setHorizontalHeaderLabels([
+            tr("focus_cal.col_height"),
+            tr("focus_cal.col_lap"),
+            tr("focus_cal.col_ten"),
+            tr("focus_cal.col_note"),
+        ])
         self._table.horizontalHeader().setStretchLastSection(True)
         self._table.setSelectionBehavior(QTableWidget.SelectRows)
         self._table.setEditTriggers(QTableWidget.NoEditTriggers)
@@ -288,16 +291,16 @@ class FocusCalibrationDialog(QDialog):
         root.addWidget(self._table, stretch=1)
 
         btn_row = QHBoxLayout()
-        self._lbl_best = QLabel("최적 높이: 아직 측정 없음")
+        self._lbl_best = QLabel(tr("focus_cal.best_none"))
         btn_row.addWidget(self._lbl_best)
         btn_row.addStretch(1)
-        self._btn_tutorial = QPushButton("튜토리얼 시작하기")
+        self._btn_tutorial = QPushButton(tr("focus_cal.btn_tutorial_start"))
         self._btn_tutorial.clicked.connect(lambda: self.set_tutorial_mode(not self._tutorial_active))
         btn_row.addWidget(self._btn_tutorial)
-        self._btn_clear = QPushButton("기록 초기화")
+        self._btn_clear = QPushButton(tr("focus_cal.btn_clear"))
         self._btn_clear.clicked.connect(self.clear_measurements)
         btn_row.addWidget(self._btn_clear)
-        btn_close = QPushButton("닫기")
+        btn_close = QPushButton(tr("common.close"))
         btn_close.clicked.connect(self.accept)
         btn_row.addWidget(btn_close)
         root.addLayout(btn_row)
@@ -317,11 +320,7 @@ class FocusCalibrationDialog(QDialog):
         busy = self._is_scanning
         has_records = len(self.measurements) > 0
         self._spin_height.setEnabled(not busy)
-        lock_tip = (
-            "동일 피사체·해상도 비교를 위해 첫 측정 후 고정됩니다. 변경하려면 '기록 초기화'를 누르세요."
-            if has_records
-            else ""
-        )
+        lock_tip = tr("focus_cal.lock_tip") if has_records else ""
         for w in (self._spin_cx, self._spin_cy, self._combo_dpi):
             w.setEnabled((not busy) and (not has_records))
             w.setToolTip(lock_tip)
@@ -332,7 +331,7 @@ class FocusCalibrationDialog(QDialog):
     def _set_scanning_ui(self, busy: bool, status_text: Optional[str] = None) -> None:
         self._is_scanning = bool(busy)
         self._btn_scan.setEnabled(not busy)
-        self._btn_scan.setText("측정 스캔 중..." if busy else "100% 크롭 스캔 && 선예도 측정")
+        self._btn_scan.setText(tr("focus_cal.btn_scanning") if busy else tr("focus_cal.btn_scan"))
         self._btn_cancel.setEnabled(busy)
         self._update_input_locks()
         if status_text is not None:
@@ -342,7 +341,7 @@ class FocusCalibrationDialog(QDialog):
         if self._worker and self._worker.isRunning():
             return
         self._progress.setValue(0)
-        self._set_scanning_ui(True, "포커스 캘리브레이션 크롭 스캔 시작...")
+        self._set_scanning_ui(True, tr("focus_cal.status_start"))
         self._worker = _FocusScanWorker(
             scanner=self._scanner,
             usb_lock=self._usb_lock,
@@ -361,7 +360,7 @@ class FocusCalibrationDialog(QDialog):
 
     def _on_cancel_clicked(self) -> None:
         if self._worker and self._worker.isRunning():
-            self._set_status_text("스캔 중단 요청 중...")
+            self._set_status_text(tr("focus_cal.status_cancel_req"))
             self._worker.cancel()
 
     def _on_crop_progress(self, pct: int, msg: str) -> None:
@@ -392,12 +391,12 @@ class FocusCalibrationDialog(QDialog):
             m = self.measurements[row]
             if m.crop_rgb_u8 is not None:
                 self._display_crop_u8(m.crop_rgb_u8)
-                self._set_status_text(f"미리보기: {m.height_mm:.2f}mm (선예도 {m.laplacian_score:.1f})")
+                self._set_status_text(tr("focus_cal.status_preview", height=m.height_mm, score=m.laplacian_score))
 
     def set_tutorial_mode(self, enabled: bool) -> None:
         self._tutorial_active = bool(enabled)
         self._tutorial_banner.setVisible(self._tutorial_active)
-        self._btn_tutorial.setText("튜토리얼 종료" if self._tutorial_active else "튜토리얼 시작하기")
+        self._btn_tutorial.setText(tr("focus_cal.btn_tutorial_stop") if self._tutorial_active else tr("focus_cal.btn_tutorial_start"))
         self._sync_tutorial_banner()
 
     def _sync_tutorial_banner(self, *_args) -> None:
@@ -406,14 +405,12 @@ class FocusCalibrationDialog(QDialog):
     def _on_tutorial_completed(self) -> None:
         best = find_best_focus_measurement(self.measurements)
         if best is not None:
-            self._set_status_text(
-                f"튜토리얼 완료 — 홀더 높이를 {best.height_mm:.2f} mm로 고정하고 스캔하세요."
-            )
+            self._set_status_text(tr("focus_cal.status_tut_done", height=best.height_mm))
         self.set_tutorial_mode(False)
 
     def _on_crop_finished(self, rgb: np.ndarray, lap: float, ten: float, height_mm: float, dpi: int) -> None:
         self._progress.setValue(100)
-        self._set_scanning_ui(False, f"측정 완료 ({height_mm:.2f}mm, 선예도 {lap:.1f})")
+        self._set_scanning_ui(False, tr("focus_cal.status_done", height=height_mm, score=lap))
         u8 = (rgb >> 8).astype(np.uint8) if rgb.dtype == np.uint16 else rgb.astype(np.uint8)
         u8 = np.ascontiguousarray(u8)
         self._display_crop_u8(u8)
@@ -429,11 +426,11 @@ class FocusCalibrationDialog(QDialog):
         self.record_measurement(m)
 
     def _on_crop_cancelled(self, msg: str) -> None:
-        self._set_scanning_ui(False, msg or "측정 스캔 중단됨")
+        self._set_scanning_ui(False, msg or tr("focus_cal.status_cancelled"))
 
     def _on_crop_failed(self, err: str) -> None:
-        self._set_scanning_ui(False, f"오류: {err}")
-        QMessageBox.warning(self, "포커스 캘리브레이션 오류", f"크롭 스캔 실패:\n{err}")
+        self._set_scanning_ui(False, tr("common.error_prefix", err=err))
+        QMessageBox.warning(self, tr("focus_cal.err_title"), tr("focus_cal.err_body", err=err))
 
     def _stop_worker_safely(self) -> None:
         w = self._worker
@@ -468,7 +465,7 @@ class FocusCalibrationDialog(QDialog):
         self.measurements.clear()
         self._chart.set_measurements([])
         self._lbl_crop.clear()
-        self._lbl_crop.setText("측정 대기 중")
+        self._lbl_crop.setText(tr("focus_cal.crop_waiting"))
         self._refresh_table()
 
     def _refresh_table(self) -> None:
@@ -481,17 +478,15 @@ class FocusCalibrationDialog(QDialog):
                 self._table.setItem(r, 0, QTableWidgetItem(f"{m.height_mm:.2f}"))
                 self._table.setItem(r, 1, QTableWidgetItem(f"{m.laplacian_score:.2f}"))
                 self._table.setItem(r, 2, QTableWidgetItem(f"{m.tenengrad_score:.2f}"))
-                note = "★ 최적 선예도" if is_best else m.timestamp
+                note = tr("focus_cal.note_best") if is_best else m.timestamp
                 self._table.setItem(r, 3, QTableWidgetItem(note))
             if self.measurements:
                 self._table.selectRow(len(self.measurements) - 1)
         finally:
             self._table.blockSignals(was_blocked)
         if best is not None:
-            self._lbl_best.setText(
-                f"최적 홀더 높이: {best.height_mm:.2f} mm (선예도 {best.laplacian_score:.2f})"
-            )
+            self._lbl_best.setText(tr("focus_cal.best_fmt", height=best.height_mm, score=best.laplacian_score))
         else:
-            self._lbl_best.setText("최적 높이: 아직 측정 없음")
+            self._lbl_best.setText(tr("focus_cal.best_none"))
         self._update_input_locks()
         self._sync_tutorial_banner()

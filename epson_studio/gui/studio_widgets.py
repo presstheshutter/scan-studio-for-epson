@@ -18,6 +18,7 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
+from ..i18n import tr
 from .theme import (
     BG_CONTROL,
     BG_CONTROL_ACTIVE,
@@ -150,6 +151,13 @@ class SegmentedButtonBar(QFrame):
         self._sync_checked()
         if emit and changed:
             self.valueChanged.emit(value)
+
+    def set_labels(self, labels: dict[str, str]) -> None:
+        """Update button display texts by item value without emitting signals."""
+        for val, text in labels.items():
+            btn = self.buttons.get(val)
+            if btn is not None:
+                btn.setText(str(text))
 
 
 class _FilmstripTile(QFrame):
@@ -331,11 +339,12 @@ class CompactLogMirrorWidget(QFrame):
         lay.setContentsMargins(0, 6, 0, 0)
         lay.setSpacing(4)
 
-        hdr = QLabel("최근 상태 / 로그")
-        hdr.setStyleSheet(f"color: {TEXT_SECONDARY}; font-size: 11px; font-weight: bold; border: none;")
-        lay.addWidget(hdr)
+        self._lbl_hdr = QLabel(tr("common.log_mirror_title"))
+        self._lbl_hdr.setStyleSheet(f"color: {TEXT_SECONDARY}; font-size: 11px; font-weight: bold; border: none;")
+        lay.addWidget(self._lbl_hdr)
 
-        self.lbl_status = ElidedLabel("대기 중")
+        self._is_default_status = True
+        self.lbl_status = ElidedLabel(tr("common.idle"))
         self.lbl_status.setStyleSheet(f"color: {TEXT_SECONDARY}; font-size: 11px; border: none;")
         lay.addWidget(self.lbl_status)
 
@@ -355,7 +364,19 @@ class CompactLogMirrorWidget(QFrame):
         lay.addWidget(self.log_box, stretch=1)
 
     def set_status(self, msg: str) -> None:
+        self._is_default_status = False
         self.lbl_status.setText(str(msg or ""))
+
+    def retranslate_ui(self) -> None:
+        self._lbl_hdr.setText(tr("common.log_mirror_title"))
+        if self._is_default_status:
+            self.lbl_status.setText(tr("common.idle"))
 
     def append_log(self, msg: str) -> None:
         self.log_box.appendPlainText(str(msg or ""))
+
+    def set_log_lines(self, lines: list[str]) -> None:
+        self.log_box.setPlainText("\n".join(str(line) for line in lines))
+        sb = self.log_box.verticalScrollBar()
+        if sb is not None:
+            sb.setValue(sb.maximum())

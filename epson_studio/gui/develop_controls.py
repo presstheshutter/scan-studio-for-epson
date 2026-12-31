@@ -19,6 +19,7 @@ from PyQt5.QtWidgets import (
     QVBoxLayout,
 )
 
+from ..i18n import tr
 from .theme import MONO_FONT, TEXT_DISABLED, TEXT_PRIMARY, TEXT_SECONDARY
 
 CONTRAST_UI_MIN = -80    # internal RenderParams.contrast = 1.80 (lower contrast)
@@ -36,7 +37,10 @@ class ResettableSlider(QSlider):
         self._default_value = int(default_value)
         self._hovered = False
         self.setMinimumHeight(18)
-        self.setToolTip("더블클릭: 기본값으로 초기화")
+        self.setToolTip(tr("dev.slider_reset_tip"))
+
+    def retranslate_ui(self) -> None:
+        self.setToolTip(tr("dev.slider_reset_tip"))
 
     def default_value(self) -> int:
         return self._default_value
@@ -145,7 +149,7 @@ def build_orient_group(
     on_fine_reset: Callable[[], Any],
 ) -> tuple[QGroupBox, dict[str, Any]]:
     """Build the rotation & flip QGroupBox and return (group_box, widget_refs)."""
-    grp = QGroupBox("회전 && 반전")
+    grp = QGroupBox(tr("dev.orient_group"))
     v = QVBoxLayout(grp)
     v.setContentsMargins(6, 6, 6, 6)
     v.setSpacing(5)
@@ -159,7 +163,7 @@ def build_orient_group(
         row_90.addWidget(b)
     v.addLayout(row_90)
 
-    chk_flip = QCheckBox("좌우 반전")
+    chk_flip = QCheckBox(tr("dev.flip_h"))
     chk_flip.toggled.connect(lambda _: on_edited_immediate())
     v.addWidget(chk_flip)
 
@@ -188,21 +192,34 @@ def build_orient_group(
 
     row_border = QHBoxLayout()
     row_border.setSpacing(6)
-    lbl_border = QLabel("여백:")
+    lbl_border = QLabel(tr("dev.border_label"))
     lbl_border.setStyleSheet(f"color: {TEXT_SECONDARY}; font-size: 11px;")
     row_border.addWidget(lbl_border)
     combo_border = QComboBox()
-    combo_border.addItem("검은 여백 채우기", "black_fill")
-    combo_border.addItem("자동 크롭", "auto_crop")
+    combo_border.addItem(tr("dev.border_black_fill"), "black_fill")
+    combo_border.addItem(tr("dev.border_auto_crop"), "auto_crop")
     combo_border.currentIndexChanged.connect(lambda _: on_edited_immediate())
     row_border.addWidget(combo_border, stretch=1)
     v.addLayout(row_border)
+
+    def retranslate() -> None:
+        grp.setTitle(tr("dev.orient_group"))
+        chk_flip.setText(tr("dev.flip_h"))
+        sld_fine.retranslate_ui()
+        lbl_border.setText(tr("dev.border_label"))
+        for i in range(combo_border.count()):
+            data = str(combo_border.itemData(i) or "")
+            if data == "black_fill":
+                combo_border.setItemText(i, tr("dev.border_black_fill"))
+            elif data == "auto_crop":
+                combo_border.setItemText(i, tr("dev.border_auto_crop"))
 
     return grp, {
         "chk_flip": chk_flip,
         "sld_fine": sld_fine,
         "spin_fine": spin_fine,
         "combo_border": combo_border,
+        "retranslate": retranslate,
     }
 
 
@@ -212,7 +229,7 @@ def build_develop_group(
     on_reset: Callable[[], Any],
 ) -> tuple[QGroupBox, dict[str, Any]]:
     """Build the develop & IR sliders QGroupBox and return (group_box, widget_refs)."""
-    grp = QGroupBox("현상 && IR 보정")
+    grp = QGroupBox(tr("dev.group_title"))
     form = QFormLayout(grp)
     form.setContentsMargins(6, 6, 6, 6)
     form.setHorizontalSpacing(6)
@@ -260,7 +277,7 @@ def build_develop_group(
     sld_sat, lbl_sat, row_sat = _make_slider(0, 200, 100, fmt_ratio)
     sld_sharp, lbl_sharp, row_sharp = _make_slider(0, 150, 0, fmt_ratio)
     sld_ir, lbl_ir, row_ir = _make_slider(10, 100, 55, fmt_ratio)
-    chk_ir = QCheckBox("IR v3 먼지·스크래치 복원")
+    chk_ir = QCheckBox(tr("dev.chk_ir"))
     chk_ir.setChecked(True)
     chk_ir.toggled.connect(lambda _: on_edited_immediate())
 
@@ -280,25 +297,37 @@ def build_develop_group(
             lbl_w.setText(fmt(cur))
             _apply_readout_style(lbl_w, is_modified=(cur != def_v))
 
-    for lbl_txt, row in (
-        ("노출 EV", row_exp),
-        ("대비", row_con),
-        ("색온도", row_temp),
-        ("틴트", row_tint),
-        ("채도", row_sat),
-        ("선명도", row_sharp),
+    row_labels: list[tuple[QLabel, str]] = []
+    for key, row in (
+        ("dev.exp", row_exp),
+        ("dev.con", row_con),
+        ("dev.temp", row_temp),
+        ("dev.tint", row_tint),
+        ("dev.sat", row_sat),
+        ("dev.sharp", row_sharp),
     ):
-        lbl_w = QLabel(lbl_txt)
+        lbl_w = QLabel(tr(key))
         lbl_w.setStyleSheet(f"color: {TEXT_PRIMARY}; font-size: 11px;")
         form.addRow(lbl_w, row)
+        row_labels.append((lbl_w, key))
     form.addRow(chk_ir)
-    lbl_ir_t = QLabel("IR 민감도")
+    lbl_ir_t = QLabel(tr("dev.ir_sens"))
     lbl_ir_t.setStyleSheet(f"color: {TEXT_PRIMARY}; font-size: 11px;")
     form.addRow(lbl_ir_t, row_ir)
+    row_labels.append((lbl_ir_t, "dev.ir_sens"))
 
-    btn_reset = QPushButton("보정값 초기화")
+    btn_reset = QPushButton(tr("dev.btn_reset"))
     btn_reset.clicked.connect(on_reset)
     form.addRow(btn_reset)
+
+    def retranslate() -> None:
+        grp.setTitle(tr("dev.group_title"))
+        for lbl_w, key in row_labels:
+            lbl_w.setText(tr(key))
+        chk_ir.setText(tr("dev.chk_ir"))
+        btn_reset.setText(tr("dev.btn_reset"))
+        for sld, *_rest in slider_specs:
+            sld.retranslate_ui()
 
     return grp, {
         "sld_exp": sld_exp,
@@ -316,5 +345,6 @@ def build_develop_group(
         "lbl_sharp": lbl_sharp,
         "lbl_ir": lbl_ir,
         "refresh_labels": refresh_labels,
+        "retranslate": retranslate,
         "chk_ir": chk_ir,
     }

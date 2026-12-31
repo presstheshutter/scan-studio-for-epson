@@ -19,6 +19,7 @@ from PyQt5.QtCore import QThread, pyqtSignal
 from PyQt5.QtWidgets import QWidget
 
 from ..esci2 import resolve_option_unit_optics
+from ..i18n import LocalizedStr, tr
 from ..frame_geometry import (
     DEFAULT_MAX_BATCH_CHUNK_FRAMES,
     DEFAULT_NON_IR_STRIP_BUDGET_BYTES,
@@ -124,6 +125,8 @@ class FlatbedScanWorker(QThread):
         self._strip_oneshot = strip_oneshot
         self._strip_budget_bytes = strip_budget_bytes
         self.cancel_event = threading.Event()
+        self.last_progress_entry: Optional[str] = None
+        self.last_finished_entry: Optional[str] = None
 
     def cancel(self, force_abort_io: bool = False) -> None:
         self.cancel_event.set()
@@ -134,14 +137,19 @@ class FlatbedScanWorker(QThread):
                 pass
 
     def _emit_prog(self, frac: float, msg: str) -> None:
+        self.last_progress_entry = msg
         self.progressChanged.emit(max(0, min(100, int(round(frac * 100)))), msg)
+
+    def _emit_finished(self, action: str, ok: bool, msg: str) -> None:
+        self.last_finished_entry = msg
+        self.finishedTask.emit(action, ok, msg)
 
     def _wait_export_and_settle(self, prog_frac: float, label: str) -> None:
         self._emit_prog(prog_frac, label)
         if self._export_sync_event is not None:
             for _ in range(60):
                 if self.cancel_event.is_set():
-                    raise InterruptedError("사용자 요청으로 스캔이 중단되었습니다.")
+                    raise InterruptedError(tr("worker.cancelled"))
                 if self._export_sync_event.wait(0.05):
                     break
         if self._export_worker is not None:
@@ -152,7 +160,7 @@ class FlatbedScanWorker(QThread):
             else max(0.0, float(self._inter_frame_delay_s))
         )
         if settle_s > 0.0 and self.cancel_event.wait(settle_s):
-            raise InterruptedError("사용자 요청으로 스캔이 중단되었습니다.")
+            raise InterruptedError(tr("worker.cancelled"))
 
     def _emit_strip_group_results(
         self,
@@ -188,7 +196,7 @@ class FlatbedScanWorker(QThread):
                 if i_s < len(sliced) - 1 and self._export_sync_event is not None:
                     for _ in range(60):
                         if self.cancel_event.is_set():
-                            raise InterruptedError("사용자 요청으로 스캔이 중단되었습니다.")
+                            raise InterruptedError(tr("worker.cancelled"))
                         if self._export_sync_event.wait(0.05):
                             break
         if wait_after_all:
@@ -211,14 +219,14 @@ class FlatbedScanWorker(QThread):
         try:
             option_unit = str(self.scan_cfg.get("option_unit", "tpu"))
             optics = resolve_option_unit_optics(option_unit)
-            lens_hint = f"[{optics.active_lens} · 초점 {optics.focus_plane_mm:.1f}mm]"
+            lens_hint = tr("worker.lens_hint", lens=optics.active_lens, focus_mm=optics.focus_plane_mm)
 
             if self.action == "diagnostics":
-                self._emit_prog(0.2, "Epson 평판 스캐너 연결 및 TPU 상태 확인 중...")
+                self._emit_prog(0.2, tr("worker.diag_connecting"))
                 diag = self.scanner.collect_diagnostics()
                 self.diagnosticsReady.emit(diag)
-                self._emit_prog(1.0, "진단 완료")
-                self.finishedTask.emit(self.action, True, f"연결 완료: {diag.model_name}")
+                self._emit_prog(1.0, tr("worker.diag_done"))
+                self._emit_finished(self.action, True, tr("worker.diag_connected", model=diag.model_name))
             elif self.action == "overview":
                 dpi = int(self.scan_cfg.get("overview_dpi", 150))
                 film_type = str(self.scan_cfg.get("film_type", "color_negative"))
@@ -226,15 +234,21 @@ class FlatbedScanWorker(QThread):
                     dpi=dpi,
                     film_type=film_type,
                     cancel_event=self.cancel_event,
-                    progress_cb=lambda f, m: self._emit_prog(f, f"{lens_hint} {m}"),
+                    progress_cb=lambda f, m: self._emit_prog(f, tr("worker.prog_overview", lens_hint=lens_hint, msg=m)),
                     option_unit=optics.option_unit,
                 )
                 self.overviewReady.emit(res)
-                self._emit_prog(1.0, f"평판 전체 프리뷰 완료 {lens_hint}")
-                self.finishedTask.emit(
+                self._emit_prog(1.0, tr("worker.overview_done", lens_hint=lens_hint))
+                self._emit_finished(
                     self.action,
                     True,
-                    f"평판 전체 프리뷰 완료 {lens_hint} ({res.width_px}x{res.height_px}, {res.elapsed_s:.2f}s)",
+                    tr(
+                        "worker.overview_done_detail",
+                        lens_hint=lens_hint,
+                        w=res.width_px,
+                        h=res.height_px,
+                        elapsed=res.elapsed_s,
+                    ),
                 )
             elif self.action == "scan_frames":
                 total = len(self.frames)
@@ -255,7 +269,7 @@ class FlatbedScanWorker(QThread):
                             option_unit=optics.option_unit,
                         )
                     except ScanCoordinateError as exc:
-                        err_msg = f"[좌표 안전차단] {exc}"
+                        err_msg = tr("worker.interlock_prefix", err=exc)
                         append_scan_debug_log(
                             "epson_worker_coord_interlock",
                             {
@@ -273,7 +287,7 @@ class FlatbedScanWorker(QThread):
                             },
                         )
                         self._emit_prog(0.0, err_msg)
-                        self.finishedTask.emit(self.action, False, err_msg)
+                        self._emit_finished(self.action, False, err_msg)
                         return
                     validated.append((box, win_mm))
 
@@ -310,21 +324,21 @@ class FlatbedScanWorker(QThread):
                     if len(grp.frame_positions) == 1:
                         return f"F{validated[grp.frame_positions[0]][0].index}"
                     f_nums = [validated[p][0].index for p in grp.frame_positions]
-                    return f"원샷 스트립 F{f_nums[0]}~F{f_nums[-1]} ({len(f_nums)}컷)"
+                    return tr("worker.strip_label", start=f_nums[0], end=f_nums[-1], count=len(f_nums))
 
                 total_groups = len(groups)
                 use_two_phase = include_ir and total_groups >= 2 and hasattr(self.scanner, "scan_window_ir_only")
                 if not use_two_phase:
                     for g_idx, grp in enumerate(groups):
                         if self.cancel_event.is_set():
-                            raise InterruptedError("사용자 요청으로 스캔이 중단되었습니다.")
+                            raise InterruptedError(tr("worker.cancelled"))
                         sx, sy, sw, sh = grp.union_window_mm
                         g_lbl = _group_label(grp)
 
                         def sub_cb(frac: float, msg: str, i: int = g_idx, lbl: str = g_lbl) -> None:
                             self._emit_prog(
                                 (i + frac) / max(1, total_groups),
-                                f"[{lbl} ({i + 1}/{total_groups})] {lens_hint} {msg}",
+                                tr("worker.prog_group", label=lbl, idx=i + 1, total=total_groups, lens_hint=lens_hint, msg=msg),
                             )
 
                         strip_res = self.scanner.scan_window(
@@ -346,7 +360,7 @@ class FlatbedScanWorker(QThread):
                             validated,
                             wait_after_all=(g_idx < total_groups - 1),
                             prog_frac=(g_idx + 1) / max(1, total_groups),
-                            prog_label=f"[{g_lbl} ({g_idx + 1}/{total_groups})] 직전 컷 현상·저장 완료 및 USB 안정화 대기 중...",
+                            prog_label=tr("worker.wait_export_settle", label=f"{g_lbl} ({g_idx + 1}/{total_groups})"),
                         )
                 else:
                     budget = (
@@ -363,11 +377,11 @@ class FlatbedScanWorker(QThread):
                     )
                     done_before_chunk = 0
                     for chunk_idx, chunk in enumerate(chunks):
-                        chunk_tag = f"묶음 {chunk_idx + 1}/{len(chunks)} · " if len(chunks) > 1 else ""
+                        chunk_tag = tr("worker.chunk_tag", idx=chunk_idx + 1, total=len(chunks)) if len(chunks) > 1 else ""
                         if len(chunk) == 1:
                             grp = groups[chunk[0]]
                             if self.cancel_event.is_set():
-                                raise InterruptedError("사용자 요청으로 스캔이 중단되었습니다.")
+                                raise InterruptedError(tr("worker.cancelled"))
                             sx, sy, sw, sh = grp.union_window_mm
                             g_lbl = _group_label(grp)
 
@@ -380,7 +394,7 @@ class FlatbedScanWorker(QThread):
                             ) -> None:
                                 self._emit_prog(
                                     (base + frac) / max(1, total_groups),
-                                    f"[{tag}{lbl}] {lens_hint} {msg}",
+                                    tr("worker.prog_chunk_group", tag=tag, label=lbl, lens_hint=lens_hint, msg=msg),
                                 )
 
                             strip_res = self.scanner.scan_window(
@@ -402,7 +416,7 @@ class FlatbedScanWorker(QThread):
                                 validated,
                                 wait_after_all=(chunk_idx < len(chunks) - 1),
                                 prog_frac=(done_before_chunk + 1) / max(1, total_groups),
-                                prog_label=f"[{chunk_tag}{g_lbl}] 직전 컷 현상·저장 완료 및 USB 안정화 대기 중...",
+                                prog_label=tr("worker.wait_export_settle", label=f"{chunk_tag}{g_lbl}"),
                             )
                         else:
                             rgb_cache: dict[int, ScanResult] = {}
@@ -410,7 +424,7 @@ class FlatbedScanWorker(QThread):
                                 # Phase 1: continuous RGB sweep for this chunk (no IR->RGB lamp re-warmup)
                                 for local_i, g_pos in enumerate(chunk):
                                     if self.cancel_event.is_set():
-                                        raise InterruptedError("사용자 요청으로 스캔이 중단되었습니다.")
+                                        raise InterruptedError(tr("worker.cancelled"))
                                     grp = groups[g_pos]
                                     sx, sy, sw, sh = grp.union_window_mm
                                     g_lbl = _group_label(grp)
@@ -426,7 +440,15 @@ class FlatbedScanWorker(QThread):
                                     ) -> None:
                                         self._emit_prog(
                                             (base + (li + frac) * 0.65) / max(1, total_groups),
-                                            f"[{tag}1단계 RGB {li + 1}/{clen} · {lbl}] {lens_hint} {msg}",
+                                            tr(
+                                                "worker.phase1_rgb",
+                                                tag=tag,
+                                                idx=li + 1,
+                                                total=clen,
+                                                label=lbl,
+                                                lens_hint=lens_hint,
+                                                msg=msg,
+                                            ),
                                         )
 
                                     rgb_cache[g_pos] = self.scanner.scan_window(
@@ -452,12 +474,12 @@ class FlatbedScanWorker(QThread):
                                             )
                                         )
                                         if rgb_settle > 0.0 and self.cancel_event.wait(rgb_settle):
-                                            raise InterruptedError("사용자 요청으로 스캔이 중단되었습니다.")
+                                            raise InterruptedError(tr("worker.cancelled"))
 
                                 # Phase 2: single switch to IR lamp for this chunk + immediate RGB cache release
                                 for local_i, g_pos in enumerate(chunk):
                                     if self.cancel_event.is_set():
-                                        raise InterruptedError("사용자 요청으로 스캔이 중단되었습니다.")
+                                        raise InterruptedError(tr("worker.cancelled"))
                                     grp = groups[g_pos]
                                     sx, sy, sw, sh = grp.union_window_mm
                                     g_lbl = _group_label(grp)
@@ -474,7 +496,15 @@ class FlatbedScanWorker(QThread):
                                     ) -> None:
                                         self._emit_prog(
                                             (base + clen * 0.65 + (li + frac) * 0.35) / max(1, total_groups),
-                                            f"[{tag}2단계 IR {li + 1}/{clen} · {lbl}] {lens_hint} {msg}",
+                                            tr(
+                                                "worker.phase2_ir",
+                                                tag=tag,
+                                                idx=li + 1,
+                                                total=clen,
+                                                label=lbl,
+                                                lens_hint=lens_hint,
+                                                msg=msg,
+                                            ),
                                         )
 
                                     t_ir0 = time.monotonic()
@@ -503,18 +533,20 @@ class FlatbedScanWorker(QThread):
                                         validated,
                                         wait_after_all=(not is_last_overall),
                                         prog_frac=(done_before_chunk + len(chunk) * 0.65 + (local_i + 1) * 0.35) / max(1, total_groups),
-                                        prog_label=f"[{chunk_tag}{g_lbl}] 직전 컷 현상·저장 완료 및 USB 안정화 대기 중...",
+                                        prog_label=tr("worker.wait_export_settle", label=f"{chunk_tag}{g_lbl}"),
                                     )
                             finally:
                                 rgb_cache.clear()
                         done_before_chunk += len(chunk)
 
-                self._emit_prog(1.0, f"스캔 완료 {lens_hint}")
-                self.finishedTask.emit(self.action, True, f"{total}개 프레임 스캔 완료 {lens_hint}")
+                self._emit_prog(1.0, tr("worker.scan_done", lens_hint=lens_hint))
+                self._emit_finished(self.action, True, tr("worker.scan_done_detail", total=total, lens_hint=lens_hint))
         except InterruptedError as exc:
-            self.finishedTask.emit(self.action, False, str(exc))
+            err_val = exc.args[0] if (exc.args and isinstance(exc.args[0], LocalizedStr)) else str(exc)
+            self._emit_finished(self.action, False, err_val)
         except Exception as exc:
-            self.finishedTask.emit(self.action, False, f"오류: {exc}")
+            err_val = exc.args[0] if (exc.args and isinstance(exc.args[0], LocalizedStr)) else exc
+            self._emit_finished(self.action, False, tr("common.error_prefix", err=err_val))
 
 
 def _neutral_before_params(params: RenderParams) -> RenderParams:
@@ -683,15 +715,15 @@ class DevelopPreviewWorker(QThread):
                 elif view_mode == "ir_mask":
                     if p_ir is None or p_ir.size == 0:
                         disp = np.zeros((p_rgb.shape[0], p_rgb.shape[1], 3), dtype=np.uint8)
-                        info["ir_label"] = "IR 마스크: IR 데이터 없음"
+                        info["ir_label"] = tr("ir.mask_no_data")
                     elif not params.ir_dust_removal:
                         ir_u8 = ir_to_u8(p_ir)
                         disp = np.stack([ir_u8, ir_u8, ir_u8], axis=-1)
-                        info["ir_label"] = "IR 마스크: IR 제거 꺼짐"
+                        info["ir_label"] = tr("ir.mask_disabled")
                     elif str(params.film_type) == "bw_negative":
                         ir_u8 = ir_to_u8(p_ir)
                         disp = np.stack([ir_u8, ir_u8, ir_u8], axis=-1)
-                        info["ir_label"] = "IR 마스크: 흑백 네거티브는 IR 미지원"
+                        info["ir_label"] = tr("ir.mask_bw")
                     else:
                         entry = self._get_ir_entry(frame_index, identity_key, p_rgb, p_ir, p_dpi, params)
                         ir_u8 = entry.get("ir_aligned_u8")
@@ -792,7 +824,7 @@ class ExportWorker(QThread):
         deadline = _time.monotonic() + max(0.0, float(timeout_s))
         while True:
             if cancel_event is not None and cancel_event.is_set():
-                raise InterruptedError("사용자 요청으로 스캔이 중단되었습니다.")
+                raise InterruptedError(tr("worker.cancelled"))
             if self._idle_event.wait(0.1):
                 return True
             if _time.monotonic() >= deadline:
@@ -892,7 +924,7 @@ class ExportWorker(QThread):
                         )
                     except MemoryError:
                         if params.ir_dust_removal:
-                            mem_note = " (메모리 부족으로 IR 생략)"
+                            mem_note = tr("worker.mem_skip_ir")
                             fallback_params = replace(params, ir_dust_removal=False)
                             return develop_film_frame(
                                 res.rgb,

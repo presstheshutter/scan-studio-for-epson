@@ -5,6 +5,7 @@ from __future__ import annotations
 from PyQt5.QtCore import QPointF, QRectF, Qt
 from PyQt5.QtGui import QColor, QFont, QFontMetricsF, QPainter, QPen
 
+from ..i18n import tr
 from ..models import FrameBox
 from .theme import BG_BED, BG_CANVAS, MONO_FONT, TEXT_DISABLED, TEXT_PRIMARY, TEXT_SECONDARY, UI_FONT
 
@@ -24,9 +25,7 @@ def paint_flatbed_canvas(canvas, p: QPainter) -> None:
         p.drawText(
             bed,
             Qt.AlignCenter,
-            f"{canvas._area_label} ({canvas.bed_width_mm:.1f} × {canvas.bed_height_mm:.1f} mm)\n"
-            "‘평판 전체 프리뷰 스캔’을 실행하거나 홀더 프리셋을 선택하세요.\n"
-            "(빈 영역을 드래그해 새 프레임을 직접 추가할 수 있습니다.)",
+            tr("canvas.empty_hint", area_label=canvas._area_label, w_mm=canvas.bed_width_mm, h_mm=canvas.bed_height_mm),
         )
 
     p.setPen(QPen(QColor("#3a3a3a"), 1.0))
@@ -115,7 +114,7 @@ def paint_flatbed_canvas(canvas, p: QPainter) -> None:
         if is_primary and canvas._drag_mode == "rotate":
             kp = canvas._rot_knob_px(box, bed)
             cnt = len(sel_set)
-            ang_txt = f"{rot:+.1f}° ({cnt}개)" if cnt > 1 else f"{rot:+.1f}°"
+            ang_txt = tr("canvas.rot_badge_multi", rot=rot, cnt=cnt) if cnt > 1 else f"{rot:+.1f}°"
             aw = fm.horizontalAdvance(ang_txt) + 10.0
             ang_rect = QRectF(kp.x() + 10.0, kp.y() - 9.0, aw, 18.0)
             p.fillRect(ang_rect, QColor(22, 22, 22, 230))
