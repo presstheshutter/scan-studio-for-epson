@@ -90,3 +90,4 @@ Epson Perfection V700/V750/V800/V850 필름 스캐너용 데스크톱 스캔·�
 - [x] `v0.6.0` 릴리즈 메타데이터·문서·CI 동기화(`epson_studio/__init__.py`, `ChangeLog.txt`, `README.md`, `release.yml`, `release-macos-intel.yml` `studio_widgets` 포함) — `fix/default-save-dir-and-layout`
 - [x] 단일 배포본 한/영 실시간 토글(`KR | EN`) i18n 구현 (`i18n.py`, `locales/ko.py`, `locales/en.py`, OS 언어 자동 감지 + `ui/language` 저장, 전체 UI/다이얼로그/워커/스캐너/에러 로그 번역 및 `retranslate_ui()`, PyInstaller `--hidden-import` 동기화, `README_EN.md`·`README.md` 언어 전환·한/영 릴리즈 노트·배포 문서 동봉 동기화, `tests/test_i18n.py`) — `feat/i18n-ko-en`
 - [x] 릴리즈 워크플로우 3분할 (`release-windows.yml`, `release-macos-arm64.yml`, `release-macos-intel.yml` 독립 빌드·게시, 공용 `.github/release_notes_template.md`, 경합 안전 `scripts/publish_github_release.py`, 구형 `release.yml` 제거, `AGENTS.md`/`epson-release-cut` 동기화, `tests/test_publish_release.py`) — `feat/i18n-ko-en`
+- [x] `v0.7.0` 릴리즈 메타데이터·ChangeLog·한/영 README·3분할 워크플로우 기본 태그 동기화 (`release/v0.7.0`)

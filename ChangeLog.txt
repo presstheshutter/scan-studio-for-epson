@@ -1,5 +1,32 @@
 # ChangeLog — Scan Studio for Epson
 
+## [v0.7.0] - 2026-12-31
+
+### 단일 배포본 실시간 한/영 전환 (`KR | EN`) 및 로그·상태 즉시 재번역
+- `epson_studio/i18n.py`, `epson_studio/locales/ko.py`, `epson_studio/locales/en.py`, `epson_studio/gui/session_settings.py`
+  - 순수 Python 런타임 i18n 엔진 추가(최초 실행 시 OS 언어 자동 감지, 수동 전환 시 `QSettings` `ui/language` 저장, `languageChanged` 시그널 브로드캐스트).
+  - `LocalizedStr` 및 `retranslate_value()` 도입으로 언어 전환 시 중첩된 인자까지 보존·재렌더링.
+- `epson_studio/models.py`, `epson_studio/scanner.py`, `epson_studio/simulator.py`, `epson_studio/transport.py`, `epson_studio/gui/workers.py`, `epson_studio/gui/main_window.py`, `epson_studio/gui/scan_controls_panel.py`, `epson_studio/gui/develop_panel.py`, `epson_studio/gui/studio_widgets.py`
+  - 상단 우측 `KR | EN` 세그먼트 토글 추가(`btn_help` 우측 배치 유지) 및 전체 UI/다이얼로그/워커/스캐너/에러 로그 실시간 재번역(`retranslate_ui()`).
+  - `EpsonDiagnostic.status_key` 및 `FlatbedScanWorker` 원본 `LocalizedStr` 추적으로 새로고침 없이 상단 연결 상태 배지, Tab 1/2 하단 상태바, Tab 1/2 로그 박스 즉시 재번역(언어 전환 이력도 각 전환 시점의 대상 언어 `한국어`/`영어` 구분 유지).
+  - Tab 1 상단 액션 바 버튼 패딩·폭·폰트(`11px`) 컴팩트화로 영문 모드 잘림 완화, `IR v4` 체크박스 라벨 한/영 통일 및 Qt `&&` 니모닉 이스케이프 보정.
+
+### 영문 문서 및 한/영 공용 릴리즈 노트
+- `README_EN.md`, `README.md`, `.github/release_notes_template.md`, `build_exe.bat`
+  - `README_EN.md` 신규 작성 및 `README.md` 상단 언어 전환 링크·`KR | EN` 기능 안내 추가.
+  - 배포 번들에 `README_EN.md` 동봉 및 PyInstaller `--hidden-import`(`epson_studio.i18n`, `epson_studio.locales.ko`, `epson_studio.locales.en`) 동기화.
+
+### 3분할 독립 릴리즈 워크플로우
+- `.github/workflows/release-windows.yml`, `.github/workflows/release-macos-arm64.yml`, `.github/workflows/release-macos-intel.yml`, `scripts/publish_github_release.py`, `tests/test_publish_release.py`
+  - Windows x64(`windows-latest`), macOS Apple Silicon(`macos-latest`), macOS Intel(`macos-15-intel`) 3개 플랫폼을 독립 워크플로우로 분리해 완료 순서대로 동일 릴리즈에 첨부(구형 통합 `.github/workflows/release.yml` 제거).
+  - 공용 한/영 릴리즈 노트 템플릿(`.github/release_notes_template.md`) 및 경합 안전 게시 스크립트(`scripts/publish_github_release.py`) 도입.
+
+### 회귀 테스트
+- `tests/test_i18n.py`, `tests/test_publish_release.py` 추가 및 영문 CI 환경 로케일 고정 보강.
+- 기본 로케일 및 영문 로케일(`EPSON_STUDIO_LANG=en`) 각 `python -X faulthandler -m unittest discover -s tests`: **155건 전체 통과**.
+
+---
+
 ## [v0.6.0] - 2026-12-30
 
 ### 뉴트럴 그레이 플랫 UI 리디자인 · 단축키 전면 복구 · `?` 도움말

@@ -13,11 +13,11 @@ An independent open-source (`GPL-3.0-or-later`) 16-bit linear scanning, developi
 - **Neutral Grey Flat UI & Non-Destructive Film Development**: 16-bit 1-channel grayscale B&W negative scanning, E-6 positive black-floor alignment & dedicated tone curve (`gamma 1.14` + soft shadow toe), C-41 holder Color/Exposure Lock, **IR v4** omnidirectional dust & scratch restoration, Tab 2 Zero-Scroll Pro Lab (`AFTER | BEFORE | NEG | IR MASK`, `SPLIT` wipe, `Space`/`J` shortcuts, live RGB/L HUD, `Tab` Zen mode), **`Develop First` (Tab 2) disk-backed queue**, unified default save directory (`~/Pictures/ScanStudioForEpson`) across Windows/macOS, and the top-bar `?` shortcuts & tips dialog
 - **Instant Bilingual UI Toggle (`KR | EN`)**: Switch between Korean and English live inside a single binary without restarting (top-right `KR | EN` toggle; auto-detects OS language on first launch and remembers manual choice in `QSettings`; covers UI, dialogs, status messages, errors, and user-facing logs)
 
-## Downloads (v0.6.0)
-- **Windows Portable ZIP (Recommended):** `ScanStudioForEpson_v0.6.0_win64_portable.zip` — extract and run `ScanStudioForEpson_v0.6.0.exe` inside the folder (instant launch, fewer false-positive antivirus warnings)
-- **Windows Single Executable:** `ScanStudioForEpson_v0.6.0.exe` — PE ProductVersion `0.6.0.0`
-- **macOS Apple Silicon (M1–M4):** `ScanStudioForEpson_v0.6.0_macos_arm64.zip` — extract and run `ScanStudioForEpson.app`
-- **macOS Intel (x86_64, macOS 13+):** `ScanStudioForEpson_v0.6.0_macos_x86_64.zip` — extract and run `ScanStudioForEpson.app`
+## Downloads (v0.7.0)
+- **Windows Portable ZIP (Recommended):** `ScanStudioForEpson_v0.7.0_win64_portable.zip` — extract and run `ScanStudioForEpson_v0.7.0.exe` inside the folder (instant launch, fewer false-positive antivirus warnings)
+- **Windows Single Executable:** `ScanStudioForEpson_v0.7.0.exe` — PE ProductVersion `0.7.0.0`
+- **macOS Apple Silicon (M1–M4):** `ScanStudioForEpson_v0.7.0_macos_arm64.zip` — extract and run `ScanStudioForEpson.app`
+- **macOS Intel (x86_64, macOS 13+):** `ScanStudioForEpson_v0.7.0_macos_x86_64.zip` — extract and run `ScanStudioForEpson.app`
 
 > Note: Windows, Apple Silicon macOS, and Intel macOS packages are built by independent workflows and attached to the same release as each completes.
 

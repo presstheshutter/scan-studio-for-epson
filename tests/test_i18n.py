@@ -236,7 +236,7 @@ class TestI18nGuiLiveToggle(unittest.TestCase):
             finally:
                 fc_dlg.close()
 
-            about_html = build_about_html("Scan Studio for Epson", "0.6.0")
+            about_html = build_about_html("Scan Studio for Epson", "0.7.0")
             self.assertIsNone(_HANGUL_RE.search(about_html))
             self.assertIn("ko-fi.com/presstheshutter", about_html)
 

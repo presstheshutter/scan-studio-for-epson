@@ -13,11 +13,11 @@ Epson Perfection V700 / V750 / V800 / V850 (`GT-X900 / GT-X970 / GT-X980`) 평�
 - **뉴트럴 그레이 플랫 UI & 비파괴 필름 현상**: 흑백 네거티브 16-bit 1채널(Grayscale) 스캔, E-6 포지티브 암부 블랙 플로어 정렬·전용 톤 커브(`gamma 1.14` + 부드러운 shadow toe), C-41 홀더 컬러·노출 잠금, **IR v4** 전방향 먼지·스크래치 복원, Tab 2 제로스크롤 프로 랩(`AFTER|BEFORE|NEG|IR MASK`, `SPLIT`, `Space`/`J`, 실시간 RGB/L HUD, `Tab` Zen 모드), **`Tab 2 현상 후 저장` 디스크 백킹 큐**, Windows/macOS 공통 기본 저장 경로(`~/Pictures/ScanStudioForEpson`) 및 상단 `?` 단축키·팁 다이얼로그
 - **실시간 한/영 UI 전환 (`KR | EN`)**: 단일 배포본 안에서 재시작 없이 한국어·영어를 즉시 전환(상단 우측 `KR | EN` 토글, 최초 실행 시 OS 언어 자동 감지·이후 `QSettings` 기억, UI·다이얼로그·상태바·에러 및 사용자 로그 통합 지원)
 
-## 다운로드 (v0.6.0)
-- **Windows 포터블 ZIP (권장):** `ScanStudioForEpson_v0.6.0_win64_portable.zip` — 압축 해제 후 폴더 내 `ScanStudioForEpson_v0.6.0.exe` 실행 (즉시 실행 · 백신 오탐 최소화)
-- **Windows 단일 실행 파일:** `ScanStudioForEpson_v0.6.0.exe` — 파일 속성 제품 버전 `0.6.0.0`
-- **macOS Apple Silicon (M1~M4):** `ScanStudioForEpson_v0.6.0_macos_arm64.zip` — 압축 해제 후 `ScanStudioForEpson.app` 실행
-- **macOS Intel (x86_64, macOS 13+):** `ScanStudioForEpson_v0.6.0_macos_x86_64.zip` — 압축 해제 후 `ScanStudioForEpson.app` 실행
+## 다운로드 (v0.7.0)
+- **Windows 포터블 ZIP (권장):** `ScanStudioForEpson_v0.7.0_win64_portable.zip` — 압축 해제 후 폴더 내 `ScanStudioForEpson_v0.7.0.exe` 실행 (즉시 실행 · 백신 오탐 최소화)
+- **Windows 단일 실행 파일:** `ScanStudioForEpson_v0.7.0.exe` — 파일 속성 제품 버전 `0.7.0.0`
+- **macOS Apple Silicon (M1~M4):** `ScanStudioForEpson_v0.7.0_macos_arm64.zip` — 압축 해제 후 `ScanStudioForEpson.app` 실행
+- **macOS Intel (x86_64, macOS 13+):** `ScanStudioForEpson_v0.7.0_macos_x86_64.zip` — 압축 해제 후 `ScanStudioForEpson.app` 실행
 
 > 참고: Windows, macOS Apple Silicon, macOS Intel 빌드는 각각 독립 워크플로우로 빌드되어 완료되는 순서대로 동일 릴리즈에 첨부됩니다.
 
