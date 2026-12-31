@@ -9,6 +9,7 @@ from PyQt5.QtCore import QPointF, QRectF, Qt
 from PyQt5.QtGui import QColor, QFont, QPainter, QPainterPath, QPen
 from PyQt5.QtWidgets import QSizePolicy, QWidget
 
+from ..i18n import tr
 from .theme import BORDER_HAIRLINE, MONO_FONT, TEXT_DISABLED, TEXT_SECONDARY, UI_FONT
 
 
@@ -121,7 +122,7 @@ class HistogramWidget(QWidget):
         if not self._has_data or self._hist_luma is None:
             p.setPen(QColor(TEXT_DISABLED))
             p.setFont(QFont(UI_FONT, 9))
-            p.drawText(plot, Qt.AlignCenter, "히스토그램 데이터 없음")
+            p.drawText(plot, Qt.AlignCenter, tr("hist.no_data"))
             return
 
         if self._is_grayscale:

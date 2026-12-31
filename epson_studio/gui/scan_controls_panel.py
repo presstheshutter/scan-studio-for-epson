@@ -27,6 +27,7 @@ from PyQt5.QtWidgets import (
 
 from ..esci2 import EpsonOpticsInfo
 from ..frame_geometry import extract_overview_frame_crop
+from ..i18n import tr
 from ..models import FrameBox, ScanResult
 from ..processing import RenderParams, _is_positive_film, develop_overview_preview, extract_strip_calibration
 from ..view_transform import format_view_orientation_summary, normalize_view_rotation_deg
@@ -63,7 +64,7 @@ class ScannerToolbarWidget(QFrame):
         title.setStyleSheet(f"color: {TEXT_PRIMARY}; border: none;")
         tb.addWidget(title)
 
-        self.lbl_status = QLabel("● 미연결")
+        self.lbl_status = QLabel(tr("toolbar.status_disconnected"))
         self.lbl_status.setStyleSheet(f"color: {TEXT_SECONDARY}; border: none; font-weight: bold; font-size: 11px;")
         tb.addWidget(self.lbl_status)
 
@@ -73,43 +74,65 @@ class ScannerToolbarWidget(QFrame):
         self.combo_scanner.setMaximumWidth(260)
         tb.addWidget(self.combo_scanner)
 
-        self.btn_refresh = QPushButton("새로고침")
+        self.btn_refresh = QPushButton(tr("toolbar.refresh"))
         self.btn_refresh.setStyleSheet("padding: 3px 7px; font-size: 11px;")
         tb.addWidget(self.btn_refresh)
 
-        self.chk_sim = QCheckBox("시뮬레이션")
+        self.chk_sim = QCheckBox(tr("toolbar.simulation"))
         self.chk_sim.setStyleSheet("font-size: 11px;")
         tb.addWidget(self.chk_sim)
 
         tb.addStretch(1)
         self.tab_switcher = SegmentedButtonBar(
-            [("1. 평판 TPU", "0"), ("2. 프레임 현상", "1")],
+            [(tr("toolbar.tab1_short"), "0"), (tr("toolbar.tab2_short"), "1")],
             parent=self,
         )
         tb.addWidget(self.tab_switcher)
         tb.addStretch(1)
 
-        self.btn_zen = QPushButton("Zen (Tab)")
+        self.btn_zen = QPushButton(tr("toolbar.zen"))
         self.btn_zen.setCheckable(True)
         self.btn_zen.setFocusPolicy(Qt.NoFocus)
-        self.btn_zen.setToolTip("좌/우 패널을 모두 접어 캔버스만 표시합니다 (Tab)")
+        self.btn_zen.setToolTip(tr("toolbar.zen_tip"))
         self.btn_zen.setStyleSheet("padding: 3px 8px; font-size: 11px;")
         tb.addWidget(self.btn_zen)
 
-        self.btn_connect = QPushButton("연결 / 진단")
+        self.btn_connect = QPushButton(tr("toolbar.connect"))
         self.btn_connect.setStyleSheet("padding: 3px 8px; font-size: 11px;")
         tb.addWidget(self.btn_connect)
 
-        self.btn_about = QPushButton("정보")
+        self.btn_about = QPushButton(tr("toolbar.about"))
         self.btn_about.setStyleSheet("padding: 3px 8px; font-size: 11px;")
         tb.addWidget(self.btn_about)
 
         self.btn_help = QPushButton("?")
         self.btn_help.setFixedWidth(26)
         self.btn_help.setFocusPolicy(Qt.NoFocus)
-        self.btn_help.setToolTip("단축키 및 숨은 사용 팁 보기")
+        self.btn_help.setToolTip(tr("toolbar.help_tip"))
         self.btn_help.setStyleSheet("padding: 3px 0px; font-size: 12px; font-weight: bold;")
         tb.addWidget(self.btn_help)
+
+        # Keep lang_toggle strictly AFTER btn_help so btn_help stays right next to btn_about.
+        self.lang_toggle = SegmentedButtonBar(
+            [("KR", "ko"), ("EN", "en")],
+            parent=self,
+        )
+        self.lang_toggle.setToolTip(tr("toolbar.lang_tip"))
+        tb.addWidget(self.lang_toggle)
+
+    def set_language_value(self, lang: str) -> None:
+        self.lang_toggle.set_value(str(lang or "ko"), emit=False)
+
+    def retranslate_ui(self) -> None:
+        self.btn_refresh.setText(tr("toolbar.refresh"))
+        self.chk_sim.setText(tr("toolbar.simulation"))
+        self.tab_switcher.set_labels({"0": tr("toolbar.tab1_short"), "1": tr("toolbar.tab2_short")})
+        self.btn_zen.setText(tr("toolbar.zen"))
+        self.btn_zen.setToolTip(tr("toolbar.zen_tip"))
+        self.btn_connect.setText(tr("toolbar.connect"))
+        self.btn_about.setText(tr("toolbar.about"))
+        self.btn_help.setToolTip(tr("toolbar.help_tip"))
+        self.lang_toggle.setToolTip(tr("toolbar.lang_tip"))
 
     def set_busy(self, busy: bool) -> None:
         for w in (self.btn_connect, self.chk_sim, self.combo_scanner):
@@ -119,6 +142,17 @@ class ScannerToolbarWidget(QFrame):
 class FlatbedActionBarWidget(QWidget):
     """Top action & holder-preset row for Tab 1 (Flatbed TPU Preview)."""
 
+    PRESET_KEYS: tuple[str, ...] = (
+        "v700_35mm_12",
+        "v700_120_6x45",
+        "v700_120_6x6",
+        "v700_120_6x7",
+        "v700_120_6x9",
+        "v700_120_6x10",
+        "v700_4x5_2",
+        "v700_slide_12",
+    )
+    # Backward-compatible class metadata referenced by legacy callers/tests.
     PRESETS: tuple[tuple[str, str], ...] = (
         ("35mm 12컷", "v700_35mm_12"),
         ("120 6×4.5", "v700_120_6x45"),
@@ -142,74 +176,77 @@ class FlatbedActionBarWidget(QWidget):
 
     def __init__(self, on_preset, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
+        self._is_tpu1 = True
+        self._last_rot_deg = 270
+        self._last_flip_h = False
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(4)
 
         row1 = QHBoxLayout()
         row1.setContentsMargins(0, 0, 0, 0)
-        row1.setSpacing(6)
-        self.btn_overview = QPushButton("평판 전체 프리뷰")
+        row1.setSpacing(4)
+        self.btn_overview = QPushButton(tr("action.overview"))
         self.btn_overview.setObjectName("primaryBtn")
-        self.btn_overview.setToolTip("선택한 해상도로 평판 전체 프리뷰를 스캔합니다.")
+        self.btn_overview.setStyleSheet("padding: 3px 6px; font-size: 11px;")
+        self.btn_overview.setToolTip(tr("action.overview_tip"))
         self.combo_overview_dpi = QComboBox()
-        self.combo_overview_dpi.addItem("150 DPI (빠름)", 150)
-        self.combo_overview_dpi.addItem("300 DPI (정밀)", 300)
-        self.combo_overview_dpi.addItem("600 DPI (초정밀)", 600)
-        self.combo_overview_dpi.setFixedWidth(116)
-        self.combo_overview_dpi.setToolTip("프리뷰 스캔 해상도 (150: 빠름 · 300: 정밀 · 600: 초정밀)")
-        self.btn_focus_cal = QPushButton("포커스 캘리브레이션")
+        self.combo_overview_dpi.addItem(tr("action.ov_dpi_150"), 150)
+        self.combo_overview_dpi.addItem(tr("action.ov_dpi_300"), 300)
+        self.combo_overview_dpi.addItem(tr("action.ov_dpi_600"), 600)
+        self.combo_overview_dpi.setFixedWidth(108)
+        self.combo_overview_dpi.setStyleSheet("font-size: 11px;")
+        self.combo_overview_dpi.setToolTip(tr("action.ov_dpi_tip"))
+        self.btn_focus_cal = QPushButton(tr("action.focus_cal"))
+        self.btn_focus_cal.setStyleSheet("padding: 3px 6px; font-size: 11px;")
         self._busy = False
         self._focus_cal_supported = True
-        self.btn_focus_cal.setToolTip("TPU1 필름 홀더(6400 DPI 렌즈)의 최적 초점 높이를 측정합니다.")
-        self.btn_auto_fit = QPushButton("프레임 경계 자동 맞춤")
-        self.btn_auto_fit.setToolTip(
-            "프리뷰의 어두운 홀더/필름 경계를 감지해 프레임 크기를 자동으로 맞춥니다.\n"
-            "기본: 전체 프레임(다중 선택 시 선택 프레임만) · Shift+클릭: 선택 프레임만 맞춤"
-        )
-        lbl_inset = QLabel("여백:")
-        lbl_inset.setStyleSheet(f"color: {TEXT_SECONDARY}; border: none; font-size: 11px;")
+        self.btn_focus_cal.setToolTip(tr("action.focus_cal_tip_tpu1"))
+        self.btn_auto_fit = QPushButton(tr("action.auto_fit"))
+        self.btn_auto_fit.setStyleSheet("padding: 3px 6px; font-size: 11px;")
+        self.btn_auto_fit.setToolTip(tr("action.auto_fit_tip"))
+        self._lbl_inset = QLabel(tr("action.inset_label"))
+        self._lbl_inset.setStyleSheet(f"color: {TEXT_SECONDARY}; border: none; font-size: 11px;")
         self.spin_auto_fit_inset = QDoubleSpinBox()
         self.spin_auto_fit_inset.setRange(0.0, 3.0)
         self.spin_auto_fit_inset.setSingleStep(0.1)
         self.spin_auto_fit_inset.setDecimals(1)
         self.spin_auto_fit_inset.setValue(0.4)
         self.spin_auto_fit_inset.setSuffix(" mm")
-        self.spin_auto_fit_inset.setFixedWidth(74)
-        self.spin_auto_fit_inset.setToolTip("감지된 경계에서 안쪽으로 들어와 맞추는 안전 여백(mm)")
+        self.spin_auto_fit_inset.setFixedWidth(64)
+        self.spin_auto_fit_inset.setToolTip(tr("action.inset_tip"))
 
         # Hidden backward-compatible shim for legacy callers referencing btn_landscape
-        self.btn_landscape = QPushButton("가로 보기", self)
+        self.btn_landscape = QPushButton(tr("action.landscape"), self)
         self.btn_landscape.setCheckable(True)
         self.btn_landscape.setChecked(True)
         self.btn_landscape.setVisible(False)
 
-        # Compact 4-button D4 view orientation group (↺ 90° / ↻ 90° / ⇄ 좌우 / ⇅ 상하)
+        # Compact 4-button D4 view orientation group (↺ 90° / ↻ 90° / ⇄ Flip H / ⇅ Flip V)
         self.btn_rot_ccw = QPushButton("↺ 90°")
         self.btn_rot_ccw.setStyleSheet("padding: 3px 6px; font-size: 11px;")
-        self.btn_rot_ccw.setToolTip("현재 보기 기준으로 반시계 90° 회전 (프레임 번호 유지)")
+        self.btn_rot_ccw.setToolTip(tr("action.rot_ccw_tip"))
         self.btn_rot_cw = QPushButton("↻ 90°")
         self.btn_rot_cw.setStyleSheet("padding: 3px 6px; font-size: 11px;")
-        self.btn_rot_cw.setToolTip("현재 보기 기준으로 시계 90° 회전 (프레임 번호 유지)")
-        self.btn_flip_h = QPushButton("⇄ 좌우")
+        self.btn_rot_cw.setToolTip(tr("action.rot_cw_tip"))
+        self.btn_flip_h = QPushButton(tr("action.flip_h"))
         self.btn_flip_h.setCheckable(True)
         self.btn_flip_h.setChecked(False)
         self.btn_flip_h.setStyleSheet("padding: 3px 6px; font-size: 11px;")
-        self.btn_flip_h.setToolTip(
-            "유제면이 위로 향하게 ANR 글라스로 눌러 스캔할 때 프리뷰·현상·자동 저장 결과를 좌우 반전합니다. (소스별 기억)"
-        )
-        self.btn_flip_v = QPushButton("⇅ 상하")
+        self.btn_flip_h.setToolTip(tr("action.flip_h_tip"))
+        self.btn_flip_v = QPushButton(tr("action.flip_v"))
         self.btn_flip_v.setStyleSheet("padding: 3px 6px; font-size: 11px;")
-        self.btn_flip_v.setToolTip("현재 보기 기준으로 상하 반전 (180° + 좌우 반전으로 환원, 프레임 번호 유지)")
+        self.btn_flip_v.setToolTip(tr("action.flip_v_tip"))
 
-        self.chk_overview_dev = QCheckBox("네거티브 반전 프리뷰")
+        self.chk_overview_dev = QCheckBox(tr("action.overview_dev"))
+        self.chk_overview_dev.setStyleSheet("font-size: 11px;")
         self.chk_overview_dev.setChecked(True)
         for w in (
             self.btn_overview,
             self.combo_overview_dpi,
             self.btn_focus_cal,
             self.btn_auto_fit,
-            lbl_inset,
+            self._lbl_inset,
             self.spin_auto_fit_inset,
             self.btn_rot_ccw,
             self.btn_rot_cw,
@@ -219,14 +256,17 @@ class FlatbedActionBarWidget(QWidget):
         ):
             row1.addWidget(w)
         self.btn_zoom_out = QPushButton("-")
-        self.btn_zoom_out.setFixedWidth(28)
-        self.btn_zoom_out.setToolTip("축소 (Ctrl+휠)")
+        self.btn_zoom_out.setFixedWidth(24)
+        self.btn_zoom_out.setStyleSheet("padding: 3px 0px; font-size: 11px;")
+        self.btn_zoom_out.setToolTip(tr("action.zoom_out_tip"))
         self.btn_zoom_reset = QPushButton("100%")
-        self.btn_zoom_reset.setFixedWidth(48)
-        self.btn_zoom_reset.setToolTip("원래 크기로 맞추기")
+        self.btn_zoom_reset.setFixedWidth(42)
+        self.btn_zoom_reset.setStyleSheet("padding: 3px 0px; font-size: 11px;")
+        self.btn_zoom_reset.setToolTip(tr("action.zoom_reset_tip"))
         self.btn_zoom_in = QPushButton("+")
-        self.btn_zoom_in.setFixedWidth(28)
-        self.btn_zoom_in.setToolTip("확대 (Ctrl+휠)")
+        self.btn_zoom_in.setFixedWidth(24)
+        self.btn_zoom_in.setStyleSheet("padding: 3px 0px; font-size: 11px;")
+        self.btn_zoom_in.setToolTip(tr("action.zoom_in_tip"))
         for w in (self.btn_zoom_out, self.btn_zoom_reset, self.btn_zoom_in):
             row1.addWidget(w)
         row1.addStretch(1)
@@ -234,43 +274,57 @@ class FlatbedActionBarWidget(QWidget):
 
         row2 = QHBoxLayout()
         row2.setContentsMargins(0, 0, 0, 0)
-        row2.setSpacing(6)
-        lbl_preset = QLabel("홀더 프리셋:")
-        lbl_preset.setStyleSheet(f"color: {TEXT_SECONDARY}; border: none; font-size: 11px;")
-        row2.addWidget(lbl_preset)
+        row2.setSpacing(4)
+        self._lbl_preset = QLabel(tr("action.preset_label"))
+        self._lbl_preset.setStyleSheet(f"color: {TEXT_SECONDARY}; border: none; font-size: 11px;")
+        row2.addWidget(self._lbl_preset)
         self.preset_buttons: dict[str, QPushButton] = {}
-        for lbl, key in self.PRESETS:
+        for key in self.PRESET_KEYS:
+            lbl = tr(f"preset.narrow.{key}")
             btn = QPushButton(lbl)
-            btn.setToolTip(f"{lbl} 홀더 프레임 배치 불러오기")
+            btn.setStyleSheet("padding: 2px 5px; font-size: 11px;")
+            btn.setToolTip(tr("action.preset_tip_holder", label=lbl))
             btn.clicked.connect(lambda _=False, k=key: on_preset(k))
             self.preset_buttons[key] = btn
             row2.addWidget(btn)
-        self.btn_custom_grid = QPushButton("커스텀 격자...")
-        self.btn_custom_grid.setStyleSheet("padding: 3px 8px; font-size: 11px;")
-        self.btn_custom_grid.setToolTip("필름 규격과 열×행 수량을 지정해 커스텀 프레임 격자를 일괄 생성합니다.")
+        self.btn_custom_grid = QPushButton(tr("action.custom_grid"))
+        self.btn_custom_grid.setStyleSheet("padding: 2px 5px; font-size: 11px;")
+        self.btn_custom_grid.setToolTip(tr("action.custom_grid_tip"))
         row2.addWidget(self.btn_custom_grid)
-        self.chk_auto_fit_after_overview = QCheckBox("프리뷰 후 자동 맞춤")
+        self.chk_auto_fit_after_overview = QCheckBox(tr("action.auto_fit_after_overview"))
+        self.chk_auto_fit_after_overview.setStyleSheet("font-size: 11px;")
         self.chk_auto_fit_after_overview.setChecked(False)
-        self.chk_auto_fit_after_overview.setToolTip(
-            "평판 전체 프리뷰 스캔 완료 직후 현재 프레임들의 경계를 자동으로 맞춥니다."
-        )
+        self.chk_auto_fit_after_overview.setToolTip(tr("action.auto_fit_after_overview_tip"))
         row2.addWidget(self.chk_auto_fit_after_overview)
         row2.addStretch(1)
         outer.addLayout(row2)
 
+    def _refresh_preset_buttons(self) -> None:
+        prefix = "preset.narrow" if self._is_tpu1 else "preset.wide"
+        tip_key = "action.preset_tip_holder" if self._is_tpu1 else "action.preset_tip_wide"
+        for key in self.PRESET_KEYS:
+            btn = self.preset_buttons.get(key)
+            if btn is None:
+                continue
+            lbl = tr(f"{prefix}.{key}")
+            btn.setText(lbl)
+            btn.setToolTip(tr(tip_key, label=lbl))
+
     def set_orientation_state(self, rot_deg: int, flip_h: bool) -> None:
         r = normalize_view_rotation_deg(rot_deg)
         fh = bool(flip_h)
+        self._last_rot_deg = r
+        self._last_flip_h = fh
         summary = format_view_orientation_summary(r, fh)
         with QSignalBlocker(self.btn_flip_h):
             self.btn_flip_h.setChecked(fh)
         with QSignalBlocker(self.btn_landscape):
             self.btn_landscape.setChecked(r in (90, 270))
-        self.btn_landscape.setText("가로 보기" if r in (90, 270) else "세로 보기")
-        self.btn_rot_ccw.setToolTip(f"반시계 90° 회전 · 현재: {summary}")
-        self.btn_rot_cw.setToolTip(f"시계 90° 회전 · 현재: {summary}")
-        self.btn_flip_h.setToolTip(f"좌우 반전 (소스별 기억) · 현재: {summary}")
-        self.btn_flip_v.setToolTip(f"상하 반전 (180° + 좌우반전) · 현재: {summary}")
+        self.btn_landscape.setText(tr("action.landscape") if r in (90, 270) else tr("action.portrait"))
+        self.btn_rot_ccw.setToolTip(tr("action.rot_ccw_tip_cur", summary=summary))
+        self.btn_rot_cw.setToolTip(tr("action.rot_cw_tip_cur", summary=summary))
+        self.btn_flip_h.setToolTip(tr("action.flip_h_tip_cur", summary=summary))
+        self.btn_flip_v.setToolTip(tr("action.flip_v_tip_cur", summary=summary))
 
     def set_busy(self, busy: bool) -> None:
         self._busy = bool(busy)
@@ -284,20 +338,48 @@ class FlatbedActionBarWidget(QWidget):
 
     def apply_source_optics(self, optics: EpsonOpticsInfo) -> None:
         is_tpu1 = str(optics.option_unit or "tpu").strip().lower() == "tpu"
+        self._is_tpu1 = is_tpu1
         self._focus_cal_supported = is_tpu1
         self.btn_focus_cal.setEnabled((not self._busy) and self._focus_cal_supported)
         self.btn_focus_cal.setToolTip(
-            "TPU1 필름 홀더(6400 DPI 렌즈)의 최적 초점 높이를 측정합니다."
+            tr("action.focus_cal_tip_tpu1")
             if self._focus_cal_supported
-            else "홀더 높이 포커스 캘리브레이션은 TPU1 필름 홀더 모드(6400 DPI 렌즈)에서만 지원됩니다."
+            else tr("action.focus_cal_tip_unsupported")
         )
-        for base_lbl, key in self.PRESETS:
-            btn = self.preset_buttons.get(key)
-            if btn is None:
-                continue
-            lbl = base_lbl if is_tpu1 else self.WIDE_PRESET_LABELS.get(key, base_lbl)
-            btn.setText(lbl)
-            btn.setToolTip(f"{lbl} {'홀더' if is_tpu1 else '광폭 2열'} 프레임 배치 불러오기")
+        self._refresh_preset_buttons()
+
+    def retranslate_ui(self) -> None:
+        self.btn_overview.setText(tr("action.overview"))
+        self.btn_overview.setToolTip(tr("action.overview_tip"))
+        dpi_keys = {150: "action.ov_dpi_150", 300: "action.ov_dpi_300", 600: "action.ov_dpi_600"}
+        for i in range(self.combo_overview_dpi.count()):
+            val = int(self.combo_overview_dpi.itemData(i) or 0)
+            if val in dpi_keys:
+                self.combo_overview_dpi.setItemText(i, tr(dpi_keys[val]))
+        self.combo_overview_dpi.setToolTip(tr("action.ov_dpi_tip"))
+        self.btn_focus_cal.setText(tr("action.focus_cal"))
+        self.btn_focus_cal.setToolTip(
+            tr("action.focus_cal_tip_tpu1")
+            if self._focus_cal_supported
+            else tr("action.focus_cal_tip_unsupported")
+        )
+        self.btn_auto_fit.setText(tr("action.auto_fit"))
+        self.btn_auto_fit.setToolTip(tr("action.auto_fit_tip"))
+        self._lbl_inset.setText(tr("action.inset_label"))
+        self.spin_auto_fit_inset.setToolTip(tr("action.inset_tip"))
+        self.btn_flip_h.setText(tr("action.flip_h"))
+        self.btn_flip_v.setText(tr("action.flip_v"))
+        self.chk_overview_dev.setText(tr("action.overview_dev"))
+        self.btn_zoom_out.setToolTip(tr("action.zoom_out_tip"))
+        self.btn_zoom_reset.setToolTip(tr("action.zoom_reset_tip"))
+        self.btn_zoom_in.setToolTip(tr("action.zoom_in_tip"))
+        self._lbl_preset.setText(tr("action.preset_label"))
+        self._refresh_preset_buttons()
+        self.btn_custom_grid.setText(tr("action.custom_grid"))
+        self.btn_custom_grid.setToolTip(tr("action.custom_grid_tip"))
+        self.chk_auto_fit_after_overview.setText(tr("action.auto_fit_after_overview"))
+        self.chk_auto_fit_after_overview.setToolTip(tr("action.auto_fit_after_overview_tip"))
+        self.set_orientation_state(self._last_rot_deg, self._last_flip_h)
 
 
 class ScanControlsPanel(QWidget):
@@ -313,6 +395,8 @@ class ScanControlsPanel(QWidget):
         self._build_ui(initial_output_dir, settings)
 
     def _build_ui(self, initial_output_dir: str, settings: Optional[QSettings]) -> None:
+        self._supports_ir = True
+        self._is_default_status = True
         self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Expanding)
         self.setMinimumWidth(TAB1_LEFT_MIN_WIDTH)
         self.setStyleSheet(f"ScanControlsPanel {{ background-color: {BG_PANEL}; }}")
@@ -320,39 +404,42 @@ class ScanControlsPanel(QWidget):
         lay.setContentsMargins(6, 6, 6, 6)
         lay.setSpacing(6)
 
-        grp_scan = QGroupBox("스캔 설정")
-        grp_scan.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
-        f_scan = QFormLayout(grp_scan)
+        self._grp_scan = QGroupBox(tr("scan.group_title"))
+        self._grp_scan.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        f_scan = QFormLayout(self._grp_scan)
         f_scan.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
 
         self.combo_source = QComboBox()
-        self.combo_source.addItem("TPU1 필름 홀더 (6400 DPI · 초점 ~3.0mm)", "tpu")
-        self.combo_source.addItem("TPU2 8×10 글래스 (4800 DPI · 초점 0.0mm)", "tpu2")
-        self.combo_source.addItem("평판 반사 원고 (4800 DPI · 초점 0.0mm)", "flatbed")
-        f_scan.addRow("스캔 소스:", self.combo_source)
+        self.combo_source.addItem(tr("scan.source_tpu"), "tpu")
+        self.combo_source.addItem(tr("scan.source_tpu2"), "tpu2")
+        self.combo_source.addItem(tr("scan.source_flatbed"), "flatbed")
+        self._lbl_source = QLabel(tr("scan.source_label"))
+        f_scan.addRow(self._lbl_source, self.combo_source)
 
         self.combo_film = QComboBox()
-        self.combo_film.addItem("컬러 네거티브 (C-41)", "color_negative")
-        self.combo_film.addItem("흑백 네거티브 (B&W)", "bw_negative")
-        self.combo_film.addItem("포지티브 슬라이드 (E-6)", "positive")
-        f_scan.addRow("필름 종류:", self.combo_film)
+        self.combo_film.addItem(tr("scan.film_color_neg"), "color_negative")
+        self.combo_film.addItem(tr("scan.film_bw_neg"), "bw_negative")
+        self.combo_film.addItem(tr("scan.film_positive"), "positive")
+        self._lbl_film = QLabel(tr("scan.film_label"))
+        f_scan.addRow(self._lbl_film, self.combo_film)
 
         self.combo_dpi = QComboBox()
         for d in (300, 600, 1200, 2400, 3200, 4800, 6400):
-            self.combo_dpi.addItem(f"{d} DPI" + (" (최대 광학)" if d == 6400 else ""), d)
+            self.combo_dpi.addItem(tr("scan.dpi_max_optical", dpi=d) if d == 6400 else f"{d} DPI", d)
         self.combo_dpi.setCurrentIndex(self.combo_dpi.findData(2400))
-        f_scan.addRow("해상도:", self.combo_dpi)
+        self._lbl_dpi = QLabel(tr("scan.dpi_label"))
+        f_scan.addRow(self._lbl_dpi, self.combo_dpi)
 
         for combo in (self.combo_source, self.combo_film, self.combo_dpi):
             combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
             combo.setMinimumContentsLength(10)
             combo.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
 
-        self.chk_ir = QCheckBox("IR 적외선 동시 스캔 (먼지·스크래치 복원)")
+        self.chk_ir = QCheckBox(tr("scan.chk_ir"))
         self.chk_ir.setChecked(True)
         self.chk_ir.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
         f_scan.addRow(self.chk_ir)
-        lay.addWidget(grp_scan)
+        lay.addWidget(self._grp_scan)
 
         self.export_group = ExportSettingsGroup(initial_output_dir, settings=settings, parent=self)
         self.combo_fmt = self.export_group.combo_fmt
@@ -363,23 +450,20 @@ class ScanControlsPanel(QWidget):
         lay.addWidget(self.export_group)
 
         self.workflow_mode_bar = SegmentedButtonBar(
-            [("스캔 즉시 저장", "immediate"), ("Tab 2 현상 후 저장", "develop_first")],
+            [(tr("scan.wf_immediate"), "immediate"), (tr("scan.wf_develop_first"), "develop_first")],
             parent=self,
         )
-        self.workflow_mode_bar.setToolTip(
-            "스캔 즉시 저장: 스캔 직후 출력 폴더에 바로 저장\n"
-            "Tab 2 현상 후 저장: 임시 디스크 큐에 원본 보관 후 Tab 2에서 현상·일괄 저장"
-        )
+        self.workflow_mode_bar.setToolTip(tr("scan.wf_tip"))
         lay.addWidget(self.workflow_mode_bar)
 
-        self.btn_scan_single = QPushButton("선택 프레임 스캔")
+        self.btn_scan_single = QPushButton(tr("scan.btn_single"))
         lay.addWidget(self.btn_scan_single)
 
-        self.btn_scan_batch = QPushButton("체크된 프레임 일괄 스캔")
+        self.btn_scan_batch = QPushButton(tr("scan.btn_batch"))
         self.btn_scan_batch.setObjectName("primaryBtn")
         lay.addWidget(self.btn_scan_batch)
 
-        self.btn_cancel = QPushButton("작업 중단")
+        self.btn_cancel = QPushButton(tr("scan.btn_cancel"))
         self.btn_cancel.setEnabled(False)
         lay.addWidget(self.btn_cancel)
 
@@ -387,7 +471,7 @@ class ScanControlsPanel(QWidget):
         self.progress.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
         self.progress.setMinimumWidth(0)
         lay.addWidget(self.progress)
-        self.lbl_prog = ElidedLabel("대기 중")
+        self.lbl_prog = ElidedLabel(tr("common.idle"))
         lay.addWidget(self.lbl_prog)
 
         self.log_box = QPlainTextEdit()
@@ -399,6 +483,51 @@ class ScanControlsPanel(QWidget):
         self.log_box.setMinimumWidth(0)
         lay.addWidget(self.log_box, stretch=1)
 
+    def set_status_text(self, msg: str) -> None:
+        self._is_default_status = False
+        self.lbl_prog.setText(str(msg or ""))
+
+    def retranslate_ui(self) -> None:
+        self._grp_scan.setTitle(tr("scan.group_title"))
+        self._lbl_source.setText(tr("scan.source_label"))
+        self._lbl_film.setText(tr("scan.film_label"))
+        self._lbl_dpi.setText(tr("scan.dpi_label"))
+
+        src_keys = {"tpu": "scan.source_tpu", "tpu2": "scan.source_tpu2", "flatbed": "scan.source_flatbed"}
+        for i in range(self.combo_source.count()):
+            k = src_keys.get(str(self.combo_source.itemData(i) or ""))
+            if k:
+                self.combo_source.setItemText(i, tr(k))
+
+        film_keys = {
+            "color_negative": "scan.film_color_neg",
+            "bw_negative": "scan.film_bw_neg",
+            "positive": "scan.film_positive",
+        }
+        for i in range(self.combo_film.count()):
+            k = film_keys.get(str(self.combo_film.itemData(i) or ""))
+            if k:
+                self.combo_film.setItemText(i, tr(k))
+
+        for i in range(self.combo_dpi.count()):
+            d = int(self.combo_dpi.itemData(i) or 0)
+            self.combo_dpi.setItemText(i, tr("scan.dpi_max_optical", dpi=d) if d == 6400 else f"{d} DPI")
+
+        self.chk_ir.setText(tr("scan.chk_ir"))
+        self.chk_ir.setToolTip(
+            tr("scan.ir_tip_supported") if self._supports_ir else tr("scan.ir_tip_unsupported")
+        )
+        self.export_group.retranslate_ui()
+        self.workflow_mode_bar.set_labels(
+            {"immediate": tr("scan.wf_immediate"), "develop_first": tr("scan.wf_develop_first")}
+        )
+        self.workflow_mode_bar.setToolTip(tr("scan.wf_tip"))
+        self.btn_scan_single.setText(tr("scan.btn_single"))
+        self.btn_scan_batch.setText(tr("scan.btn_batch"))
+        self.btn_cancel.setText(tr("scan.btn_cancel"))
+        if self._is_default_status:
+            self.lbl_prog.setText(tr("common.idle"))
+
     def set_busy(self, busy: bool) -> None:
         for w in (self.btn_scan_single, self.btn_scan_batch, self.combo_source, self.workflow_mode_bar):
             w.setEnabled(not busy)
@@ -406,6 +535,7 @@ class ScanControlsPanel(QWidget):
 
     def apply_source_optics(self, optics: EpsonOpticsInfo) -> None:
         """Restrict DPI choices and IR availability to match the selected dual-lens optical path."""
+        self._supports_ir = bool(optics.supports_ir)
         max_dpi = int(optics.lens_optical_dpi)
         model = self.combo_dpi.model()
         highest_valid_idx = 0
@@ -423,17 +553,13 @@ class ScanControlsPanel(QWidget):
         if cur_dpi > max_dpi:
             self.combo_dpi.setCurrentIndex(highest_valid_idx)
 
-        if not optics.supports_ir:
+        if not self._supports_ir:
             self.chk_ir.setChecked(False)
             self.chk_ir.setEnabled(False)
-            self.chk_ir.setToolTip(
-                "하드웨어 IR 먼지·스크래치 복원은 TPU1 필름 홀더 모드(6400 DPI 렌즈)에서만 지원됩니다."
-            )
+            self.chk_ir.setToolTip(tr("scan.ir_tip_unsupported"))
         else:
             self.chk_ir.setEnabled(True)
-            self.chk_ir.setToolTip(
-                "TPU1 하드웨어 적외선(IR) 패스로 먼지·스크래치를 탐지·복원합니다. (은염 흑백 필름 제외)"
-            )
+            self.chk_ir.setToolTip(tr("scan.ir_tip_supported"))
 
 
 def build_overview_display_raw(
@@ -548,7 +674,7 @@ def extract_holder_calibration(
 
 def format_frame_list_label(box: FrameBox, scanned: bool, params: Optional[RenderParams]) -> str:
     """Format a compact Tab 1 frame list row with geometry, scan status, rotation, and CMY·D."""
-    status = "스캔됨" if scanned else "미스캔"
+    status = tr("frame_list.status_scanned") if scanned else tr("frame_list.status_unscanned")
     tags: list[str] = []
     box_rot = float(getattr(box, "rotation_deg", 0.0) or 0.0)
     if abs(box_rot) >= 0.05:
@@ -616,7 +742,7 @@ def populate_scanner_combo(combo: QComboBox, devices: list[Any]) -> None:
         for d in devices:
             combo.addItem(d.display_label(), d)
     else:
-        combo.addItem("연결된 Epson 스캐너 없음", None)
+        combo.addItem(tr("toolbar.no_scanner"), None)
     combo.blockSignals(False)
 
 
@@ -705,9 +831,8 @@ def open_focus_calibration_dialog(
 
         QMessageBox.information(
             parent,
-            "포커스 캘리브레이션 안내",
-            "홀더 높이 포커스 캘리브레이션은 'TPU1 필름 홀더(6400 DPI 렌즈)' 모드 전용입니다.\n"
-            "유리면 밀착(TPU2 8x10) 및 평판 반사 원고 모드는 유리면(0.0 mm) 고정 초점을 사용합니다.",
+            tr("focus_cal.unsupported_title"),
+            tr("focus_cal.unsupported_body"),
         )
         return
 
@@ -733,24 +858,7 @@ def open_focus_calibration_dialog(
 
 def build_about_html(app_name: str, version: str) -> str:
     """Return rich-text HTML body for the About dialog including GitHub and Ko-fi links."""
-    return (
-        f"<p><b>{app_name} v{version}</b></p>"
-        "<p>Epson Perfection V700 / V750 / V800 / V850 "
-        "(GT-X900 / GT-X970 / GT-X980) 평판 필름 스캐너용 오픈소스 스캔·현상 프로그램입니다.<br>"
-        "라이선스: <code>GPL-3.0-or-later</code></p>"
-        "<p>"
-        '• <b>GitHub:</b> <a href="https://github.com/presstheshutter/scan-studio-for-epson" '
-        'style="color:#93c5fd;">github.com/presstheshutter/scan-studio-for-epson</a><br>'
-        '• <b>버그 제보 (Issues):</b> <a href="https://github.com/presstheshutter/scan-studio-for-epson/issues" '
-        'style="color:#93c5fd;">github.com/presstheshutter/scan-studio-for-epson/issues</a><br>'
-        '• <b>자발적 후원 (Ko-fi):</b> <a href="https://ko-fi.com/presstheshutter" '
-        'style="color:#93c5fd;">ko-fi.com/presstheshutter</a>'
-        "</p>"
-        '<p style="color:#9a9a9a;">'
-        "※ 본 프로젝트는 여가 시간에 유지보수하는 독립 오픈소스 소프트웨어(AS-IS)이며, "
-        "제조사명(Epson 등)은 하드웨어 호환성 식별 목적으로만 사용됩니다."
-        "</p>"
-    )
+    return tr("about.html", app_name=app_name, version=version)
 
 
 def show_about_dialog(parent: Optional[QWidget], app_name: str, version: str) -> None:
@@ -759,7 +867,7 @@ def show_about_dialog(parent: Optional[QWidget], app_name: str, version: str) ->
 
     box = QMessageBox(parent)
     box.setIcon(QMessageBox.Information)
-    box.setWindowTitle(f"정보 — {app_name}")
+    box.setWindowTitle(tr("about.title", app_name=app_name))
     box.setTextFormat(Qt.RichText)
     box.setTextInteractionFlags(Qt.TextBrowserInteraction)
     box.setText(build_about_html(app_name, version))

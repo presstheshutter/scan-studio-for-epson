@@ -73,3 +73,4 @@ class EpsonDiagnostic:
     tpu_area_mm: tuple[float, float] = (149.86, 246.38)
     tpu2_area_mm: tuple[float, float] = (203.2, 254.0)
     flatbed_area_mm: tuple[float, float] = (215.9, 297.18)
+    status_key: str = ""

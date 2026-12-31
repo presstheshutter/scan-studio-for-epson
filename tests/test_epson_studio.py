@@ -57,8 +57,22 @@ from epson_studio.processing import (
     prepare_linear_raw_frame,
 )
 from epson_studio.scanner import EpsonScanner
+from epson_studio.i18n import get_language, set_language
 from epson_studio.simulator import SimulatedEpsonScanner
 from epson_studio.transport import EpsonDeviceSummary, EpsonTransport, EpsonTransportError
+
+
+_PREV_LANG: str = "ko"
+
+
+def setUpModule() -> None:
+    global _PREV_LANG
+    _PREV_LANG = get_language()
+    set_language("ko", notify=False)
+
+
+def tearDownModule() -> None:
+    set_language(_PREV_LANG, notify=False)
 
 
 def _ensure_qapp() -> QApplication:
@@ -70,6 +84,11 @@ def _ensure_qapp() -> QApplication:
 
 
 class TestEpsonStudioCore(unittest.TestCase):
+    def setUp(self) -> None:
+        prev = get_language()
+        set_language("ko", notify=False)
+        self.addCleanup(set_language, prev, notify=False)
+
     def test_esci2_encoding_and_unpacking(self) -> None:
         self.assertEqual(mm_to_epson_px(25.4, 2400), 2400)
         blk = build_fs_scan_params(
@@ -1537,6 +1556,11 @@ class TestEpsonStudioGui(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.app = _ensure_qapp()
 
+    def setUp(self) -> None:
+        prev = get_language()
+        set_language("ko", notify=False)
+        self.addCleanup(set_language, prev, notify=False)
+
     def test_canvas_presets_and_focus_dialog(self) -> None:
         canvas = FlatbedCanvasWidget()
         self.assertTrue(canvas.is_landscape())
@@ -1576,6 +1600,7 @@ class TestEpsonStudioGui(unittest.TestCase):
     def test_main_window_e2e_simulation(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             s = QSettings(os.path.join(tmpdir, "epson.ini"), QSettings.IniFormat)
+            s.setValue("ui/language", "ko")
             win = EpsonMainWindow(initial_simulation=False, auto_connect=False, settings=s)
             try:
                 win._chk_sim.setChecked(True)
@@ -1624,6 +1649,7 @@ class TestEpsonStudioGui(unittest.TestCase):
     def test_main_window_wave2_e2e_optics_noritsu_rotation_export(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             s = QSettings(os.path.join(tmpdir, "epson_w2.ini"), QSettings.IniFormat)
+            s.setValue("ui/language", "ko")
             win = EpsonMainWindow(initial_simulation=True, auto_connect=False, settings=s)
             exported: list[tuple[int, str]] = []
             failed: list[tuple[int, str]] = []
@@ -2519,6 +2545,7 @@ class TestEpsonStudioGui(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmpdir:
             s = QSettings(os.path.join(tmpdir, "epson_multi.ini"), QSettings.IniFormat)
+            s.setValue("ui/language", "ko")
             win = EpsonMainWindow(initial_simulation=True, auto_connect=False, settings=s)
             try:
                 win._apply_preset("v700_120_6x6")
@@ -4891,6 +4918,10 @@ class TestEpsonStudioGui(unittest.TestCase):
 
 
 class TestPresetsAndFrameAutoFit(unittest.TestCase):
+    def setUp(self) -> None:
+        prev = get_language()
+        set_language("ko", notify=False)
+        self.addCleanup(set_language, prev, notify=False)
     @classmethod
     def setUpClass(cls) -> None:
         cls.app = _ensure_qapp()
@@ -5095,6 +5126,7 @@ class TestPresetsAndFrameAutoFit(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmpdir:
             s = QSettings(os.path.join(tmpdir, "epson.ini"), QSettings.IniFormat)
+            s.setValue("ui/language", "ko")
             win = EpsonMainWindow(initial_simulation=False, auto_connect=False, settings=s)
             try:
                 win._chk_sim.setChecked(True)
@@ -5666,6 +5698,10 @@ class TestPresetsAndFrameAutoFit(unittest.TestCase):
 
 
 class TestBwNegativeMonoScan(unittest.TestCase):
+    def setUp(self) -> None:
+        prev = get_language()
+        set_language("ko", notify=False)
+        self.addCleanup(set_language, prev, notify=False)
     def test_bw_gray_esci2_params_and_unpack(self) -> None:
         from epson_studio.esci2 import unpack_epson_16bit_gray
 
@@ -6009,6 +6045,10 @@ class TestBwNegativeMonoScan(unittest.TestCase):
 
 
 class TestTpu2AnrWorkflowUx(unittest.TestCase):
+    def setUp(self) -> None:
+        prev = get_language()
+        set_language("ko", notify=False)
+        self.addCleanup(set_language, prev, notify=False)
     """Verify TPU2 + 8x10 ANR glass (emulsion-side UP) mirror, presets, auto-fit, resume, and QSettings UX."""
 
     @classmethod
@@ -6170,6 +6210,7 @@ class TestTpu2AnrWorkflowUx(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             ini = os.path.join(tmpdir, "tpu2_ux.ini")
             s1 = QSettings(ini, QSettings.IniFormat)
+            s1.setValue("ui/language", "ko")
             win = EpsonMainWindow(initial_simulation=True, auto_connect=False, settings=s1)
             try:
                 # 1. Switch to TPU2, load 6x7 (6 cuts), enable flip_h and auto_fit_after_overview

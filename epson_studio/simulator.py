@@ -10,6 +10,7 @@ import cv2
 import numpy as np
 
 from .esci2 import mm_to_epson_px, resolve_option_unit_optics
+from .i18n import tr
 from .models import EpsonDiagnostic, ScanResult
 from .scanner import EPSON_PROFILES, EpsonProfile, EpsonScannerBase
 from .transport import EpsonDeviceSummary
@@ -44,14 +45,14 @@ class SimulatedEpsonScanner(EpsonScannerBase):
         return EpsonDiagnostic(
             device_path=dev.device_path,
             bus_type="sim",
-            model_name=f"{self.profile.display_name} [시뮬레이션]",
+            model_name=tr("sim.model_badge", name=self.profile.display_name),
             command_level="SIM-1.0",
             optical_dpi=6400,
             tpu_installed=True,
             tpu_cover_open=False,
             warming_up=False,
             fatal_error=False,
-            status_text="TPU 시뮬레이터 준비됨",
+            status_text=tr("sim.status_ready"),
             tpu2_installed=True,
             option_unit=optics.option_unit,
             active_lens=optics.active_lens,
@@ -59,6 +60,7 @@ class SimulatedEpsonScanner(EpsonScannerBase):
             tpu_area_mm=(149.86, 246.38),
             tpu2_area_mm=(self.profile.tpu2_width_mm, self.profile.tpu2_height_mm),
             flatbed_area_mm=(self.profile.flatbed_width_mm, self.profile.flatbed_height_mm),
+            status_key="sim.status_ready",
         )
 
     def _render_bed_region(
@@ -141,7 +143,7 @@ class SimulatedEpsonScanner(EpsonScannerBase):
         optics = resolve_option_unit_optics(option_unit)
         area_w_mm, area_h_mm = self.area_bounds_mm(optics.option_unit)
         if progress_cb:
-            progress_cb(0.2, f"Epson 평판 프리뷰 스캔 중 ({optics.option_unit.upper()} 시뮬레이션)...")
+            progress_cb(0.2, tr("sim.overview_prog", unit=optics.option_unit.upper()))
         use_dpi = max(150, int(dpi))
         rgb, _ = self._render_bed_region(
             bx=0.0,
@@ -153,7 +155,7 @@ class SimulatedEpsonScanner(EpsonScannerBase):
             film_type=film_type,
         )
         if progress_cb:
-            progress_cb(1.0, "Epson 평판 프리뷰 완료")
+            progress_cb(1.0, tr("sim.overview_done"))
         h_px, w_px = rgb.shape[:2]
         return ScanResult(
             rgb=rgb,
@@ -189,11 +191,11 @@ class SimulatedEpsonScanner(EpsonScannerBase):
     ) -> ScanResult:
         t0 = time.monotonic()
         if cancel_event is not None and cancel_event.is_set():
-            raise InterruptedError("사용자 요청으로 스캔이 중단되었습니다.")
+            raise InterruptedError(tr("worker.cancelled"))
         optics = resolve_option_unit_optics(str(kwargs.get("option_unit", "tpu")))
         area_w_mm, area_h_mm = self.area_bounds_mm(optics.option_unit)
         if progress_cb:
-            progress_cb(0.25, f"Epson 시뮬레이션 스캔 중 ({dpi} DPI)...")
+            progress_cb(0.25, tr("sim.scan_prog", dpi=dpi))
 
         bx = max(0.0, min(area_w_mm - 1.0, float(x_mm)))
         by = max(0.0, min(area_h_mm - 1.0, float(y_mm)))
@@ -218,7 +220,7 @@ class SimulatedEpsonScanner(EpsonScannerBase):
             gray = 0.299 * rf[..., 0] + 0.587 * rf[..., 1] + 0.114 * rf[..., 2]
             rgb = np.clip(np.rint(gray), 0.0, 65535.0).astype(np.uint16)
         if progress_cb:
-            progress_cb(1.0, "Epson 시뮬레이션 스캔 완료")
+            progress_cb(1.0, tr("sim.scan_done"))
         h_px, w_px = rgb.shape[:2]
         return ScanResult(
             rgb=rgb,
@@ -252,11 +254,11 @@ class SimulatedEpsonScanner(EpsonScannerBase):
         **kwargs,
     ) -> np.ndarray:
         if cancel_event is not None and cancel_event.is_set():
-            raise InterruptedError("사용자 요청으로 스캔이 중단되었습니다.")
+            raise InterruptedError(tr("worker.cancelled"))
         optics = resolve_option_unit_optics(str(kwargs.get("option_unit", "tpu")))
         area_w_mm, area_h_mm = self.area_bounds_mm(optics.option_unit)
         if progress_cb:
-            progress_cb(0.25, f"Epson 시뮬레이션 IR 스캔 중 ({dpi} DPI)...")
+            progress_cb(0.25, tr("sim.ir_prog", dpi=dpi))
 
         bx = max(0.0, min(area_w_mm - 1.0, float(x_mm)))
         by = max(0.0, min(area_h_mm - 1.0, float(y_mm)))
@@ -278,7 +280,7 @@ class SimulatedEpsonScanner(EpsonScannerBase):
         if target_shape is not None and ir.shape != (int(target_shape[0]), int(target_shape[1])):
             ir = cv2.resize(ir, (int(target_shape[1]), int(target_shape[0])), interpolation=cv2.INTER_LINEAR)
         if progress_cb:
-            progress_cb(1.0, "Epson 시뮬레이션 IR 스캔 완료")
+            progress_cb(1.0, tr("sim.ir_done"))
         return ir
 
     def scan_focus_crop(

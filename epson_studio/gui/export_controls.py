@@ -14,6 +14,7 @@ from PyQt5.QtWidgets import (
     QFormLayout,
     QGroupBox,
     QHBoxLayout,
+    QLabel,
     QLineEdit,
     QMessageBox,
     QPushButton,
@@ -22,6 +23,7 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
+from ..i18n import tr
 from .session_settings import default_output_dir, resolve_safe_output_dir
 
 
@@ -34,7 +36,7 @@ class ExportSettingsGroup(QGroupBox):
         settings: Optional[QSettings] = None,
         parent: Optional[QWidget] = None,
     ) -> None:
-        super().__init__("저장 설정", parent)
+        super().__init__(tr("export.group_title"), parent)
         self._settings = settings
         self._default_output_dir = str(initial_output_dir or default_output_dir())
         self.replaced_dir_notice: Optional[tuple[str, str]] = None
@@ -51,71 +53,105 @@ class ExportSettingsGroup(QGroupBox):
         f_out.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
 
         self.combo_fmt = QComboBox()
-        self.combo_fmt.addItem("16-bit TIFF (현상본)", "tif")
-        self.combo_fmt.addItem("8-bit JPEG (현상본)", "jpg")
-        self.combo_fmt.addItem("16-bit TIFF + JPEG", "both")
-        self.combo_fmt.addItem("16-bit Linear Raw TIFF (무보정 선형)", "linear_tif")
-        self.combo_fmt.addItem("16-bit Linear Raw + 현상 TIFF", "linear_both")
+        self.combo_fmt.addItem(tr("export.fmt_tif"), "tif")
+        self.combo_fmt.addItem(tr("export.fmt_jpg"), "jpg")
+        self.combo_fmt.addItem(tr("export.fmt_both"), "both")
+        self.combo_fmt.addItem(tr("export.fmt_linear_tif"), "linear_tif")
+        self.combo_fmt.addItem(tr("export.fmt_linear_both"), "linear_both")
         self.combo_fmt.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
         self.combo_fmt.setMinimumContentsLength(10)
         self.combo_fmt.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
         self.combo_fmt.currentIndexChanged.connect(self._sync_jpg_quality_enabled)
-        f_out.addRow("출력 포맷:", self.combo_fmt)
+        self._lbl_fmt = QLabel(tr("export.fmt_label"))
+        f_out.addRow(self._lbl_fmt, self.combo_fmt)
 
         self.spin_jpg_quality = QSpinBox()
         self.spin_jpg_quality.setRange(1, 100)
         self.spin_jpg_quality.setSingleStep(5)
         self.spin_jpg_quality.setValue(100)
         self.spin_jpg_quality.setSuffix(" %")
-        self.spin_jpg_quality.setToolTip("JPEG 저장 시 화질 (1~100%, 기본 100%)")
-        f_out.addRow("JPEG 화질:", self.spin_jpg_quality)
+        self.spin_jpg_quality.setToolTip(tr("export.jpg_quality_tip"))
+        self._lbl_jpg_q = QLabel(tr("export.jpg_quality_label"))
+        f_out.addRow(self._lbl_jpg_q, self.spin_jpg_quality)
 
         self.edit_prefix = QLineEdit("epson_scan")
         self.edit_prefix.setMinimumWidth(0)
-        f_out.addRow("파일 접두어:", self.edit_prefix)
+        self._lbl_prefix = QLabel(tr("export.prefix_label"))
+        f_out.addRow(self._lbl_prefix, self.edit_prefix)
 
         self.spin_start = QSpinBox()
         self.spin_start.setRange(1, 99999)
         self.spin_start.setValue(1)
-        self.spin_start.setToolTip("이 번호부터 순차 저장됩니다. 스캔 완료 시 다음 번호로 자동 증가합니다.")
+        self.spin_start.setToolTip(tr("export.start_tip"))
         self.spin_start.valueChanged.connect(self._on_start_num_changed)
-        f_out.addRow("시작 번호:", self.spin_start)
+        self._lbl_start = QLabel(tr("export.start_label"))
+        f_out.addRow(self._lbl_start, self.spin_start)
 
         dir_hdr = QHBoxLayout()
         dir_hdr.setContentsMargins(0, 0, 0, 0)
         dir_hdr.setSpacing(4)
         dir_hdr.addStretch(1)
-        self.btn_dir = QPushButton("폴더")
-        self.btn_dir.setToolTip("스캔 파일 저장 폴더 변경")
+        self.btn_dir = QPushButton(tr("export.btn_dir"))
+        self.btn_dir.setToolTip(tr("export.btn_dir_tip"))
         self.btn_dir.clicked.connect(self._choose_dir)
-        self.btn_open_dir = QPushButton("열기")
-        self.btn_open_dir.setToolTip("현재 저장 폴더를 탐색기/Finder로 열기")
+        self.btn_open_dir = QPushButton(tr("export.btn_open_dir"))
+        self.btn_open_dir.setToolTip(tr("export.btn_open_dir_tip"))
         self.btn_open_dir.clicked.connect(self._open_dir)
         dir_hdr.addWidget(self.btn_dir)
         dir_hdr.addWidget(self.btn_open_dir)
-        f_out.addRow("저장 경로:", dir_hdr)
+        self._lbl_dir = QLabel(tr("export.dir_label"))
+        f_out.addRow(self._lbl_dir, dir_hdr)
 
         self.edit_dir = QLineEdit(initial_output_dir)
         self.edit_dir.setMinimumWidth(0)
         self.edit_dir.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
-        self.edit_dir.setPlaceholderText("저장 폴더 경로")
+        self.edit_dir.setPlaceholderText(tr("export.dir_placeholder"))
         self.edit_dir.textChanged.connect(self._sync_dir_tooltip)
         self._sync_dir_tooltip(self.edit_dir.text())
         self.edit_dir.setCursorPosition(len(self.edit_dir.text()))
         f_out.addRow(self.edit_dir)
 
-        self.chk_prevent_overwrite = QCheckBox("기존 파일 덮어쓰기 방지 (_2, _3 자동 부여)")
+        self.chk_prevent_overwrite = QCheckBox(tr("export.chk_overwrite"))
         self.chk_prevent_overwrite.setChecked(True)
         self.chk_prevent_overwrite.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
         f_out.addRow(self.chk_prevent_overwrite)
 
-        self.chk_dump_raw_ir = QCheckBox("무보정 Raw RGB+IR 덤프 함께 저장")
+        self.chk_dump_raw_ir = QCheckBox(tr("export.chk_dump_raw_ir"))
         self.chk_dump_raw_ir.setChecked(False)
         self.chk_dump_raw_ir.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
-        self.chk_dump_raw_ir.setToolTip("저장 폴더 하위 ir_raw_dumps/에 무보정 16-bit RGB/IR TIFF 및 진단 JSON을 함께 기록합니다.")
+        self.chk_dump_raw_ir.setToolTip(tr("export.chk_dump_raw_ir_tip"))
         f_out.addRow(self.chk_dump_raw_ir)
 
         self._sync_jpg_quality_enabled()
+
+    def retranslate_ui(self) -> None:
+        self.setTitle(tr("export.group_title"))
+        fmt_keys = {
+            "tif": "export.fmt_tif",
+            "jpg": "export.fmt_jpg",
+            "both": "export.fmt_both",
+            "linear_tif": "export.fmt_linear_tif",
+            "linear_both": "export.fmt_linear_both",
+        }
+        for i in range(self.combo_fmt.count()):
+            key = fmt_keys.get(str(self.combo_fmt.itemData(i) or ""))
+            if key:
+                self.combo_fmt.setItemText(i, tr(key))
+        self._lbl_fmt.setText(tr("export.fmt_label"))
+        self._lbl_jpg_q.setText(tr("export.jpg_quality_label"))
+        self.spin_jpg_quality.setToolTip(tr("export.jpg_quality_tip"))
+        self._lbl_prefix.setText(tr("export.prefix_label"))
+        self._lbl_start.setText(tr("export.start_label"))
+        self.spin_start.setToolTip(tr("export.start_tip"))
+        self._lbl_dir.setText(tr("export.dir_label"))
+        self.btn_dir.setText(tr("export.btn_dir"))
+        self.btn_dir.setToolTip(tr("export.btn_dir_tip"))
+        self.btn_open_dir.setText(tr("export.btn_open_dir"))
+        self.btn_open_dir.setToolTip(tr("export.btn_open_dir_tip"))
+        self.edit_dir.setPlaceholderText(tr("export.dir_placeholder"))
+        self.chk_prevent_overwrite.setText(tr("export.chk_overwrite"))
+        self.chk_dump_raw_ir.setText(tr("export.chk_dump_raw_ir"))
+        self.chk_dump_raw_ir.setToolTip(tr("export.chk_dump_raw_ir_tip"))
 
     def _sync_jpg_quality_enabled(self) -> None:
         fmt = str(self.combo_fmt.currentData() or "tif")
@@ -136,7 +172,7 @@ class ExportSettingsGroup(QGroupBox):
                 start = Path.home()
                 break
             start = parent
-        chosen = QFileDialog.getExistingDirectory(self, "저장 폴더 선택", str(start))
+        chosen = QFileDialog.getExistingDirectory(self, tr("export.dlg_choose_dir"), str(start))
         if chosen:
             self.edit_dir.setText(chosen)
             self.edit_dir.setCursorPosition(len(chosen))
@@ -150,8 +186,8 @@ class ExportSettingsGroup(QGroupBox):
         except OSError as exc:
             QMessageBox.warning(
                 self,
-                "저장 폴더 열기 실패",
-                f"저장 폴더를 생성하거나 열 수 없습니다:\n{target}\n\n{exc}",
+                tr("export.dlg_open_fail_title"),
+                tr("export.dlg_open_fail_body", target=target, exc=exc),
             )
             return
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(target.resolve())))
@@ -251,4 +287,4 @@ class ExportSettingsGroup(QGroupBox):
         else:
             next_num = min(99999, start + count)
         self.spin_start.setValue(next_num)
-        return f"[카운터] 다음 시작 번호 자동 증가: {start} → {next_num} ({count}프레임)"
+        return tr("export.counter_log", start=start, next_num=next_num, count=count)

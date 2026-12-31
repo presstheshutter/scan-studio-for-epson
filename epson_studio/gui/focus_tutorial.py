@@ -18,6 +18,7 @@ from PyQt5.QtWidgets import (
 )
 
 from ..focus import FocusMeasurement, find_best_focus_measurement
+from ..i18n import tr
 
 SKIP_TUTORIAL_PROMPT_KEY = "focus_cal/skip_tutorial_prompt"
 
@@ -85,24 +86,16 @@ def compute_tutorial_state(
     duplicate_warning: Optional[str] = None
     if count >= 1 and distinct_count < 3 and current_height_mm is not None:
         if any(abs(m.height_mm - current_height_mm) <= _DUPLICATE_HEIGHT_TOL_MM for m in measurements):
-            duplicate_warning = (
-                f"안내: {current_height_mm:.2f} mm는 이미 측정했습니다. "
-                "홀더 높이를 바꿨다면 '현재 홀더 높이(mm)' 입력값도 함께 수정해 주세요."
-            )
+            duplicate_warning = tr("focus_tut.dup_warning", height=current_height_mm)
 
     if count == 0:
         return FocusTutorialState(
             step=1,
             measurement_count=0,
             distinct_height_count=0,
-            progress_badge="1단계 / 3 · 측정 0 / 3~5회",
-            title="1단계: 준비 및 기준 높이 측정",
-            body=(
-                "1) 메인 화면에서 프리뷰 후 피사체(글자·입자·윤곽선)가 있는 프레임을 선택했는지"
-                "(또는 중심 X/Y가 필름 위인지) 확인하세요. 첫 측정 후 중심 X/Y와 DPI는 자동 고정됩니다.\n"
-                "2) 기본 홀더 높이(예: 2.50 mm)로 장착하고 아래 '100% 크롭 스캔 & 선예도 측정'을 눌러 "
-                "기준 측정을 시작하세요."
-            ),
+            progress_badge=tr("focus_tut.s1_badge"),
+            title=tr("focus_tut.s1_title"),
+            body=tr("focus_tut.s1_body"),
             highlight_best=None,
             duplicate_height_warning=None,
             can_complete=False,
@@ -111,49 +104,38 @@ def compute_tutorial_state(
     if distinct_count < 3:
         remaining = 3 - distinct_count
         badge = (
-            f"2단계 / 3 · 측정 {distinct_count} / 3~5회"
+            tr("focus_tut.s2_badge_same", distinct=distinct_count)
             if count == distinct_count
-            else f"2단계 / 3 · 고유 높이 {distinct_count}곳 / 최소 3곳 (총 {count}회)"
+            else tr("focus_tut.s2_badge_dup", distinct=distinct_count, count=count)
         )
         return FocusTutorialState(
             step=2,
             measurement_count=count,
             distinct_height_count=distinct_count,
             progress_badge=badge,
-            title="2단계: 홀더 높이 변경 및 반복 측정",
-            body=(
-                "물리적 필름 홀더 높이(조절기/스페이서)를 한 단계씩 변경하세요"
-                "(예: +0.50 mm / -0.50 mm, V700·V850 기준 2.0~4.0 mm 구간).\n"
-                "반드시 창 상단의 '현재 홀더 높이(mm)' 입력값도 변경된 높이에 맞춰 수정한 뒤 스캔을 반복하세요 "
-                f"(결과 비교까지 서로 다른 높이 {remaining}곳 더 측정)."
-            ),
+            title=tr("focus_tut.s2_title"),
+            body=tr("focus_tut.s2_body", remaining=remaining),
             highlight_best=None,
             duplicate_height_warning=duplicate_warning,
             can_complete=False,
         )
 
     badge = (
-        f"3단계 / 3 · 측정 {distinct_count} / 3~5회 (완료 가능)"
+        tr("focus_tut.s3_badge", distinct=distinct_count)
         if distinct_count <= 5
-        else f"3단계 / 3 · 측정 {distinct_count}곳 (완료 가능)"
+        else tr("focus_tut.s3_badge_many", distinct=distinct_count)
     )
     best = find_best_focus_measurement(measurements)
     highlight_best: Optional[str] = None
     if best is not None:
-        highlight_best = (
-            f"★ 추천 최적 높이: {best.height_mm:.2f} mm (선예도 {best.laplacian_score:.2f}) — "
-            f"필름 홀더 높이 조절기를 {best.height_mm:.2f} mm로 최종 고정하고 스캔을 시작하세요."
-        )
+        highlight_best = tr("focus_tut.best_callout", height=best.height_mm, score=best.laplacian_score)
     return FocusTutorialState(
         step=3,
         measurement_count=count,
         distinct_height_count=distinct_count,
         progress_badge=badge,
-        title="3단계: 결과 비교 및 최적 높이 확정",
-        body=(
-            "그래프와 하단 측정 표(행 클릭 또는 ↑/↓ 방향키로 100% 크롭 비교)에서 가장 선명한 높이를 확인하세요.\n"
-            "원하면 최고 점수 주변(±0.25 mm)에서 4~5회차 미세 측정을 이어갈 수 있습니다."
-        ),
+        title=tr("focus_tut.s3_title"),
+        body=tr("focus_tut.s3_body"),
         highlight_best=highlight_best,
         duplicate_height_warning=duplicate_warning,
         can_complete=True,
@@ -165,7 +147,7 @@ class FocusTutorialPromptDialog(QDialog):
 
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
-        self.setWindowTitle("포커스 캘리브레이션 — 튜토리얼 안내")
+        self.setWindowTitle(tr("focus_tut.prompt_title"))
         self.setModal(True)
         self.setMinimumWidth(420)
         self.choice: str = CHOICE_CANCEL
@@ -173,29 +155,26 @@ class FocusTutorialPromptDialog(QDialog):
         root = QVBoxLayout(self)
         root.setSpacing(10)
 
-        lbl_title = QLabel("튜토리얼 모드로 진행하시겠습니까?")
+        lbl_title = QLabel(tr("focus_tut.prompt_heading"))
         lbl_title.setStyleSheet("font-size: 14px; font-weight: bold; color: #e0e0e0;")
         lbl_title.setWordWrap(True)
         root.addWidget(lbl_title)
 
-        lbl_desc = QLabel(
-            "단계별 안내에 따라 홀더 높이를 바꿔가며 3~5회 측정하면 "
-            "최적의 홀더 높이를 손쉽게 찾을 수 있습니다."
-        )
+        lbl_desc = QLabel(tr("focus_tut.prompt_desc"))
         lbl_desc.setStyleSheet("color: #b4b4b4;")
         lbl_desc.setWordWrap(True)
         root.addWidget(lbl_desc)
 
         btn_row = QHBoxLayout()
         btn_row.setSpacing(8)
-        self.btn_yes = QPushButton("예 (튜토리얼 시작)")
+        self.btn_yes = QPushButton(tr("focus_tut.btn_yes"))
         self.btn_yes.setObjectName("primaryBtn")
         self.btn_yes.clicked.connect(self._on_yes)
 
-        self.btn_no = QPushButton("아니오 (일반 모드)")
+        self.btn_no = QPushButton(tr("focus_tut.btn_no"))
         self.btn_no.clicked.connect(self._on_no)
 
-        self.btn_cancel = QPushButton("취소")
+        self.btn_cancel = QPushButton(tr("common.cancel"))
         self.btn_cancel.clicked.connect(self._on_cancel)
 
         btn_row.addWidget(self.btn_yes)
@@ -204,7 +183,7 @@ class FocusTutorialPromptDialog(QDialog):
         btn_row.addWidget(self.btn_cancel)
         root.addLayout(btn_row)
 
-        self.chk_skip = QCheckBox("다음부터 묻지 않고 바로 일반 모드로 열기")
+        self.chk_skip = QCheckBox(tr("focus_tut.chk_skip"))
         self.chk_skip.setChecked(False)
         root.addWidget(self.chk_skip)
 
@@ -269,14 +248,14 @@ class FocusTutorialBannerWidget(QFrame):
         self._lbl_title = QLabel()
         self._lbl_title.setStyleSheet("font-weight: bold; font-size: 13px; color: #e0e0e0; background: transparent; border: none;")
 
-        self._btn_complete = QPushButton("튜토리얼 완료")
+        self._btn_complete = QPushButton(tr("focus_tut.btn_complete"))
         self._btn_complete.setObjectName("primaryBtn")
         self._btn_complete.setAutoDefault(False)
         self._btn_complete.setDefault(False)
         self._btn_complete.clicked.connect(self.completeRequested.emit)
         self._btn_complete.setVisible(False)
 
-        self._btn_exit = QPushButton("일반 모드로 전환")
+        self._btn_exit = QPushButton(tr("focus_tut.btn_exit"))
         self._btn_exit.setAutoDefault(False)
         self._btn_exit.setDefault(False)
         self._btn_exit.clicked.connect(self.closeRequested.emit)

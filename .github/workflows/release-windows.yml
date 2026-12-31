@@ -1,0 +1,186 @@
+name: Release Windows (x64)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Release tag to build & publish (e.g. v0.6.0)"
+        required: false
+        default: "v0.6.0"
+      update_notes:
+        description: "Overwrite release title/notes even if release already exists"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-publish-windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.release_tag != '' && github.event.inputs.release_tag || github.sha }}
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+
+      - name: Resolve and validate release version
+        id: meta
+        env:
+          INPUT_TAG: ${{ github.event.inputs.release_tag }}
+        run: |
+          $ver = (python -c "import epson_studio; print(epson_studio.__version__)").Trim()
+          if ($env:GITHUB_REF -like 'refs/tags/v*') {
+            $tag = $env:GITHUB_REF_NAME
+          } elseif (-not [string]::IsNullOrWhiteSpace($env:INPUT_TAG)) {
+            $tag = $env:INPUT_TAG.Trim()
+          } else {
+            $tag = "v$ver"
+          }
+          "APP_VERSION=$ver" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "app_ver=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          if ($tag -ne "v$ver") {
+            throw "Tag '$tag' does not match epson_studio.__version__ 'v$ver'."
+          }
+
+      - name: Run unit & headless GUI tests
+        env:
+          QT_QPA_PLATFORM: offscreen
+          QT_ASSUME_STDERR_HAS_CONSOLE: "1"
+        run: python -X faulthandler -m unittest discover -s tests -v
+
+      - name: Generate Windows PE version info
+        run: python build_version_info.py --output build/version_info.txt
+
+      - name: Build Windows onefile EXE and portable onedir ZIP
+        run: |
+          $ver = $env:APP_VERSION
+          $commonArgs = @(
+            '--noconfirm', '--clean', '--windowed',
+            '--name', "ScanStudioForEpson_v$ver",
+            '--version-file', 'build/version_info.txt',
+            '--add-data', 'LICENSE;.',
+            '--add-data', 'NOTICE;.',
+            '--add-data', 'THIRD_PARTY_LICENSES.md;.',
+            '--hidden-import', 'epson_studio.it8_calibration',
+            '--hidden-import', 'epson_studio.gui.focus_cal_dialog',
+            '--hidden-import', 'epson_studio.gui.focus_tutorial',
+            '--hidden-import', 'epson_studio.gui.studio_widgets',
+            '--hidden-import', 'epson_studio.custom_grid',
+            '--hidden-import', 'epson_studio.gui.custom_grid_dialog',
+            '--hidden-import', 'epson_studio.gui.shortcuts_dialog',
+            '--hidden-import', 'epson_studio.disk_queue',
+            '--hidden-import', 'epson_studio.i18n',
+            '--hidden-import', 'epson_studio.locales.ko',
+            '--hidden-import', 'epson_studio.locales.en',
+            '--exclude-module', 'matplotlib', '--exclude-module', 'scipy', '--exclude-module', 'pandas',
+            '--exclude-module', 'sklearn', '--exclude-module', 'IPython', '--exclude-module', 'jupyter',
+            '--exclude-module', 'tkinter', '--exclude-module', '_tkinter', '--exclude-module', 'sympy',
+            '--exclude-module', 'trimesh', '--exclude-module', 'onnxruntime', '--exclude-module', 'fitz',
+            '--exclude-module', 'pymupdf', '--exclude-module', 'build123d', '--exclude-module', 'OCP',
+            '--exclude-module', 'openpyxl', '--exclude-module', 'networkx', '--exclude-module', 'pytest',
+            '--exclude-module', 'PySide6', '--exclude-module', 'PySide2', '--exclude-module', 'PyQt6'
+          )
+
+          foreach ($dll in @('msvcp140.dll', 'msvcp140_1.dll', 'vcruntime140.dll', 'vcruntime140_1.dll')) {
+            $dllPath = "C:\Windows\System32\$dll"
+            if (Test-Path $dllPath) {
+              $commonArgs += @('--add-binary', "$dllPath;.")
+            }
+          }
+
+          Write-Host "=== Building onefile EXE ==="
+          python -m PyInstaller --onefile @commonArgs main.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          Write-Host "=== Building onedir Portable ZIP ==="
+          $portableRoot = "dist/portable"
+          Remove-Item $portableRoot -Recurse -Force -ErrorAction SilentlyContinue
+          python -m PyInstaller --onedir --distpath $portableRoot @commonArgs main.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $portableAppDir = "$portableRoot/ScanStudioForEpson_v$ver"
+          foreach ($doc in @('LICENSE', 'NOTICE', 'THIRD_PARTY_LICENSES.md', 'README.md', 'README_EN.md', 'ChangeLog.txt')) {
+            if (Test-Path $doc) {
+              Copy-Item $doc -Destination $portableAppDir -Force
+            }
+          }
+          $zipPath = "dist/ScanStudioForEpson_v${ver}_win64_portable.zip"
+          Compress-Archive -Path $portableAppDir -DestinationPath $zipPath -Force
+
+      - name: Verify PE version metadata and compute SHA-256
+        run: |
+          $ver = $env:APP_VERSION
+          $exe = "dist/ScanStudioForEpson_v$ver.exe"
+          $zip = "dist/ScanStudioForEpson_v${ver}_win64_portable.zip"
+          if (-not (Test-Path $exe)) { throw "Missing EXE: $exe" }
+          if (-not (Test-Path $zip)) { throw "Missing Portable ZIP: $zip" }
+
+          $vi = (Get-Item $exe).VersionInfo
+          Write-Host ($vi | Format-List FileVersion, ProductVersion, ProductName, FileDescription, OriginalFilename, LegalCopyright | Out-String)
+          if (-not $vi.ProductVersion.StartsWith($ver)) {
+            throw "ProductVersion mismatch: $($vi.ProductVersion)"
+          }
+          if ($vi.ProductName -ne 'Scan Studio for Epson') {
+            throw "ProductName mismatch: $($vi.ProductName)"
+          }
+
+          $exeHash = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLower()
+          "$exeHash  ScanStudioForEpson_v$ver.exe" | Out-File -FilePath "$exe.sha256" -Encoding ascii
+
+          $zipHash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+          "$zipHash  ScanStudioForEpson_v${ver}_win64_portable.zip" | Out-File -FilePath "$zip.sha256" -Encoding ascii
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: ScanStudioForEpson-${{ steps.meta.outputs.tag }}-win64
+          path: |
+            dist/ScanStudioForEpson_v*.exe
+            dist/ScanStudioForEpson_v*.exe.sha256
+            dist/ScanStudioForEpson_v*_win64_portable.zip
+            dist/ScanStudioForEpson_v*_win64_portable.zip.sha256
+
+      - name: Publish Windows assets to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          UPDATE_NOTES: ${{ github.event.inputs.update_notes }}
+        run: |
+          $ver = $env:APP_VERSION
+          $tag = $env:TAG
+          $pubArgs = @(
+            'scripts/publish_github_release.py',
+            '--tag', $tag,
+            '--version', $ver,
+            '--template', '.github/release_notes_template.md'
+          )
+          if ($env:UPDATE_NOTES -eq 'true') {
+            $pubArgs += '--update-notes'
+          }
+          $pubArgs += @(
+            "dist/ScanStudioForEpson_v$ver.exe",
+            "dist/ScanStudioForEpson_v$ver.exe.sha256",
+            "dist/ScanStudioForEpson_v${ver}_win64_portable.zip",
+            "dist/ScanStudioForEpson_v${ver}_win64_portable.zip.sha256"
+          )
+          python @pubArgs

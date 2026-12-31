@@ -13,9 +13,11 @@ Epson Perfection V700/V750/V800/V850 필름 스캐너용 데스크톱 스캔·�
 - `epson_studio/models.py` — 데이터 모델 (`FrameBox`, `ScanResult`, `EpsonDiagnostic`)
 - `epson_studio/frame_geometry.py` — 회전 프레임 AABB 계산, RGB/IR 자동 회전·크롭, 이동/리사이즈 기하 헬퍼
 - `epson_studio/view_transform.py` — D4 8방향(회전 4 × 반전 2) 정규형 좌표 변환 및 보기 기준 프레임 번호 재정렬
+- `epson_studio/i18n.py` / `epson_studio/locales/{ko,en}.py` — 순수 Python 런타임 한/영 번역 엔진(OS 언어 자동 감지, `QSettings` 저장, `languageChanged` 시그널) 및 전체 UI/로그/에러 카탈로그
 - `epson_studio/custom_grid.py` — 필름 규격·열×행 커스텀 격자 일괄 생성 및 D4 역변환/영역 초과 처리
 - `epson_studio/disk_queue.py` — Tab 2 현상 후 저장용 디스크 백킹 큐(`.npy`/프록시/썸네일/메타·공간 점검·스테일 정리)
 - `epson_studio/frame_autofit.py` — 프리뷰 이미지 기반 프레임 경계(홀더/유리면/네거티브 여백) 자동 감지 및 스냅
+- `scripts/publish_github_release.py` / `.github/release_notes_template.md` — 3개 플랫폼 독립 릴리즈(`release-windows.yml`, `release-macos-arm64.yml`, `release-macos-intel.yml`) 공용 한/영 릴리즈 노트 템플릿 및 경합 안전 게시 스크립트
 - `build_version_info.py` / `build_exe.bat` — Windows PE 버전 정보 생성기 및 로컬 EXE·포터블 ZIP 빌드 스크립트
 - `epson_studio/gui/theme.py` — 공용 뉴트럴 그레이 플랫 테마 토큰·QSS 및 크로스플랫폼 폰트
 - `epson_studio/gui/studio_widgets.py` — 공용 `ElidedLabel`, `SegmentedButtonBar`, `FilmstripBarWidget`, `CompactLogMirrorWidget`
@@ -86,3 +88,5 @@ Epson Perfection V700/V750/V800/V850 필름 스캐너용 데스크톱 스캔·�
 - [x] Windows/macOS 기본 저장 경로 통일(`~/Pictures/ScanStudioForEpson`) 및 쓰기 불가 레거시 경로(`/scans`, `.app` 내부, `AppTranslocation`, `Program Files`, `System32` 등) 자동 보정·열기 오류 가드, Tab 1 초기 스플리터 비율 상향(`360 : 750 : 330`, 창 `1440×880`, 최소 폭 `180/200px`, `QSettings` 기억·Zen 모드 보호), `저장 경로` 입력칸 전체 폭 2줄 배치·툴팁 동기화, Tab 1 캔버스 더블클릭 → Tab 2 자동 이동 제거 — `fix/default-save-dir-and-layout` (136건 테스트 통과)
 - [x] 전역 `QApplication` `eventFilter` 기반 단축키 전면 복구(`Tab` Zen 토글, `Space` 홀드 `BEFORE`/포커스 해제 안전 복구, `J` 클리핑, `Esc` 수평 보정 취소, `Delete`/`1~9`·`Shift+1~9` 읽기 전용 위젯 허용) 및 상단 `?` 버튼·`shortcuts_dialog.py` 단축키/팁 다이얼로그 추가, PyInstaller `--hidden-import` 동기화 — `fix/default-save-dir-and-layout` (140건 테스트 통과)
 - [x] `v0.6.0` 릴리즈 메타데이터·문서·CI 동기화(`epson_studio/__init__.py`, `ChangeLog.txt`, `README.md`, `release.yml`, `release-macos-intel.yml` `studio_widgets` 포함) — `fix/default-save-dir-and-layout`
+- [x] 단일 배포본 한/영 실시간 토글(`KR | EN`) i18n 구현 (`i18n.py`, `locales/ko.py`, `locales/en.py`, OS 언어 자동 감지 + `ui/language` 저장, 전체 UI/다이얼로그/워커/스캐너/에러 로그 번역 및 `retranslate_ui()`, PyInstaller `--hidden-import` 동기화, `README_EN.md`·`README.md` 언어 전환·한/영 릴리즈 노트·배포 문서 동봉 동기화, `tests/test_i18n.py`) — `feat/i18n-ko-en`
+- [x] 릴리즈 워크플로우 3분할 (`release-windows.yml`, `release-macos-arm64.yml`, `release-macos-intel.yml` 독립 빌드·게시, 공용 `.github/release_notes_template.md`, 경합 안전 `scripts/publish_github_release.py`, 구형 `release.yml` 제거, `AGENTS.md`/`epson-release-cut` 동기화, `tests/test_publish_release.py`) — `feat/i18n-ko-en`

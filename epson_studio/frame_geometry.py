@@ -10,6 +10,7 @@ import cv2
 import numpy as np
 
 from .esci2 import mm_to_epson_px
+from .i18n import tr
 from .models import FrameBox, ScanResult
 from .view_transform import disp_delta_to_bed_delta_mm, normalize_view_rotation_deg
 
@@ -37,8 +38,7 @@ def validate_scan_window_mm(
     vals = (float(x_mm), float(y_mm), float(w_mm), float(h_mm), float(area_w_mm), float(area_h_mm))
     if not all(math.isfinite(v) for v in vals):
         raise ScanCoordinateError(
-            f"비정상 좌표값(NaN/Inf): unit={option_unit}, req=({x_mm}, {y_mm}, {w_mm}, {h_mm}), "
-            f"bounds=({area_w_mm}, {area_h_mm})"
+            tr("geom.nan_coords", unit=option_unit, x=x_mm, y=y_mm, w=w_mm, h=h_mm, aw=area_w_mm, ah=area_h_mm)
         )
     x, y, w, h, aw, ah = vals
     if x == 0.0:
@@ -48,14 +48,11 @@ def validate_scan_window_mm(
     tol = max(0.0, float(edge_tol_mm))
     if x < -tol or y < -tol or w <= 0.0 or h <= 0.0:
         raise ScanCoordinateError(
-            f"스캔 좌표 범위 오류: unit={option_unit}, req=({x:.2f}, {y:.2f}, {w:.2f}, {h:.2f}) mm "
-            f"(조건: x>=0, y>=0, w>0, h>0, bounds={aw:.2f}×{ah:.2f} mm)"
+            tr("geom.out_of_range", unit=option_unit, x=x, y=y, w=w, h=h, aw=aw, ah=ah)
         )
     if x + w > aw + tol or y + h > ah + tol:
         raise ScanCoordinateError(
-            f"스캔 영역이 {option_unit.upper()} 물리 경계를 벗어남: "
-            f"req=({x:.2f}, {y:.2f}, {w:.2f}, {h:.2f}) mm, "
-            f"end=({x + w:.2f}, {y + h:.2f}) mm > bounds={aw:.2f}×{ah:.2f} mm"
+            tr("geom.exceeds_bounds", unit=option_unit.upper(), x=x, y=y, w=w, h=h, x1=x + w, y1=y + h, aw=aw, ah=ah)
         )
     bx = max(0.0, x)
     by = max(0.0, y)
@@ -63,8 +60,7 @@ def validate_scan_window_mm(
     bh = min(h, max(0.0, ah - by))
     if bw <= 0.0 or bh <= 0.0:
         raise ScanCoordinateError(
-            f"스캔 영역 유효 크기 부족: unit={option_unit}, req=({x:.2f}, {y:.2f}, {w:.2f}, {h:.2f}) mm, "
-            f"bounds={aw:.2f}×{ah:.2f} mm"
+            tr("geom.too_small_area", unit=option_unit, x=x, y=y, w=w, h=h, cx=bx, cy=by, cw=bw, ch=bh)
         )
     return (bx, by, bw, bh)
 
@@ -84,14 +80,19 @@ def validate_rotated_frame_scan_window(
     vals = (float(box.x_mm), float(box.y_mm), float(box.w_mm), float(box.h_mm), float(area_w_mm), float(area_h_mm))
     if not all(math.isfinite(v) for v in vals) or box.w_mm <= 0.0 or box.h_mm <= 0.0:
         raise ScanCoordinateError(
-            f"F{box.index} 비정상 프레임 크기/좌표: "
-            f"({box.x_mm}, {box.y_mm}, {box.w_mm}, {box.h_mm}), unit={option_unit}, "
-            f"bounds=({area_w_mm}, {area_h_mm})"
+            tr(
+                "geom.bad_box",
+                idx=box.index,
+                x=box.x_mm,
+                y=box.y_mm,
+                w=box.w_mm,
+                h=box.h_mm,
+                rot=getattr(box, "rotation_deg", 0.0),
+            )
         )
     if float(box.w_mm) < MIN_FRAME_SIZE_MM - 1e-4 or float(box.h_mm) < MIN_FRAME_SIZE_MM - 1e-4:
         raise ScanCoordinateError(
-            f"F{box.index} 프레임 크기 최소 하한 미달: "
-            f"{box.w_mm:.2f}×{box.h_mm:.2f} mm < 최소 {MIN_FRAME_SIZE_MM:.1f}×{MIN_FRAME_SIZE_MM:.1f} mm"
+            tr("geom.below_min_mm", idx=box.index, w=box.w_mm, h=box.h_mm, min_mm=MIN_FRAME_SIZE_MM)
         )
 
     def _check_min_px(win: tuple[float, float, float, float]) -> tuple[float, float, float, float]:
@@ -99,7 +100,7 @@ def validate_rotated_frame_scan_window(
         h_px = mm_to_epson_px(win[3], dpi)
         if w_px < MIN_SCAN_WINDOW_PX or h_px < MIN_SCAN_WINDOW_PX:
             raise ScanCoordinateError(
-                f"F{box.index} 스캔 픽셀 크기 부족({w_px}×{h_px}px < 최소 {MIN_SCAN_WINDOW_PX}×{MIN_SCAN_WINDOW_PX}px, dpi={dpi})"
+                tr("geom.below_min_px", idx=box.index, w_px=w_px, h_px=h_px, min_px=MIN_SCAN_WINDOW_PX, dpi=dpi)
             )
         return win
 
@@ -127,8 +128,15 @@ def validate_rotated_frame_scan_window(
     ]
     if bad_corners:
         raise ScanCoordinateError(
-            f"F{box.index} 회전 프레임(∠{rot:+.1f}°)이 {option_unit.upper()} 경계를 벗어나 잘림: "
-            f"이탈 꼭짓점={bad_corners}, bounds={area_w_mm:.2f}×{area_h_mm:.2f} mm"
+            tr(
+                "geom.rot_out_of_bounds",
+                idx=box.index,
+                rot=rot,
+                unit=option_unit.upper(),
+                corners=bad_corners,
+                aw=area_w_mm,
+                ah=area_h_mm,
+            )
         )
 
     ax, ay, aw, ah = compute_rotated_aabb_mm(box, area_w_mm, area_h_mm, dpi, margin_mm=margin_mm)
@@ -139,9 +147,19 @@ def validate_rotated_frame_scan_window(
     tight_h = float(box.w_mm) * abs_sin + float(box.h_mm) * abs_cos
     if aw < tight_w - tol or ah < tight_h - tol:
         raise ScanCoordinateError(
-            f"F{box.index} 회전 AABB 클램핑 잘림 감지(∠{rot:+.1f}°): "
-            f"AABB={aw:.2f}×{ah:.2f} mm < 필요={tight_w:.2f}×{tight_h:.2f} mm, "
-            f"bounds={area_w_mm:.2f}×{area_h_mm:.2f} mm"
+            tr(
+                "geom.rot_aabb_clamped",
+                idx=box.index,
+                rot=rot,
+                aw=aw,
+                ah=ah,
+                tw=tight_w,
+                th=tight_h,
+                x=box.x_mm,
+                y=box.y_mm,
+                w=box.w_mm,
+                h=box.h_mm,
+            )
         )
 
     orig_area = float(box.w_mm) * float(box.h_mm)
@@ -154,9 +172,17 @@ def validate_rotated_frame_scan_window(
         or ah > max_orig_side * ratio_limit
     ):
         raise ScanCoordinateError(
-            f"F{box.index} 회전 AABB 비정상 확대(∠{rot:+.1f}°): "
-            f"원본={box.w_mm:.2f}×{box.h_mm:.2f} mm, AABB={aw:.2f}×{ah:.2f} mm "
-            f"(면적비={aabb_area / max(1e-6, orig_area):.2f}x > 한도 {ratio_limit:.2f}x)"
+            tr(
+                "geom.rot_aabb_oversized",
+                idx=box.index,
+                rot=rot,
+                w=box.w_mm,
+                h=box.h_mm,
+                aw=aw,
+                ah=ah,
+                ratio=aabb_area / max(1e-6, orig_area),
+                limit=ratio_limit,
+            )
         )
 
     return _check_min_px(

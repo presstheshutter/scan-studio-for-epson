@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Sequence
 
+from .i18n import tr
 from .models import FrameBox
 
 VALID_VIEW_ROTATIONS: tuple[int, ...] = (0, 90, 180, 270)
@@ -133,15 +134,15 @@ def disp_delta_to_bed_delta_mm(
 
 
 def format_view_orientation_summary(rot_deg: int, flip_h: bool) -> str:
-    """Format a compact Korean orientation summary for tooltips and status labels."""
+    """Format a compact localized orientation summary for tooltips and status labels."""
     r = normalize_view_rotation_deg(rot_deg)
     if r == 270:
-        base = "270° (가로)"
+        base = tr("view.landscape_270")
     elif r == 0:
-        base = "0° (세로)"
+        base = tr("view.portrait_0")
     else:
         base = f"{r}°"
-    return f"{base} · 좌우반전" if flip_h else base
+    return tr("view.flip_h_suffix", base=base) if flip_h else base
 
 
 def renumber_frames_by_view(

@@ -23,6 +23,25 @@ VALID_FILM_TYPES: tuple[str, ...] = ("color_negative", "bw_negative", "positive"
 VALID_SCAN_DPIS: tuple[int, ...] = (300, 600, 1200, 2400, 3200, 4800, 6400)
 VALID_OVERVIEW_DPIS: tuple[int, ...] = (150, 300, 600)
 VALID_WORKFLOW_MODES: tuple[str, ...] = ("immediate", "develop_first")
+VALID_UI_LANGUAGES: tuple[str, ...] = ("ko", "en")
+
+
+def load_ui_language(settings: Optional[Any]) -> Optional[str]:
+    """Load saved UI language ('ko' or 'en') from QSettings, or None if unset/invalid."""
+    if settings is None:
+        return None
+    raw = settings.value("ui/language", "")
+    val = str(raw if raw is not None else "").strip().lower()
+    return val if val in VALID_UI_LANGUAGES else None
+
+
+def save_ui_language(settings: Optional[Any], lang: str) -> None:
+    """Persist UI language ('ko' or 'en') into QSettings."""
+    if settings is None:
+        return
+    val = str(lang or "").strip().lower()
+    if val in VALID_UI_LANGUAGES:
+        settings.setValue("ui/language", val)
 
 
 def read_settings_int(

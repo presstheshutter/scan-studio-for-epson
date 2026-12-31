@@ -17,6 +17,7 @@ from epson_studio.frame_geometry import (
 )
 from epson_studio.gui.custom_grid_dialog import CustomGridDialog
 from epson_studio.gui.main_window import EpsonMainWindow
+from epson_studio.i18n import get_language, set_language
 from epson_studio.view_transform import VALID_VIEW_ROTATIONS, bed_box_to_disp_mm
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -44,6 +45,9 @@ def _boxes_overlap(boxes) -> bool:
 class TestPhase3CustomGrid(unittest.TestCase):
     def setUp(self) -> None:
         _ensure_qapp()
+        prev = get_language()
+        set_language("ko", notify=False)
+        self.addCleanup(set_language, prev, notify=False)
 
     def test_standard_grid_combinations_valid_and_non_overlapping(self) -> None:
         combos = (
@@ -149,6 +153,7 @@ class TestPhase3CustomGrid(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             ini = os.path.join(tmpdir, "grid.ini")
             s = QSettings(ini, QSettings.IniFormat)
+            s.setValue("ui/language", "ko")
             dlg = CustomGridDialog(
                 bed_w_mm=203.2,
                 bed_h_mm=254.0,

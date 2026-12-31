@@ -14,6 +14,8 @@ import cv2
 import numpy as np
 from PIL import Image
 
+from .i18n import tr
+
 
 # Stage 1 pooled IR->VIS registration defaults at 4000 DPI
 _DEFAULT_REG_D_ROW0 = 0.0584
@@ -3484,7 +3486,7 @@ def _write_tiff_with_icc(rgb: np.ndarray, path: str, dpi: int, icc_profile: byte
         extra += b"\x00"
     data_off = extra_off + len(extra)
     if data_off + h * row_bytes >= (1 << 32):
-        raise RuntimeError("TIFF 파일 크기가 4GB를 초과합니다.")
+        raise RuntimeError(tr("proc.tiff_gt_4gb"))
     strip_offsets = [data_off + i * rows_per_strip * row_bytes for i in range(n_strips)]
     if n_strips > 1:
         rel = offsets_off - extra_off
@@ -3571,7 +3573,7 @@ def save_image(
             ok, encoded = cv2.imencode(".tiff", bgr, tiff_params)
             del bgr
         if not ok:
-            raise RuntimeError(f"TIFF 인코딩 실패: {path}")
+            raise RuntimeError(tr("proc.tiff_encode_fail", path=path))
         with open(path, "wb") as f:
             f.write(memoryview(encoded))
     else:
@@ -3611,7 +3613,7 @@ def save_raw_ir_dump(
         ir_arr = np.ascontiguousarray(raw_ir)
         ok, encoded = cv2.imencode(".tiff", ir_arr)
         if not ok:
-            raise RuntimeError(f"IR TIFF 인코딩 실패: {ir_path}")
+            raise RuntimeError(tr("proc.ir_tiff_encode_fail", path=ir_path))
         with open(ir_path, "wb") as f:
             f.write(encoded.tobytes())
         saved.append(ir_path.name)
@@ -3621,7 +3623,7 @@ def save_raw_ir_dump(
         mask_arr = np.ascontiguousarray(ir_mask)
         ok, encoded = cv2.imencode(".png", mask_arr)
         if not ok:
-            raise RuntimeError(f"IR 마스크 PNG 인코딩 실패: {mask_path}")
+            raise RuntimeError(tr("proc.ir_mask_png_encode_fail", path=mask_path))
         with open(mask_path, "wb") as f:
             f.write(encoded.tobytes())
         saved.append(mask_path.name)

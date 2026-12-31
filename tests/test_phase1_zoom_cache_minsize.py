@@ -261,27 +261,35 @@ class TestPhase1ZoomCacheMinSize(unittest.TestCase):
         self.assertLess(canvas.frames[0].w_mm, 8.0)
 
         # MainWindow logs non-blocking [IR 안내] for < 128px frames without enlarging them
-        with tempfile.TemporaryDirectory() as tmpdir:
-            s = QSettings(os.path.join(tmpdir, "ir_notice.ini"), QSettings.IniFormat)
-            win = EpsonMainWindow(initial_simulation=True, auto_connect=False, settings=s)
-            try:
-                win._combo_source.setCurrentIndex(win._combo_source.findData("tpu"))
-                win._combo_film.setCurrentIndex(win._combo_film.findData("color_negative"))
-                win._combo_dpi.setCurrentIndex(win._combo_dpi.findData(300))
-                win._chk_ir.setChecked(True)
-                tiny_box = FrameBox(7, 20.0, 20.0, 2.5, 2.5, True)
-                win._start_worker("scan_frames", frames=[tiny_box])
-                if win._worker is not None:
-                    win._worker.cancel()
-                    win._worker.wait(3000)
-                QCoreApplication.processEvents()
-                log_text = win._log_box.toPlainText()
-                self.assertIn("[IR 안내]", log_text)
-                self.assertIn("128px 미만", log_text)
-                self.assertAlmostEqual(tiny_box.w_mm, 2.5, places=3)
-            finally:
-                win.close()
-                QCoreApplication.processEvents()
+        from epson_studio.i18n import get_language, set_language
+
+        prev_lang = get_language()
+        set_language("ko", notify=False)
+        try:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                s = QSettings(os.path.join(tmpdir, "ir_notice.ini"), QSettings.IniFormat)
+                s.setValue("ui/language", "ko")
+                win = EpsonMainWindow(initial_simulation=True, auto_connect=False, settings=s)
+                try:
+                    win._combo_source.setCurrentIndex(win._combo_source.findData("tpu"))
+                    win._combo_film.setCurrentIndex(win._combo_film.findData("color_negative"))
+                    win._combo_dpi.setCurrentIndex(win._combo_dpi.findData(300))
+                    win._chk_ir.setChecked(True)
+                    tiny_box = FrameBox(7, 20.0, 20.0, 2.5, 2.5, True)
+                    win._start_worker("scan_frames", frames=[tiny_box])
+                    if win._worker is not None:
+                        win._worker.cancel()
+                        win._worker.wait(3000)
+                    QCoreApplication.processEvents()
+                    log_text = win._log_box.toPlainText()
+                    self.assertIn("[IR 안내]", log_text)
+                    self.assertIn("128px 미만", log_text)
+                    self.assertAlmostEqual(tiny_box.w_mm, 2.5, places=3)
+                finally:
+                    win.close()
+                    QCoreApplication.processEvents()
+        finally:
+            set_language(prev_lang, notify=False)
 
 
 if __name__ == "__main__":

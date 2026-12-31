@@ -25,8 +25,10 @@ from ..custom_grid import (
     CustomGridPlan,
     build_custom_grid_boxes,
     get_film_grid_preset,
+    get_film_grid_preset_label,
 )
 from ..frame_geometry import MIN_FRAME_SIZE_MM
+from ..i18n import tr
 from ..view_transform import format_view_orientation_summary
 from .session_settings import load_custom_grid_settings, save_custom_grid_settings
 from .theme import DARK_STYLESHEET, STATUS_WARN, TEXT_SECONDARY
@@ -47,7 +49,7 @@ class CustomGridDialog(QDialog):
         parent: Optional[QWidget] = None,
     ) -> None:
         super().__init__(parent)
-        self.setWindowTitle("커스텀 격자 일괄 생성")
+        self.setWindowTitle(tr("grid.title"))
         self.setModal(True)
         self.resize(390, 340)
         self.setStyleSheet(DARK_STYLESHEET)
@@ -71,19 +73,19 @@ class CustomGridDialog(QDialog):
 
         orient_txt = format_view_orientation_summary(self._view_rotation_deg, self._flip_horizontal)
         lbl_ctx = QLabel(
-            f"유닛: {self._option_unit.upper()} ({self._bed_w_mm:.1f}×{self._bed_h_mm:.1f} mm) · 보기 방향: {orient_txt}"
+            tr("grid.context", unit=self._option_unit.upper(), w=self._bed_w_mm, h=self._bed_h_mm, orient=orient_txt)
         )
         lbl_ctx.setStyleSheet(f"color: {TEXT_SECONDARY}; font-size: 11px;")
         root.addWidget(lbl_ctx)
 
         # 1. Film format preset & frame/gap dimensions
-        grp_fmt = QGroupBox("1. 필름 규격 (현재 보기 기준)")
+        grp_fmt = QGroupBox(tr("grid.grp_fmt"))
         f_fmt = QFormLayout(grp_fmt)
         self.combo_preset = QComboBox()
         for p in FILM_GRID_PRESETS:
-            self.combo_preset.addItem(p.label, p.key)
+            self.combo_preset.addItem(get_film_grid_preset_label(p), p.key)
         self.combo_preset.currentIndexChanged.connect(self._on_preset_changed)
-        f_fmt.addRow("필름 타입:", self.combo_preset)
+        f_fmt.addRow(tr("grid.lbl_film_type"), self.combo_preset)
 
         wh_row = QHBoxLayout()
         self.spin_w_mm = QDoubleSpinBox()
@@ -96,14 +98,14 @@ class CustomGridDialog(QDialog):
         self.spin_h_mm.setSingleStep(0.5)
         self.spin_h_mm.setDecimals(1)
         self.spin_h_mm.setSuffix(" mm")
-        self.btn_swap_wh = QPushButton("↔ 전환")
-        self.btn_swap_wh.setToolTip("프레임 가로/세로 방향 바꾸기")
+        self.btn_swap_wh = QPushButton(tr("grid.btn_swap"))
+        self.btn_swap_wh.setToolTip(tr("grid.btn_swap_tip"))
         self.btn_swap_wh.clicked.connect(self._swap_frame_wh)
         wh_row.addWidget(self.spin_w_mm, stretch=1)
         wh_row.addWidget(QLabel("×"))
         wh_row.addWidget(self.spin_h_mm, stretch=1)
         wh_row.addWidget(self.btn_swap_wh)
-        f_fmt.addRow("프레임 크기:", wh_row)
+        f_fmt.addRow(tr("grid.lbl_frame_size"), wh_row)
 
         gap_row = QHBoxLayout()
         self.spin_gap_x = QDoubleSpinBox()
@@ -116,27 +118,27 @@ class CustomGridDialog(QDialog):
         self.spin_gap_y.setSingleStep(0.5)
         self.spin_gap_y.setDecimals(1)
         self.spin_gap_y.setSuffix(" mm")
-        gap_row.addWidget(QLabel("열:"))
+        gap_row.addWidget(QLabel(tr("grid.lbl_gap_x")))
         gap_row.addWidget(self.spin_gap_x, stretch=1)
-        gap_row.addWidget(QLabel("행:"))
+        gap_row.addWidget(QLabel(tr("grid.lbl_gap_y")))
         gap_row.addWidget(self.spin_gap_y, stretch=1)
-        f_fmt.addRow("컷 간격:", gap_row)
+        f_fmt.addRow(tr("grid.lbl_gap"), gap_row)
         root.addWidget(grp_fmt)
 
         # 2. Grid counts & live bounds status
-        grp_grid = QGroupBox("2. 격자 수량")
+        grp_grid = QGroupBox(tr("grid.grp_count"))
         g_lay = QVBoxLayout(grp_grid)
         cnt_row = QHBoxLayout()
-        cnt_row.addWidget(QLabel("가로(열):"))
+        cnt_row.addWidget(QLabel(tr("grid.lbl_cols")))
         self.spin_cols = QSpinBox()
         self.spin_cols.setRange(1, 12)
         cnt_row.addWidget(self.spin_cols)
-        cnt_row.addWidget(QLabel("×  세로(행):"))
+        cnt_row.addWidget(QLabel(tr("grid.lbl_rows")))
         self.spin_rows = QSpinBox()
         self.spin_rows.setRange(1, 12)
         cnt_row.addWidget(self.spin_rows)
         cnt_row.addStretch(1)
-        self.lbl_total = QLabel("총 12컷")
+        self.lbl_total = QLabel(tr("grid.total_cuts", count=12))
         self.lbl_total.setStyleSheet("font-weight: bold;")
         cnt_row.addWidget(self.lbl_total)
         g_lay.addLayout(cnt_row)
@@ -148,23 +150,23 @@ class CustomGridDialog(QDialog):
         root.addWidget(grp_grid)
 
         # 3. Options & action buttons
-        grp_opt = QGroupBox("3. 생성 옵션")
+        grp_opt = QGroupBox(tr("grid.grp_opt"))
         f_opt = QFormLayout(grp_opt)
-        self.chk_order_by_view = QCheckBox("현재 보기 기준 좌→우, 위→아래 순번 부여")
+        self.chk_order_by_view = QCheckBox(tr("grid.chk_order_by_view"))
         self.chk_order_by_view.setChecked(True)
         f_opt.addRow(self.chk_order_by_view)
 
         self.combo_overflow = QComboBox()
-        self.combo_overflow.addItem("간격·크기 자동 맞춤 (영역 내 균등 축소)", "auto_fit")
-        self.combo_overflow.addItem("영역 밖 컷 제외", "clip_outside")
-        f_opt.addRow("초과 시:", self.combo_overflow)
+        self.combo_overflow.addItem(tr("grid.overflow_auto_fit"), "auto_fit")
+        self.combo_overflow.addItem(tr("grid.overflow_clip"), "clip_outside")
+        f_opt.addRow(tr("grid.lbl_overflow"), self.combo_overflow)
         root.addWidget(grp_opt)
 
         btn_row = QHBoxLayout()
         btn_row.addStretch(1)
-        self.btn_cancel = QPushButton("취소")
+        self.btn_cancel = QPushButton(tr("common.cancel"))
         self.btn_cancel.clicked.connect(self.reject)
-        self.btn_generate = QPushButton("격자 일괄 생성")
+        self.btn_generate = QPushButton(tr("grid.btn_generate"))
         self.btn_generate.setObjectName("primaryBtn")
         self.btn_generate.setDefault(True)
         self.btn_generate.clicked.connect(self._on_generate_clicked)
@@ -253,26 +255,31 @@ class CustomGridDialog(QDialog):
     def _refresh_preview_status(self) -> None:
         plan = self.current_plan()
         req_total = plan.requested_cols * plan.requested_rows
-        self.lbl_total.setText(f"총 {len(plan.boxes)}컷" if plan.overflowed else f"총 {req_total}컷")
+        self.lbl_total.setText(tr("grid.total_cuts", count=len(plan.boxes) if plan.overflowed else req_total))
         if not plan.overflowed:
             self.lbl_fit_status.setStyleSheet(f"color: {TEXT_SECONDARY}; font-size: 11px;")
             self.lbl_fit_status.setText(
-                f"필요 영역: {plan.requested_w_mm:.1f}×{plan.requested_h_mm:.1f} mm "
-                f"/ 유효 영역: {plan.avail_w_mm:.1f}×{plan.avail_h_mm:.1f} mm (정상)"
+                tr("grid.fit_ok", rw=plan.requested_w_mm, rh=plan.requested_h_mm, aw=plan.avail_w_mm, ah=plan.avail_h_mm)
             )
         elif plan.overflow_mode == "auto_fit":
             self.lbl_fit_status.setStyleSheet(f"color: {STATUS_WARN}; font-size: 11px;")
             self.lbl_fit_status.setText(
-                f"⚠ 유효 영역({plan.avail_w_mm:.1f}×{plan.avail_h_mm:.1f} mm) 초과 — "
-                f"자동 맞춤 적용: {plan.generated_cols}×{plan.generated_rows} "
-                f"({plan.effective_frame_w_mm:.1f}×{plan.effective_frame_h_mm:.1f} mm, "
-                f"간격 {plan.effective_gap_x_mm:.1f}/{plan.effective_gap_y_mm:.1f} mm)"
+                tr(
+                    "grid.fit_auto",
+                    aw=plan.avail_w_mm,
+                    ah=plan.avail_h_mm,
+                    cols=plan.generated_cols,
+                    rows=plan.generated_rows,
+                    fw=plan.effective_frame_w_mm,
+                    fh=plan.effective_frame_h_mm,
+                    gx=plan.effective_gap_x_mm,
+                    gy=plan.effective_gap_y_mm,
+                )
             )
         else:
             self.lbl_fit_status.setStyleSheet(f"color: {STATUS_WARN}; font-size: 11px;")
             self.lbl_fit_status.setText(
-                f"⚠ 유효 영역({plan.avail_w_mm:.1f}×{plan.avail_h_mm:.1f} mm) 초과 — "
-                f"범위 밖 {plan.dropped_count}컷 제외 ({len(plan.boxes)}컷 생성)"
+                tr("grid.fit_clip", aw=plan.avail_w_mm, ah=plan.avail_h_mm, dropped=plan.dropped_count, kept=len(plan.boxes))
             )
         self.btn_generate.setEnabled(len(plan.boxes) > 0)
 

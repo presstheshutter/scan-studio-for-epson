@@ -14,6 +14,7 @@ from PyQt5.QtWidgets import (
 )
 
 from ..frame_geometry import compute_effective_flip_horizontal, compute_effective_rotation_deg
+from ..i18n import tr
 from ..models import ScanResult
 from ..processing import RenderParams
 from ..view_transform import normalize_view_rotation_deg
@@ -42,8 +43,6 @@ from .theme import (
     TEXT_SECONDARY,
 )
 from .workers import DevelopPreviewWorker
-
-_PLACEHOLDER_TEXT = "Tab 1에서 프레임을 스캔하면 여기에 현상 결과가 표시됩니다."
 
 
 def _is_frame_modified(params: RenderParams) -> bool:
@@ -79,6 +78,10 @@ class DevelopPanel(QWidget):
         self._preview_flip_horizontal: bool = False
         self._zen_mode: bool = False
         self._last_view_mode: str = "result"
+        self._has_preview_error: bool = False
+        self._last_preview_error: str = ""
+        self._last_ir_label: str = ""
+        self._is_meta_idle: bool = True
 
         self._preview_worker = DevelopPreviewWorker(parent=self)
         self._preview_worker.previewReady.connect(self._on_preview_ready)
@@ -265,6 +268,9 @@ class DevelopPanel(QWidget):
     def append_log_mirror(self, msg: str) -> None:
         self._log_mirror.append_log(msg)
 
+    def set_log_mirror_lines(self, lines: list[str]) -> None:
+        self._log_mirror.set_log_lines(lines)
+
     def set_status_mirror(self, msg: str) -> None:
         self._log_mirror.set_status(msg)
 
@@ -278,8 +284,11 @@ class DevelopPanel(QWidget):
         self._refresh_combo()
         self._preview.set_pixmap(None)
         self._preview.set_before_pixmap(None)
-        self._preview.set_placeholder_text(_PLACEHOLDER_TEXT)
-        self._lbl_meta.setText("스캔 대기 중")
+        self._has_preview_error = False
+        self._last_ir_label = ""
+        self._is_meta_idle = True
+        self._preview.set_placeholder_text(tr("dev.placeholder"))
+        self._lbl_meta.setText(tr("dev.meta_idle"))
         self._lbl_meta.setToolTip("")
         self._histogram.set_image(None)
 
@@ -318,6 +327,7 @@ class DevelopPanel(QWidget):
         self._sld_fine = ow["sld_fine"]
         self._spin_fine = ow["spin_fine"]
         self._combo_border = ow["combo_border"]
+        self._retranslate_orient = ow["retranslate"]
         left_lay.addWidget(grp_orient)
 
         grp_dev, dw = build_develop_group(
@@ -340,6 +350,7 @@ class DevelopPanel(QWidget):
         self._lbl_sharp = dw["lbl_sharp"]
         self._lbl_ir = dw["lbl_ir"]
         self._refresh_dev_labels = dw["refresh_labels"]
+        self._retranslate_dev = dw["retranslate"]
         self._chk_ir = dw["chk_ir"]
         left_lay.addWidget(grp_dev)
         left_lay.addStretch(1)
@@ -369,10 +380,10 @@ class DevelopPanel(QWidget):
 
         # Hidden legacy-compatible combo synced bidirectionally with 4-mode segmented bar
         self._combo_view = QComboBox()
-        self._combo_view.addItem("AFTER (현상 + IR)", "result")
-        self._combo_view.addItem("BEFORE (기준 현상)", "before")
-        self._combo_view.addItem("원본 네거티브", "negative")
-        self._combo_view.addItem("IR 먼지 마스크", "ir_mask")
+        self._combo_view.addItem(tr("dev.view_result"), "result")
+        self._combo_view.addItem(tr("dev.view_before"), "before")
+        self._combo_view.addItem(tr("dev.view_negative"), "negative")
+        self._combo_view.addItem(tr("dev.view_ir_mask"), "ir_mask")
         self._combo_view.setVisible(False)
         self._combo_view.currentIndexChanged.connect(self._on_view_combo_changed)
         top.addWidget(self._combo_view)
@@ -391,28 +402,28 @@ class DevelopPanel(QWidget):
         self._btn_split = QPushButton("SPLIT")
         self._btn_split.setCheckable(True)
         self._btn_split.setStyleSheet("padding: 3px 8px; font-size: 11px;")
-        self._btn_split.setToolTip("사진 위 세로선을 좌우로 드래그해 BEFORE / AFTER 비교")
+        self._btn_split.setToolTip(tr("dev.split_tip"))
         self._btn_split.toggled.connect(self._on_split_toggled)
         top.addWidget(self._btn_split)
 
-        self._btn_clipping = QPushButton("클리핑 J")
+        self._btn_clipping = QPushButton(tr("dev.clipping"))
         self._btn_clipping.setCheckable(True)
         self._btn_clipping.setStyleSheet("padding: 3px 7px; font-size: 11px;")
-        self._btn_clipping.setToolTip("암부(파랑)/명부(빨강) 클리핑 경고 토글 (단축키 J)")
+        self._btn_clipping.setToolTip(tr("dev.clipping_tip"))
         self._btn_clipping.toggled.connect(self._preview_clipping_toggled)
         top.addWidget(self._btn_clipping)
 
-        self._btn_straighten = QPushButton("수평 보정")
+        self._btn_straighten = QPushButton(tr("dev.straighten"))
         self._btn_straighten.setCheckable(True)
         self._btn_straighten.setStyleSheet("padding: 3px 7px; font-size: 11px;")
-        self._btn_straighten.setToolTip("프리뷰 위에서 수평/수직 기준선을 드래그해 미세 기울기를 자동 보정합니다.")
+        self._btn_straighten.setToolTip(tr("dev.straighten_tip"))
         self._btn_straighten.toggled.connect(self._on_straighten_toggled)
         top.addWidget(self._btn_straighten)
 
         self._btn_color_lock = QPushButton(format_color_lock_label(False))
         self._btn_color_lock.setCheckable(True)
         self._btn_color_lock.setStyleSheet(COLOR_LOCK_BTN_STYLE)
-        self._btn_color_lock.setToolTip("홀더 전체 기준 필름 베이스·농도·화이트밸런스를 모든 컷에 동일 적용합니다.")
+        self._btn_color_lock.setToolTip(tr("dev.color_lock_tip"))
         self._btn_color_lock.toggled.connect(self.colorLockToggled.emit)
         top.addWidget(self._btn_color_lock)
 
@@ -421,13 +432,13 @@ class DevelopPanel(QWidget):
         top.addWidget(self._zoom_bar)
         center.addWidget(top_bar)
 
-        self._lbl_meta = QLabel("스캔 대기 중")
+        self._lbl_meta = QLabel(tr("dev.meta_idle"))
         self._lbl_meta.setFont(QFont(MONO_FONT, 8))
         self._lbl_meta.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self._lbl_meta.setStyleSheet(f"color: {TEXT_SECONDARY}; background-color: #171717; padding: 3px 10px 0px 10px;")
         center.addWidget(self._lbl_meta)
 
-        self._preview = DevelopPreviewCanvas(_PLACEHOLDER_TEXT)
+        self._preview = DevelopPreviewCanvas(tr("dev.placeholder"))
         self._preview.straightenAngleChosen.connect(self._on_straighten_angle_chosen)
         self._preview.zoomChanged.connect(self._zoom_bar.set_zoom_label)
         self._zoom_bar.btn_fit.clicked.connect(self._preview.set_zoom_fit)
@@ -463,25 +474,25 @@ class DevelopPanel(QWidget):
         self._noritsu_pad.resetRequested.connect(self._on_noritsu_reset)
         right.addWidget(self._noritsu_pad)
 
-        btn_save_cur = QPushButton("현재 프레임 저장")
-        btn_save_cur.setObjectName("primaryBtn")
-        btn_save_cur.clicked.connect(self._on_export_current)
-        right.addWidget(btn_save_cur)
+        self._btn_save_cur = QPushButton(tr("dev.save_current"))
+        self._btn_save_cur.setObjectName("primaryBtn")
+        self._btn_save_cur.clicked.connect(self._on_export_current)
+        right.addWidget(self._btn_save_cur)
 
-        btn_save_all = QPushButton("스캔된 전체 저장")
-        btn_save_all.clicked.connect(self._on_export_all)
-        right.addWidget(btn_save_all)
+        self._btn_save_all = QPushButton(tr("dev.save_all"))
+        self._btn_save_all.clicked.connect(self._on_export_all)
+        right.addWidget(self._btn_save_all)
 
         queue_row = QHBoxLayout()
         queue_row.setContentsMargins(0, 0, 0, 0)
         queue_row.setSpacing(5)
-        self.btn_apply_all = QPushButton("현재 설정 전체 적용")
+        self.btn_apply_all = QPushButton(tr("dev.apply_all"))
         self.btn_apply_all.setStyleSheet("padding: 3px 6px; font-size: 11px;")
-        self.btn_apply_all.setToolTip("현재 컷의 현상·CMY·D·IR 설정을 대기열의 모든 컷에 복사합니다. (개별 회전/반전 제외)")
+        self.btn_apply_all.setToolTip(tr("dev.apply_all_tip"))
         self.btn_apply_all.clicked.connect(self.apply_current_params_to_all)
-        self.btn_clear_queue = QPushButton("대기열 비우기")
+        self.btn_clear_queue = QPushButton(tr("dev.clear_queue"))
         self.btn_clear_queue.setStyleSheet("padding: 3px 6px; font-size: 11px;")
-        self.btn_clear_queue.setToolTip("Tab 2 작업 대기열과 임시 캐시 파일을 비웁니다.")
+        self.btn_clear_queue.setToolTip(tr("dev.clear_queue_tip"))
         self.btn_clear_queue.clicked.connect(self.clearQueueRequested.emit)
         queue_row.addWidget(self.btn_apply_all, stretch=1)
         queue_row.addWidget(self.btn_clear_queue)
@@ -495,6 +506,46 @@ class DevelopPanel(QWidget):
         self._dev_splitter.setStretchFactor(1, 1)
         self._dev_splitter.setStretchFactor(2, 0)
         self._dev_splitter.setSizes([254, 800, 282])
+
+    def retranslate_ui(self) -> None:
+        self._retranslate_orient()
+        self._retranslate_dev()
+        view_keys = {
+            "result": "dev.view_result",
+            "before": "dev.view_before",
+            "negative": "dev.view_negative",
+            "ir_mask": "dev.view_ir_mask",
+        }
+        for i in range(self._combo_view.count()):
+            k = view_keys.get(str(self._combo_view.itemData(i) or ""))
+            if k:
+                self._combo_view.setItemText(i, tr(k))
+        self._btn_split.setToolTip(tr("dev.split_tip"))
+        self._btn_clipping.setText(tr("dev.clipping"))
+        self._btn_clipping.setToolTip(tr("dev.clipping_tip"))
+        self._btn_straighten.setText(tr("dev.straighten"))
+        self._btn_straighten.setToolTip(tr("dev.straighten_tip"))
+        self._btn_color_lock.setText(format_color_lock_label(self._btn_color_lock.isChecked()))
+        self._btn_color_lock.setToolTip(tr("dev.color_lock_tip"))
+        self._zoom_bar.retranslate_ui()
+        self._noritsu_pad.retranslate_ui()
+        self._btn_save_cur.setText(tr("dev.save_current"))
+        self._btn_save_all.setText(tr("dev.save_all"))
+        self.btn_apply_all.setText(tr("dev.apply_all"))
+        self.btn_apply_all.setToolTip(tr("dev.apply_all_tip"))
+        self.btn_clear_queue.setText(tr("dev.clear_queue"))
+        self.btn_clear_queue.setToolTip(tr("dev.clear_queue_tip"))
+        self._log_mirror.retranslate_ui()
+        self._histogram.update()
+        if self._has_preview_error:
+            self._preview.set_placeholder_text(tr("dev.preview_error", err=self._last_preview_error))
+        else:
+            self._preview.set_placeholder_text(tr("dev.placeholder"))
+        self._preview.update()
+        if self._is_meta_idle or self.current_frame_idx() is None:
+            self._lbl_meta.setText(tr("dev.meta_idle"))
+        else:
+            self.refresh_preview()
 
     def _on_view_seg_changed(self, value: str) -> None:
         idx = self._combo_view.findData(value)
@@ -763,7 +814,8 @@ class DevelopPanel(QWidget):
         p = self.effective_params(fidx)
         view_mode = str(self._combo_view.currentData() or "result")
         self._last_view_mode = view_mode
-        lock_tag = " · 컬러잠금" if p.locked_calibration is not None else ""
+        self._is_meta_idle = False
+        lock_tag = tr("dev.lock_tag") if p.locked_calibration is not None else ""
         if fidx in self._frames:
             res = self._frames[fidx]
             lens = str(getattr(res, "active_lens", "") or "TPU1 6400 DPI")
@@ -784,7 +836,8 @@ class DevelopPanel(QWidget):
             _, p_rgb, p_ir, p_dpi = self._active_proxy
         lens = str(getattr(qref, "active_lens", "") or "TPU1 6400 DPI")
         focus_mm = float(getattr(qref, "focus_plane_mm", 3.0))
-        meta_txt = f"F{fidx} · {qref.width_px}×{qref.height_px}px · {qref.dpi} DPI · {lens} ({focus_mm:.1f}mm){lock_tag} · 대기열"
+        q_tag = tr("dev.queue_tag")
+        meta_txt = f"F{fidx} · {qref.width_px}×{qref.height_px}px · {qref.dpi} DPI · {lens} ({focus_mm:.1f}mm){lock_tag}{q_tag}"
         self._lbl_meta.setText(meta_txt)
         self._lbl_meta.setToolTip(meta_txt)
         self._preview_gen += 1
@@ -819,18 +872,23 @@ class DevelopPanel(QWidget):
         if gen != self._preview_gen:
             return
         if err or disp is None:
+            self._has_preview_error = True
+            self._last_preview_error = str(err or "")
             self._preview.set_pixmap(None)
-            self._preview.set_placeholder_text(f"프리뷰 오류: {err}")
+            self._preview.set_placeholder_text(tr("dev.preview_error", err=err))
             return
+        self._has_preview_error = False
+        self._last_preview_error = ""
         info_d = info or {}
         ir_label = info_d.get("ir_label")
+        self._last_ir_label = str(ir_label or "")
         src_meta = self._frames.get(fidx) or self._queued_refs.get(fidx)
         if ir_label and src_meta is not None:
             p = self.get_params(fidx)
             lens = str(getattr(src_meta, "active_lens", "") or "TPU1 6400 DPI")
             focus_mm = float(getattr(src_meta, "focus_plane_mm", 3.0))
-            lock_tag = " · 컬러잠금" if p.locked_calibration is not None else ""
-            q_tag = " · 대기열" if (fidx in self._queued_refs and fidx not in self._frames) else ""
+            lock_tag = tr("dev.lock_tag") if p.locked_calibration is not None else ""
+            q_tag = tr("dev.queue_tag") if (fidx in self._queued_refs and fidx not in self._frames) else ""
             meta_txt = f"F{fidx} · {src_meta.width_px}×{src_meta.height_px}px · {src_meta.dpi} DPI · {lens} ({focus_mm:.1f}mm){lock_tag}{q_tag} · {ir_label}"
             self._lbl_meta.setText(meta_txt)
             self._lbl_meta.setToolTip(meta_txt)

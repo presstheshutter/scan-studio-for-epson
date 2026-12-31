@@ -7,6 +7,7 @@ from typing import Any, Optional
 import cv2
 import numpy as np
 
+from .i18n import tr
 from .processing import RenderParams, _is_positive_film, remove_dust_ir_density
 
 
@@ -61,18 +62,18 @@ def format_ir_mask_label(
     info = diag or {}
     skip = str(info.get("skipped_reason", "") or "")
     if skip == "bw_negative":
-        return "IR 마스크: 흑백 네거티브는 IR 미지원"
+        return tr("ir.mask_bw")
     if skip == "dark_leader":
         ir_base = info.get("ir_base_dn")
         if ir_base is not None:
-            return f"IR 마스크: 어두운 리더/미사용 영역으로 생략 (IR 기준 {float(ir_base):.0f} DN)"
-        return "IR 마스크: 어두운 리더/미사용 영역으로 생략"
+            return tr("ir.mask_dark_leader_dn", ir_base=float(ir_base))
+        return tr("ir.mask_dark_leader")
     if skip == "defect_ratio_gt_0.22":
-        return "IR 마스크 (안전장치 생략: >22%)"
+        return tr("ir.mask_skip_gt22")
     if skip == "defect_ratio_zero" or mask is None:
-        return "IR 마스크 (검출 픽셀: 0)"
+        return tr("ir.mask_zero")
     count = int(np.count_nonzero(mask))
-    return f"IR 마스크 (검출 픽셀: {count:,})"
+    return tr("ir.mask_count", count=count)
 
 
 def compute_proxy_ir_entry(
